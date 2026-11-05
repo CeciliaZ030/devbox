@@ -35,6 +35,43 @@ The Mac runs the frontend and daily work. The VM runs Rust only: product-mono ba
 4. In the Tailscale admin console, disable key expiry for the `devbox` machine. The node drops off the tailnet when its key expires.
 5. Run `devbox doctor`. It prints the MagicDNS name. The Mac frontend calls `http://devbox.<tailnet>.ts.net:<port>`.
 
+## Phone and Dot
+
+The phone only steers. It resumes the VM and talks to agents through Dot.
+
+### Resume from the phone
+
+Create a key that can only read, resume, stop and update this one VM:
+
+```bash
+boat api-key create devbox-phone --sandbox <id> \
+  --actions sandbox.read,sandbox.resume,sandbox.stop,sandbox.update --ttl 365d
+```
+
+The secret is shown once. Paste it into the Shortcut and nowhere else.
+
+Build an iOS Shortcut named "Resume devbox" with one action, **Get Contents of URL**:
+
+| Field | Value |
+| - | - |
+| URL | `https://boat.dev/api/v1/sandboxes/<id>/resume` |
+| Method | POST |
+| Header | `Authorization` = `Bearer <key>` |
+
+Make a second Shortcut, "Stop devbox", with the same fields and `/stop` in the URL. `GET https://boat.dev/api/v1/sandboxes/<id>` returns the state. A resume is a reboot, so wait about a minute before T3 shows the VM online.
+
+### Dot (ChatGPT)
+
+Dot reaches each host through its T3 MCP URL. ChatGPT is hosted, so it needs the T3 Connect address. A Tailscale address does not work from ChatGPT.
+
+1. Get the URL. In T3, open **Settings → Environments**, open the host's menu and choose **Copy MCP URL**. The devbox URL looks like `https://prod-<id>.t3coderelay.com/mcp`. The Mac needs T3 Connect turned on in **Settings → Sharing & access** first.
+2. In ChatGPT, open **Settings → Apps**, turn on developer mode, then create an app with a custom MCP server.
+3. Paste the URL and choose **OAuth**. No client ID or secret is needed.
+4. Create the app and approve the T3 sign-in page. Pick **Full access** so Dot can start and message threads.
+5. Repeat for the other host. Name the apps "T3 Mac" and "T3 devbox" so Dot can tell them apart.
+
+A sign-in lasts 30 days. Revoke an app in T3 under **Settings → Sharing & access**.
+
 ## Why state lives where it does
 
 A stop removes the machine and keeps the disk for at least 14 days. A resume is a reboot. The snapshot keeps `/home/user`, installed packages and enabled systemd units. It drops `~/.cache`, the hostname and firewall rules.
