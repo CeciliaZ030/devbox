@@ -56,6 +56,7 @@ Bootstrap writes this aomi-dev policy and keeps any other keys:
 | `stop_free_gib` | 5 | 8 | boat snapshots fail at 95% disk use, about 5.5 GB free. A floor of 8 keeps stop and resume working. |
 | `max_jobs` | 32 | 4 | aomi-dev plans 1.25 GB per Rust worker. Crates such as diesel, rig-core and alloy need more. On 16 GB with 5 workers the build cgroup sat over `MemoryHigh` and stalled about 65% of the time. 4 workers keep it under the limit. |
 | `memory_reserve_gib` | 4 | 2 | The VM runs nothing else, so the build can use more of its 16 GB. |
+| `rust_worker_gib` | 1.25 | 3 | Heavy crates take about 2.8 GB each. A backend build with 4 workers in a 6.6 GiB grant took 272 minutes. 3 GiB per worker keeps the workers inside the grant. Needs product-mono#1656. Older aomi-dev ignores the key. |
 
 ## Handoff contract
 
