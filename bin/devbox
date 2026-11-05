@@ -104,20 +104,29 @@ WantedBy=multi-user.target"
     APT_UPDATED=0
     apt_install gh
   fi
-  # boat injects a GITHUB_TOKEN into SSH sessions. It comes from boat's GitHub
-  # app and cannot read org repos such as aomi-labs/product-mono, so ignore it
-  # here and in later shells.
+  # boat injects a GITHUB_TOKEN into SSH sessions and rewrites
+  # ~/.config/gh/hosts.yml with its own GitHub app token. Neither can read org
+  # repos such as aomi-labs/product-mono. gh keeps our login in its own config
+  # dir, and shells, git and the T3 service all point at it.
   unset GITHUB_TOKEN
-  if ! grep -q 'unset GITHUB_TOKEN' "$HOME/.bashrc" 2>/dev/null; then
-    printf '\n# devbox: boat injects a GITHUB_TOKEN that cannot read org repos\nunset GITHUB_TOKEN\n' >>"$HOME/.bashrc"
+  export GH_CONFIG_DIR="$HOME/.config/gh-devbox"
+  mkdir -p "$GH_CONFIG_DIR" "$HOME/.config/environment.d" "$HOME/.config/systemd/user/t3code.service.d"
+  if ! grep -q 'GH_CONFIG_DIR=' "$HOME/.bashrc" 2>/dev/null; then
+    printf '\n# devbox: boat injects a GITHUB_TOKEN and rewrites ~/.config/gh\nunset GITHUB_TOKEN\nexport GH_CONFIG_DIR="$HOME/.config/gh-devbox"\n' >>"$HOME/.bashrc"
   fi
+  printf 'GH_CONFIG_DIR=%s\n' "$GH_CONFIG_DIR" >"$HOME/.config/environment.d/50-devbox-gh.conf"
+  printf '[Service]\nEnvironment=GH_CONFIG_DIR=%s\nUnsetEnvironment=GITHUB_TOKEN\n' "$GH_CONFIG_DIR" \
+    >"$HOME/.config/systemd/user/t3code.service.d/gh.conf"
+  systemctl --user daemon-reload 2>/dev/null || true
   if gh api "repos/$(printf '%s' "$DEFAULT_PRODUCT_MONO_URL" | sed -E 's#https://github.com/##; s#\.git$##')" >/dev/null 2>&1; then
     skip "gh signed in with product-mono access"
   else
     log "gh sign-in (interactive)"
-    gh auth login --git-protocol https --web
+    gh auth login --hostname github.com --git-protocol https --web --scopes repo,read:org,workflow
   fi
-  gh auth setup-git
+  git config --global --unset-all credential.https://github.com.helper || true
+  git config --global --add credential.https://github.com.helper ''
+  git config --global --add credential.https://github.com.helper "!GH_CONFIG_DIR=$GH_CONFIG_DIR gh auth git-credential"
 
   log "1Password CLI"
   if have op; then skip "op $(op --version)"; else
@@ -299,7 +308,8 @@ cmd_doctor() {
 
   log "tools"
   check "devbox-boot.service enabled" systemctl is-enabled devbox-boot.service
-  check "gh can read product-mono" env -u GITHUB_TOKEN gh api repos/aomi-labs/product-mono
+  check "gh can read product-mono" env -u GITHUB_TOKEN GH_CONFIG_DIR="$HOME/.config/gh-devbox" gh api repos/aomi-labs/product-mono
+  check "git fetches product-mono" env -u GITHUB_TOKEN git -C "$PRODUCT_MONO_DIR" ls-remote -q origin HEAD
   check "rustup toolchain from rust-toolchain.toml" sh -c "cd '$PRODUCT_MONO_DIR' && rustup show active-toolchain"
   check "aomi-dev on PATH" aomi-dev --help
   check "aomi-dev host dir is the persistent symlink" test -L "$AOMI_DEV_HOST"

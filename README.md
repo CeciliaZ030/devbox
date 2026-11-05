@@ -43,6 +43,7 @@ A stop removes the machine and keeps the disk for at least 14 days. A resume is 
 - Tailscale runs with a fixed `--hostname=devbox`, so the MagicDNS name survives a resume. `--operator` lets aomi-dev run `tailscale serve` without sudo.
 - With kernel networking, `devbox-boot` runs `ufw allow in on tailscale0` at every start. boat's own `wg0` tunnel and TCP 8911 stay untouched. Without `/dev/net/tun`, tailscaled runs in userspace mode.
 - PostgreSQL 17 comes from PGDG because Ubuntu 24.04 ships 16. aomi-dev expects `postgres/postgres` on `127.0.0.1:54322`. The server listens on localhost only.
+- boat rewrites `~/.config/gh/hosts.yml` with its own GitHub app token and injects `GITHUB_TOKEN` into SSH sessions. Neither reads aomi-labs repos. Bootstrap keeps the real login in `~/.config/gh-devbox` and points `GH_CONFIG_DIR` at it for shells, the T3 service and the git credential helper.
 - The 1Password token sits in `/etc/devbox/op-service-account-token`, owned by root with mode 0600.
 
 Bootstrap writes this aomi-dev policy and keeps any other keys:
