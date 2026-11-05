@@ -82,6 +82,7 @@ After=network-online.target tailscaled.service ufw.service
 
 [Service]
 Type=oneshot
+Environment=HOME=/root
 ExecStart=/usr/local/bin/devbox boot $(id -un)
 
 [Install]
