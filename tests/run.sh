@@ -88,16 +88,27 @@ git clone -q "$TMP/remotes/wip.git" "$TMP/root/wip"
 git -C "$TMP/root/wip" checkout -q -b cecilia/claude/wip
 echo dirty >>"$TMP/root/wip/file"
 
+# Bug 6: a conflicted revert leaves REVERT_HEAD and conflict markers.
+origin revert
+git clone -q "$TMP/remotes/revert.git" "$TMP/root/revert"
+git -C "$TMP/root/revert" checkout -q -b cecilia/claude/revert
+commit "$TMP/root/revert" first
+commit "$TMP/root/revert" second
+git -C "$TMP/root/revert" push -q -u origin cecilia/claude/revert 2>/dev/null
+git -C "$TMP/root/revert" revert --no-edit HEAD~1 >/dev/null 2>&1 || true
+
 handoff "$TMP/dry.out" --dry-run
 expect "detached HEAD with unpushed commit is reported" "REPORT.*root/detached: detached HEAD, 0 changed, 1 unpushed" "$TMP/dry.out"
 expect "push decision uses origin/<branch>" "WOULD.*root/mismatch: cecilia/claude/mismatch, 0 changed, 1 unpushed" "$TMP/dry.out"
 expect "dirty submodule is reported" "REPORT.*root/parent: submodule work not pushed in sub" "$TMP/dry.out"
+expect "conflicted revert is reported" "REPORT.*root/revert: cecilia/claude/revert has a merge, rebase or revert in progress" "$TMP/dry.out"
 expect "dry run exits non-zero when work needs attention" "^exit 1" "$TMP/dry.out"
 
 handoff "$TMP/real.out"
 expect "parent with dirty submodule is not pushed" "REPORT.*root/parent: submodule" "$TMP/real.out"
 expect_not "parent with dirty submodule gets no WIP commit" "PUSHED.*root/parent" "$TMP/real.out"
 expect "mismatch branch is pushed to origin/<branch>" "PUSHED.*root/mismatch" "$TMP/real.out"
+expect_not "conflicted revert is not pushed" "PUSHED.*root/revert" "$TMP/real.out"
 expect "dirty cecilia branch is pushed" "PUSHED.*root/wip: cecilia/claude/wip" "$TMP/real.out"
 if [ "$(git -C "$TMP/remotes/wip.git" log -1 --format=%s cecilia/claude/wip 2>/dev/null)" = "wip: devbox handoff from $(hostname -s 2>/dev/null || hostname)" ]; then
   pass "WIP commit reached origin"
@@ -125,6 +136,8 @@ case "$1 $2" in
   "item list")
     case "$FAKE_OP_MODE" in
       list_fail) echo "transient error" >&2; exit 1 ;;
+      empty) ;;
+      object) echo '{}' ;;
       dup) echo '[{"id":"a1","title":"Backend Dev Keys"},{"id":"a2","title":"Backend Dev Keys"}]' ;;
       present|get_fail) echo '[{"id":"bdk1","title":"Backend Dev Keys"},{"id":"x9","title":"Backend Dev Keys old"}]' ;;
       *) echo '[]' ;;
@@ -151,6 +164,12 @@ import dup "$TMP/i2.out" --apply
 expect "duplicate titles stop the run" "2 items are titled 'Backend Dev Keys'" "$TMP/i2.out"
 expect_not "duplicate titles create nothing" "item create" "$TMP/op-dup.log"
 expect_not "duplicate titles edit nothing" "item edit a" "$TMP/op-dup.log"
+
+for mode in empty object; do
+  import "$mode" "$TMP/i-$mode.out" --apply
+  expect "$mode listing stops the run" "op item list returned unreadable output" "$TMP/i-$mode.out"
+  expect_not "$mode listing creates nothing" "item create" "$TMP/op-$mode.log"
+done
 
 import get_fail "$TMP/i3.out" --apply
 expect "failed get by id stops the run" "op item get bdk1 failed" "$TMP/i3.out"

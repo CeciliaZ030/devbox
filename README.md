@@ -77,7 +77,7 @@ op signin
 secrets/op-import-phase1.py --apply --official-toml <path>/official_apps.secrets.toml
 ```
 
-Leave out `--official-toml` to skip the official app keys. `--vault NAME` and `--zshenv PATH` change the defaults. The script reads values from `~/.zshenv`, the shell environment and the TOML file.
+The script needs Python 3.11 or newer. macOS `/usr/bin/python3` is 3.9, so use Homebrew's. Leave out `--official-toml` to skip the official app keys. `--vault NAME` and `--zshenv PATH` change the defaults. The script reads values from `~/.zshenv`, the shell environment and the TOML file.
 
 - The dry run prints item/field, source and status for each entry. It never calls `op`.
 - Values never reach stdout, stderr, argv or logs. Each item goes through a 0600 JSON template in a private temp dir, which `op item create|edit --template` reads.

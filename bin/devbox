@@ -402,12 +402,20 @@ cmd_handoff() {
     else
       ahead=$(git -C "$dir" rev-list --count HEAD --not --remotes 2>/dev/null || echo 0)
     fi
+    state="${dirty} changed, ${ahead} unpushed"
+    local gitdir
+    gitdir=$(git -C "$dir" rev-parse --absolute-git-dir)
+    if [ -e "$gitdir/MERGE_HEAD" ] || [ -d "$gitdir/rebase-merge" ] || [ -d "$gitdir/rebase-apply" ] ||
+      [ -e "$gitdir/CHERRY_PICK_HEAD" ] || [ -e "$gitdir/REVERT_HEAD" ] || [ -d "$gitdir/sequencer" ]; then
+      printf '  REPORT  %s: %s has a merge, rebase or revert in progress, %s\n' "$dir" "${branch:-detached HEAD}" "$state"
+      attention=$((attention + 1))
+      continue
+    fi
     if [ "$dirty" -eq 0 ] && [ "$ahead" -eq 0 ]; then
       clean=$((clean + 1))
       continue
     fi
 
-    state="${dirty} changed, ${ahead} unpushed"
     if [ -z "$branch" ]; then
       printf '  REPORT  %s: detached HEAD, %s\n' "$dir" "$state"
       attention=$((attention + 1))
@@ -421,14 +429,6 @@ cmd_handoff() {
         continue
         ;;
     esac
-    local gitdir
-    gitdir=$(git -C "$dir" rev-parse --absolute-git-dir)
-    if [ -e "$gitdir/MERGE_HEAD" ] || [ -d "$gitdir/rebase-merge" ] || [ -d "$gitdir/rebase-apply" ] ||
-      [ -e "$gitdir/CHERRY_PICK_HEAD" ]; then
-      printf '  REPORT  %s: %s has a merge or rebase in progress, %s\n' "$dir" "$branch" "$state"
-      attention=$((attention + 1))
-      continue
-    fi
     if ! git -C "$dir" remote get-url origin >/dev/null 2>&1; then
       printf '  REPORT  %s: %s has no origin remote, %s\n' "$dir" "$branch" "$state"
       attention=$((attention + 1))

@@ -1,7 +1,10 @@
 #!/usr/bin/env -S python3 -I
 """Phase 1 import into the 1Password "Aomi Dev" vault. See README.md."""
-import argparse, json, os, re, shutil, subprocess, tempfile
+import argparse, json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
+
+if sys.version_info < (3, 11):
+    raise SystemExit(f"op-import-phase1.py needs Python 3.11 or newer for tomllib. This is {sys.version.split()[0]}.")
 
 HOME = Path.home()
 
@@ -212,15 +215,20 @@ class OnePassword:
             f"op item list failed in vault {self.vault!r}. Nothing was written for {title!r}.",
         )
         try:
-            matches = [i for i in json.loads(listing or "[]") if i.get("title") == title]
-        except (ValueError, AttributeError):
+            items = json.loads(listing)
+        except ValueError:
+            items = None
+        if not isinstance(items, list) or not all(
+            isinstance(i, dict) and isinstance(i.get("id"), str) and isinstance(i.get("title"), str) for i in items
+        ):
             raise SystemExit(f"op item list returned unreadable output. Nothing was written for {title!r}.")
+        matches = [i for i in items if i["title"] == title]
         if not matches:
             return None
         if len(matches) > 1:
-            ids = ", ".join(i.get("id", "?") for i in matches)
+            ids = ", ".join(i["id"] for i in matches)
             raise SystemExit(f"{len(matches)} items are titled {title!r} ({ids}). Merge them by hand, then rerun.")
-        item_id = matches[0].get("id")
+        item_id = matches[0]["id"]
         output = self._run(
             ["op", "item", "get", item_id, "--vault", self.vault, "--format", "json"],
             f"op item get {item_id} failed. Nothing was written for {title!r}.",
