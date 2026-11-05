@@ -126,7 +126,7 @@ WantedBy=multi-user.target"
   fi
   git config --global --unset-all credential.https://github.com.helper || true
   git config --global --add credential.https://github.com.helper ''
-  git config --global --add credential.https://github.com.helper "!GH_CONFIG_DIR=$GH_CONFIG_DIR gh auth git-credential"
+  git config --global --add credential.https://github.com.helper "!env -u GITHUB_TOKEN GH_CONFIG_DIR=$GH_CONFIG_DIR gh auth git-credential"
 
   log "1Password CLI"
   if have op; then skip "op $(op --version)"; else
@@ -309,7 +309,7 @@ cmd_doctor() {
   log "tools"
   check "devbox-boot.service enabled" systemctl is-enabled devbox-boot.service
   check "gh can read product-mono" env -u GITHUB_TOKEN GH_CONFIG_DIR="$HOME/.config/gh-devbox" gh api repos/aomi-labs/product-mono
-  check "git fetches product-mono" env -u GITHUB_TOKEN git -C "$PRODUCT_MONO_DIR" ls-remote -q origin HEAD
+  check "git fetches product-mono" git -C "$PRODUCT_MONO_DIR" ls-remote -q origin HEAD
   check "rustup toolchain from rust-toolchain.toml" sh -c "cd '$PRODUCT_MONO_DIR' && rustup show active-toolchain"
   check "aomi-dev on PATH" aomi-dev --help
   check "aomi-dev host dir is the persistent symlink" test -L "$AOMI_DEV_HOST"
