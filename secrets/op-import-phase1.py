@@ -136,7 +136,6 @@ class Plan:
         Entry("PARA_TEST_AGENT_ADDRESS", "Para Staging", "test_agent_address", "zshenv:PARA_TEST_AGENT_ADDRESS", "STRING", optional=True),
         Entry("PIMLICO_API_KEY", "Pimlico", "credential", "zshenv:PIMLICO_API_KEY", optional=True),
         Entry("PIMLICO_SPONSORSHIP_POLICY_ID", "Pimlico", "sponsorship_policy_id", "zshenv:PIMLICO_SPONSORSHIP_POLICY_ID", "STRING", optional=True),
-        Entry("BANANA_PRIVATE_KEY", "Banana Test Wallet", "private_key", "zshenv:BANANA_PRIVATE_KEY"),
         Entry("AOMI_BOT_TOKEN_ENCRYPTION_KEY", "Backend Dev Keys", "bot_token_encryption_key", "generate:hex32"),
         Entry("AOMI_APP_SECRET_KEY", "Backend Dev Keys", "app_secret_key", "generate:app-secret-key"),
     ]

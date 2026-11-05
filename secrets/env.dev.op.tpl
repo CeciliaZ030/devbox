@@ -39,8 +39,8 @@ PARA_ENVIRONMENT=beta
 # PIMLICO_API_KEY="op://Aomi Dev/Pimlico/credential"
 # PIMLICO_SPONSORSHIP_POLICY_ID="op://Aomi Dev/Pimlico/sponsorship_policy_id"
 
-# Funded test wallet for local live acceptance runs (examples/task-api).
-BANANA_PRIVATE_KEY="op://Aomi Dev/Banana Test Wallet/private_key"
+# The funded test wallet for examples/task-api lives in Cecilia's personal
+# vault. The VM service account cannot read it, so this stays unset here.
 
 # Official bundle app keys, rendered from official_apps.secrets.op.tpl.
 # AOMI_OFFICIAL_APP_SECRETS_TOML=/home/<user>/.config/aomi/official_apps.secrets.toml
