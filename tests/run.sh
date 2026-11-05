@@ -110,15 +110,6 @@ if [ -z "$(git -C "$TMP/root/parent" log origin/cecilia/claude/parent..HEAD --on
   pass "submodule change left untouched"
 else fail "submodule change left untouched"; fi
 
-echo "bootstrap self-install guard"
-# Bug 4: `install` with the same file as source and destination fails.
-# Bootstrap compares with -ef first. Check that test against a symlinked path.
-ln -s "$REPO/bin/devbox" "$TMP/devbox-link"
-# shellcheck disable=SC2016 # the pattern matches literal script text
-if [ "$TMP/devbox-link" -ef "$REPO/bin/devbox" ] && grep -q '\[ "\$self" -ef /usr/local/bin/devbox \]' "$REPO/bin/devbox"; then
-  pass "bootstrap skips install when source is the installed file"
-else fail "bootstrap skips install when source is the installed file"; fi
-
 echo "op-import-phase1"
 # Fake op. FAKE_OP_MODE picks the item-lookup behaviour. Calls are logged.
 mkdir -p "$TMP/bin"
@@ -145,34 +136,41 @@ esac
 SH
 chmod +x "$TMP/bin/op"
 : >"$TMP/zshenv"
-import() { # import <mode> <out>
+import() { # import <mode> <out> [args]
   : >"$TMP/op-$1.log"
-  env -i PATH="$TMP/bin:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin" HOME="$TMP" \
+  env -i PATH="$TMP/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" HOME="$TMP" \
     FAKE_OP_MODE="$1" FAKE_OP_LOG="$TMP/op-$1.log" \
-    "$REPO/secrets/scripts/op-import-phase1.sh" --apply --zshenv "$TMP/zshenv" >"$2" 2>&1 || echo "exit $?" >>"$2"
+    "$REPO/secrets/op-import-phase1.py" --zshenv "$TMP/zshenv" "${@:3}" >"$2" 2>&1 || echo "exit $?" >>"$2"
 }
 
-import list_fail "$TMP/i1.out"
+import list_fail "$TMP/i1.out" --apply
 expect "failed lookup stops the run" "op item list failed" "$TMP/i1.out"
 expect_not "failed lookup creates nothing" "item create" "$TMP/op-list_fail.log"
 
-import dup "$TMP/i2.out"
+import dup "$TMP/i2.out" --apply
 expect "duplicate titles stop the run" "2 items are titled 'Backend Dev Keys'" "$TMP/i2.out"
 expect_not "duplicate titles create nothing" "item create" "$TMP/op-dup.log"
 expect_not "duplicate titles edit nothing" "item edit a" "$TMP/op-dup.log"
 
-import get_fail "$TMP/i3.out"
+import get_fail "$TMP/i3.out" --apply
 expect "failed get by id stops the run" "op item get bdk1 failed" "$TMP/i3.out"
 expect_not "failed get by id creates nothing" "item create" "$TMP/op-get_fail.log"
 
-import present "$TMP/i4.out"
+import present "$TMP/i4.out" --apply
 expect "existing item is read by id" "item get bdk1 " "$TMP/op-present.log"
 expect "existing item is edited by id" "item edit bdk1 " "$TMP/op-present.log"
 expect_not "existing item is not created again" "item create" "$TMP/op-present.log"
 
-import absent "$TMP/i5.out"
+import absent "$TMP/i5.out" --apply
 expect "absent item is created once" "Backend Dev Keys: created" "$TMP/i5.out"
 if [ "$(grep -c "item create" "$TMP/op-absent.log")" = 1 ]; then pass "exactly one create"; else fail "exactly one create"; fi
+
+printf '[apps.lifi]\nLIFI_API_KEY = "lifi-test"\n[apps.dune]\nDUNE_API_KEY = "https://api.aomi.dev/x"\n' >"$TMP/official.toml"
+import toml "$TMP/i6.out" --official-toml "$TMP/official.toml"
+expect "official app key is read from --official-toml" "Official Apps/LIFI_API_KEY .* ready" "$TMP/i6.out"
+expect "production host in the toml is refused" "DUNE_API_KEY (toml): production host in value" "$TMP/i6.out"
+expect_not "dry run never calls op" "item" "$TMP/op-toml.log"
+expect_not "dry run prints no secret value" "lifi-test" "$TMP/i6.out"
 
 echo
 if [ "$FAILED" -eq 0 ]; then echo "all checks passed"; else

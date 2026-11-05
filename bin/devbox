@@ -281,29 +281,24 @@ cmd_doctor() {
   }
   export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
-  log "boat"
-  check "boat WireGuard tunnel wg0" ip link show wg0
-  check "boat agent listening on TCP 8911" sh -c 'ss -ltn | grep -q ":8911 "'
-  check "devbox-boot.service enabled" systemctl is-enabled devbox-boot.service
-  printf '        disk free: %s\n' "$(df -h --output=avail "$HOME" | tail -1 | tr -d ' ')"
-
   log "tools"
+  check "devbox-boot.service enabled" systemctl is-enabled devbox-boot.service
   check "gh signed in" gh auth status
   check "rustup toolchain from rust-toolchain.toml" sh -c "cd '$PRODUCT_MONO_DIR' && rustup show active-toolchain"
   check "aomi-dev on PATH" aomi-dev --help
   check "aomi-dev host dir is the persistent symlink" test -L "$AOMI_DEV_HOST"
-  [ -f "$AOMI_DEV_HOST/policy.json" ] && printf '        policy: %s\n' "$(tr -d ' \n' <"$AOMI_DEV_HOST/policy.json")"
 
   log "PostgreSQL"
   check "postgres $PG_MAJOR on 127.0.0.1:$PG_PORT" sh -c \
     "PGPASSWORD=postgres psql -h 127.0.0.1 -p $PG_PORT -U postgres -d postgres -tAc 'show server_version' | grep -q '^$PG_MAJOR'"
 
   log "Tailscale"
-  if [ -c /dev/net/tun ]; then echo "        /dev/net/tun present"; else echo "        /dev/net/tun missing (userspace networking)"; fi
-  check "tailscale up" tailscale status
-  if have tailscale && tailscale status --json >/dev/null 2>&1; then
-    printf '        name: %s\n' "$(tailscale status --json | jq -r '.Self.DNSName')"
-    printf '        key expiry: %s\n' "$(tailscale status --json | jq -r '.Self.KeyExpiry // "disabled"')"
+  local ts
+  ts=$(tailscale status --json 2>/dev/null || true)
+  check "tailscale up" [ "$(printf '%s' "$ts" | jq -r .BackendState 2>/dev/null)" = Running ]
+  if [ -n "$ts" ]; then
+    printf '        name: %s\n' "$(printf '%s' "$ts" | jq -r '.Self.DNSName')"
+    printf '        key expiry: %s\n' "$(printf '%s' "$ts" | jq -r '.Self.KeyExpiry // "disabled"')"
   fi
 
   log "T3 Code"
@@ -373,7 +368,7 @@ cmd_handoff() {
     done | sed 's#/\.git$##' | sort -u
   )
 
-  local pushed=0 clean=0 attention=0 dir branch dirty ahead upstream state ok subs
+  local pushed=0 clean=0 attention=0 dir branch dirty ahead upstream state subs
   while IFS= read -r dir; do
     [ -n "$dir" ] || continue
     # Submodules are checked through their parent checkout below.
@@ -461,11 +456,6 @@ cmd_handoff() {
     local set_upstream=""
     [ -n "$upstream" ] || set_upstream="--set-upstream"
     if git -C "$dir" push -q $set_upstream origin "$branch" </dev/null; then
-      ok=1
-    else
-      ok=0
-    fi
-    if [ "$ok" -eq 1 ]; then
       printf '  PUSHED  %s: %s\n' "$dir" "$branch"
       pushed=$((pushed + 1))
     else

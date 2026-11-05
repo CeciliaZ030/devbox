@@ -1,8 +1,5 @@
 # Official bundle app keys for the backend on the boat.dev VM.
-# Render with: op inject -i official_apps.secrets.op.tpl -o ~/.config/aomi/official_apps.secrets.toml
-# Then chmod 600 the output and set AOMI_OFFICIAL_APP_SECRETS_TOML to its path.
-# Slots match the 12 stray copies under product-mono-worktrees (schema 1).
-# Requires op-import-phase1.sh --include-official-apps. See README.
+# References into the "Aomi Dev" vault. Never add a production value here.
 
 schema = 1
 

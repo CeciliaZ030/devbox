@@ -1,37 +1,9 @@
-#!/usr/bin/env bash
-# Phase 1 import into the 1Password "Aomi Dev" vault.
-#
-# Cecilia runs this once on her Mac after the 1Password Business account and
-# the "Aomi Dev" vault exist. It reads each dev or staging value from where it
-# lives today and creates or updates one 1Password item per provider.
-#
-# Usage:
-#   op-import-phase1.sh                 dry run (default). No op login needed.
-#   op-import-phase1.sh --apply         write to 1Password (needs `op signin`).
-#   op-import-phase1.sh --check-guard   show what the production guard refuses.
-#
-# Options:
-#   --vault NAME              target vault (default "Aomi Dev")
-#   --include-official-apps   also import the official bundle app keys
-#   --official-toml PATH      read official app keys from this file
-#   --zshenv PATH             shell env file to read (default ~/.zshenv)
-#
-# Safety:
-#   * Values never reach stdout, stderr, argv or logs. They move from the
-#     source file into a 0600 JSON template in a private temp dir, which
-#     `op item create|edit --template` reads and the script then deletes.
-#   * Any variable, item, field, vault or URL host that looks like production
-#     stops the run before the first write.
-#   * Existing fields that are already set are overwritten only for imported
-#     values. Generated dev keys are created once and never replaced.
-set -euo pipefail
-
-IFS= read -r -d '' PROGRAM <<'PY' || true
-import argparse, glob, json, os, re, shutil, subprocess, sys, tempfile
+#!/usr/bin/env -S python3 -I
+"""Phase 1 import into the 1Password "Aomi Dev" vault. See README.md."""
+import argparse, json, os, re, shutil, subprocess, tempfile
 from pathlib import Path
 
 HOME = Path.home()
-CODE = HOME / "Code"
 
 
 class ProdGuard:
@@ -129,10 +101,6 @@ class Sources:
             return (value or None), str(self.official_path)
         if kind == "generate":
             return None, f"generate ({ref})"
-        if kind == "env":
-            if os.environ.get(ref):
-                return os.environ[ref], "shell environment"
-            return None, "not found on this Mac"
         raise SystemExit(f"unknown source kind for {entry.env}")
 
     @staticmethod
@@ -143,34 +111,6 @@ class Sources:
         if kind == "app-secret-key":
             return "dev-1:" + secrets.token_hex(32)
         raise SystemExit(f"unknown generator {kind}")
-
-
-class OfficialToml:
-    ROOTS = [CODE / "product-mono-worktrees", CODE / ".worktrees"]
-    PREFERRED = [
-        CODE / "product-mono-worktrees/migration-retry-main/aomi/bin/backend/official_apps.secrets.toml",
-        CODE / "product-mono-worktrees/verify-staging-release-20260917/aomi/bin/backend/official_apps.secrets.toml",
-    ]
-
-    @classmethod
-    def copies(cls):
-        found = []
-        for root in cls.ROOTS:
-            found += glob.glob(str(root / "**/aomi/bin/backend/official_apps.secrets.toml"), recursive=True)
-        return sorted(set(found))
-
-    @classmethod
-    def default(cls):
-        for path in cls.PREFERRED:
-            if path.exists():
-                return path
-        copies = cls.copies()
-        return Path(copies[0]) if copies else None
-
-    @classmethod
-    def identical(cls, copies):
-        blobs = {Path(c).read_bytes() for c in copies}
-        return len(blobs) <= 1
 
 
 class Plan:
@@ -207,12 +147,12 @@ class Plan:
         self.args = args
         self.guard = ProdGuard()
         self.entries = list(self.BASE)
-        if args.include_official_apps:
+        if args.official_toml:
             self.entries += [
                 Entry(f"{slot} (toml)", "Official Apps", slot, f"toml:{app}.{slot}")
                 for app, slot in self.OFFICIAL_SLOTS
             ]
-        self.sources = Sources(args.zshenv, args.official_toml if args.include_official_apps else None)
+        self.sources = Sources(args.zshenv, args.official_toml)
 
     def resolve(self):
         refused = []
@@ -238,45 +178,6 @@ class Plan:
                 entry.status = "missing (optional)" if entry.optional else "MISSING"
         return refused
 
-    def report(self, refused):
-        width = (20, 26, 30, 44)
-        print(f"vault: {self.args.vault}")
-        header = ("ITEM", "FIELD", "ENV NAME", "SOURCE")
-        print("  ".join(h.ljust(w) for h, w in zip(header, width)) + "  STATUS")
-        for e in self.entries:
-            origin = e.origin.replace(str(HOME), "~")
-            if len(origin) > width[3]:
-                origin = "..." + origin[-(width[3] - 3):]
-            cols = (e.item, e.field, e.env, origin)
-            print("  ".join(c.ljust(w) for c, w in zip(cols, width)) + f"  {e.status}")
-        if not self.args.include_official_apps:
-            print("Official Apps        (8 slots)                   skipped: pass --include-official-apps")
-        counts = {}
-        for e in self.entries:
-            key = e.status.split(" ")[0]
-            counts[key] = counts.get(key, 0) + 1
-        items = sorted({e.item for e in self.entries})
-        print(f"\nsummary: {len(items)} items, {len(self.entries)} fields: "
-              + ", ".join(f"{v} {k}" for k, v in sorted(counts.items())))
-        copies = OfficialToml.copies()
-        if copies:
-            same = "identical" if OfficialToml.identical(copies) else "DIFFERENT"
-            print(f"official_apps.secrets.toml: {len(copies)} stray copies found, contents {same}")
-        self.report_unmapped()
-        if refused:
-            print("\nrefused entries:")
-            for name, reason in refused:
-                print(f"  {name}: {reason}")
-
-    def report_unmapped(self):
-        mapped = {e.source.partition(":")[2] for e in self.entries if e.source.startswith("zshenv:")}
-        names = sorted(n for n in self.sources.zshenv if n not in mapped and n != "PATH")
-        refused = [n for n in names if self.guard.name_reason(n)]
-        other = [n for n in names if n not in refused]
-        print(f"\nother names in {str(self.sources.zshenv_path).replace(str(HOME), '~')} (not imported in phase 1):")
-        print(f"  refused as production-looking ({len(refused)}): {', '.join(refused) or '-'}")
-        print(f"  out of phase 1 scope ({len(other)}): {', '.join(other) or '-'}")
-
 
 class OnePassword:
     """Thin wrapper over the op CLI. Output is captured and never printed."""
@@ -287,8 +188,7 @@ class OnePassword:
             raise SystemExit("op CLI not found. Install it and run `op signin` first.")
         self._run(["op", "whoami"], "op is not signed in. Run `op signin`.")
         self._run(["op", "vault", "get", vault], f"vault {vault!r} not found or not readable.")
-        help_text = subprocess.run(["op", "item", "edit", "--help"], capture_output=True, text=True).stdout
-        if "--template" not in help_text:
+        if "--template" not in self._run(["op", "item", "edit", "--help"], "op item edit --help failed."):
             raise SystemExit("this op version lacks `op item edit --template`. Update the op CLI.")
         self.tmp = Path(tempfile.mkdtemp(prefix="op-import-"))
         os.chmod(self.tmp, 0o700)
@@ -307,14 +207,12 @@ class OnePassword:
         same title, stops the run. A wrong "absent" answer would create a
         duplicate item and regenerate the dev encryption keys.
         """
-        listing = subprocess.run(
+        listing = self._run(
             ["op", "item", "list", "--vault", self.vault, "--format", "json"],
-            capture_output=True, text=True,
+            f"op item list failed in vault {self.vault!r}. Nothing was written for {title!r}.",
         )
-        if listing.returncode != 0:
-            raise SystemExit(f"op item list failed in vault {self.vault!r} (exit {listing.returncode}). Nothing was written for {title!r}.")
         try:
-            matches = [i for i in json.loads(listing.stdout or "[]") if i.get("title") == title]
+            matches = [i for i in json.loads(listing or "[]") if i.get("title") == title]
         except (ValueError, AttributeError):
             raise SystemExit(f"op item list returned unreadable output. Nothing was written for {title!r}.")
         if not matches:
@@ -323,14 +221,12 @@ class OnePassword:
             ids = ", ".join(i.get("id", "?") for i in matches)
             raise SystemExit(f"{len(matches)} items are titled {title!r} ({ids}). Merge them by hand, then rerun.")
         item_id = matches[0].get("id")
-        result = subprocess.run(
+        output = self._run(
             ["op", "item", "get", item_id, "--vault", self.vault, "--format", "json"],
-            capture_output=True, text=True,
+            f"op item get {item_id} failed. Nothing was written for {title!r}.",
         )
-        if result.returncode != 0:
-            raise SystemExit(f"op item get {item_id} failed (exit {result.returncode}). Nothing was written for {title!r}.")
         try:
-            item = json.loads(result.stdout)
+            item = json.loads(output)
         except ValueError:
             raise SystemExit(f"op item get {item_id} returned unreadable output. Nothing was written for {title!r}.")
         if item.get("id") != item_id:
@@ -370,65 +266,33 @@ class OnePassword:
                 cmd = ["op", "item", "edit", existing["id"], "--vault", self.vault, f"--template={path}"]
             else:
                 cmd = ["op", "item", "create", "--vault", self.vault, f"--template={path}"]
-            result = subprocess.run(cmd, capture_output=True, text=True)
+            self._run(cmd, f"op failed on item {title!r}. Values were not printed.")
         finally:
             path.unlink(missing_ok=True)
-        if result.returncode != 0:
-            raise SystemExit(f"op failed on item {title!r} (exit {result.returncode}). Values were not printed.")
         return ("updated " if existing else "created ") + ", ".join(changed)
 
     def close(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
 
-def check_guard():
-    guard = ProdGuard()
-    samples = [
-        ("name", "AOMI_ADMIN_SERVICE_PRIVATE_KEY_PRODUCTION"),
-        ("name", "PRODUCTION_ADMIN_PRIVATE_KEY"),
-        ("name", "TF_TOKEN_PRODUCTION"),
-        ("name", "AOMI_STRIPE_SECRET_KEY_PROD"),
-        ("name", "AOMI_PORTAL_SERVICE_PRIVATE_KEY_STAGING"),
-        ("name", "ANTHROPIC_API_KEY"),
-        ("label", "Aomi Prod"),
-        ("label", "Aomi Dev"),
-        ("value", "https://api.aomi.dev/v1"),
-        ("value", "https://prometheus-prod-56-prod-us-east-2.grafana.net/api"),
-        ("value", "https://chat-staging.aomi.dev"),
-        ("value", "http://localhost:8080"),
-    ]
-    for kind, sample in samples:
-        reason = {"name": guard.name_reason, "label": guard.label_reason, "value": guard.value_reason}[kind](sample)
-        print(f"  {kind:<5} {sample:<62} {'REFUSED: ' + reason if reason else 'allowed'}")
-
-
 def main():
-    parser = argparse.ArgumentParser(prog="op-import-phase1.sh")
+    parser = argparse.ArgumentParser(prog="op-import-phase1.py")
     parser.add_argument("--apply", action="store_true")
-    parser.add_argument("--check-guard", action="store_true")
     parser.add_argument("--vault", default="Aomi Dev")
-    parser.add_argument("--include-official-apps", action="store_true")
     parser.add_argument("--official-toml", type=Path, default=None)
     parser.add_argument("--zshenv", type=Path, default=HOME / ".zshenv")
     args = parser.parse_args()
-
-    if args.check_guard:
-        print("production guard self-check:")
-        check_guard()
-        return
-    if args.include_official_apps:
-        args.official_toml = args.official_toml or OfficialToml.default()
-        if not args.official_toml or not args.official_toml.exists():
-            raise SystemExit("no official_apps.secrets.toml found. Pass --official-toml PATH.")
+    if args.official_toml and not args.official_toml.is_file():
+        raise SystemExit(f"--official-toml {args.official_toml} is not a file.")
 
     plan = Plan(args)
     refused = plan.resolve()
-    print(f"op-import-phase1: {'APPLY' if args.apply else 'DRY RUN (no op calls, nothing written)'}")
-    plan.report(refused)
+    for e in plan.entries:
+        print(f"{e.item}/{e.field}  {e.origin.replace(str(HOME), '~')}  {e.status}")
     if refused:
-        raise SystemExit("\nstopping: production-looking entries present. Nothing was written.")
+        raise SystemExit("\n".join(["refused:"] + [f"  {name}: {reason}" for name, reason in refused]
+                                   + ["Nothing was written."]))
     if not args.apply:
-        print("\nre-run with --apply after `op signin` to write these items.")
         return
 
     op = OnePassword(args.vault)
@@ -436,9 +300,8 @@ def main():
         by_item = {}
         for entry in plan.entries:
             by_item.setdefault(entry.item, []).append(entry)
-        print()
         for title, entries in by_item.items():
-            print(f"  {title}: {op.upsert(title, entries)}")
+            print(f"{title}: {op.upsert(title, entries)}")
     finally:
         op.close()
         for entry in plan.entries:
@@ -446,6 +309,3 @@ def main():
 
 
 main()
-PY
-
-exec python3 -I -c "$PROGRAM" "$@"
