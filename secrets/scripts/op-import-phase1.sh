@@ -301,11 +301,41 @@ class OnePassword:
         return result.stdout
 
     def get(self, title):
-        result = subprocess.run(
-            ["op", "item", "get", title, "--vault", self.vault, "--format", "json"],
+        """Returns the one item titled `title`, or None when the vault has none.
+
+        Fails closed: a failed or unparseable listing, or two items with the
+        same title, stops the run. A wrong "absent" answer would create a
+        duplicate item and regenerate the dev encryption keys.
+        """
+        listing = subprocess.run(
+            ["op", "item", "list", "--vault", self.vault, "--format", "json"],
             capture_output=True, text=True,
         )
-        return json.loads(result.stdout) if result.returncode == 0 else None
+        if listing.returncode != 0:
+            raise SystemExit(f"op item list failed in vault {self.vault!r} (exit {listing.returncode}). Nothing was written for {title!r}.")
+        try:
+            matches = [i for i in json.loads(listing.stdout or "[]") if i.get("title") == title]
+        except (ValueError, AttributeError):
+            raise SystemExit(f"op item list returned unreadable output. Nothing was written for {title!r}.")
+        if not matches:
+            return None
+        if len(matches) > 1:
+            ids = ", ".join(i.get("id", "?") for i in matches)
+            raise SystemExit(f"{len(matches)} items are titled {title!r} ({ids}). Merge them by hand, then rerun.")
+        item_id = matches[0].get("id")
+        result = subprocess.run(
+            ["op", "item", "get", item_id, "--vault", self.vault, "--format", "json"],
+            capture_output=True, text=True,
+        )
+        if result.returncode != 0:
+            raise SystemExit(f"op item get {item_id} failed (exit {result.returncode}). Nothing was written for {title!r}.")
+        try:
+            item = json.loads(result.stdout)
+        except ValueError:
+            raise SystemExit(f"op item get {item_id} returned unreadable output. Nothing was written for {title!r}.")
+        if item.get("id") != item_id:
+            raise SystemExit(f"op item get {item_id} returned a different item. Nothing was written for {title!r}.")
+        return item
 
     def upsert(self, title, entries):
         existing = self.get(title)

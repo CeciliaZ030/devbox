@@ -67,7 +67,13 @@ cmd_bootstrap() {
   log "devbox on PATH and boot unit"
   # Snapshots keep /usr/local and enabled units. They drop ~/.cache and
   # firewall rules, so a oneshot unit restores both at every resume.
-  sudo install -m 0755 "$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" /usr/local/bin/devbox
+  local self
+  self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  if [ "$self" -ef /usr/local/bin/devbox ]; then
+    skip "running the installed copy"
+  else
+    sudo install -m 0755 "$self" /usr/local/bin/devbox
+  fi
   local unit
   unit="[Unit]
 Description=devbox: restore state that boat snapshots drop
@@ -367,20 +373,37 @@ cmd_handoff() {
     done | sed 's#/\.git$##' | sort -u
   )
 
-  local pushed=0 clean=0 attention=0 dir branch dirty ahead upstream state ok
+  local pushed=0 clean=0 attention=0 dir branch dirty ahead upstream state ok subs
   while IFS= read -r dir; do
     [ -n "$dir" ] || continue
-    # Submodules belong to their parent checkout.
+    # Submodules are checked through their parent checkout below.
     [ -z "$(git -C "$dir" rev-parse --show-superproject-working-tree 2>/dev/null)" ] || continue
     git -C "$dir" rev-parse --git-dir >/dev/null 2>&1 || continue
+
+    # A submodule with changes or commits on no remote would stay behind
+    # when the parent is pushed. Report the parent and leave it alone.
+    subs=""
+    if [ -f "$dir/.gitmodules" ]; then
+      # shellcheck disable=SC2016 # git submodule foreach expands these
+      subs=$(git -C "$dir" submodule foreach --quiet --recursive \
+        'if [ -n "$(git status --porcelain)" ] || [ "$(git rev-list --count HEAD --not --remotes)" -gt 0 ]; then echo "$displaypath"; fi' \
+        2>/dev/null | paste -sd, - || true)
+    fi
+    if [ -n "$subs" ]; then
+      printf '  REPORT  %s: submodule work not pushed in %s\n' "$dir" "$subs"
+      attention=$((attention + 1))
+      continue
+    fi
 
     dirty=$(git -C "$dir" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
     branch=$(git -C "$dir" symbolic-ref --short -q HEAD || true)
     upstream=$(git -C "$dir" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)
-    if [ -z "$branch" ]; then
-      ahead=0
-    elif [ -n "$upstream" ]; then
-      ahead=$(git -C "$dir" rev-list --count '@{u}..HEAD' 2>/dev/null || echo 0)
+    # Publication is measured against origin/<branch>, the ref the push
+    # targets. Without that ref, or on a detached HEAD, any commit that no
+    # remote ref contains counts as unpushed. Refs are as of the last fetch:
+    # a stale ref only turns into a no-op or a rejected push, both handled.
+    if [ -n "$branch" ] && git -C "$dir" rev-parse -q --verify "refs/remotes/origin/$branch" >/dev/null; then
+      ahead=$(git -C "$dir" rev-list --count "refs/remotes/origin/$branch..HEAD" 2>/dev/null || echo 0)
     else
       ahead=$(git -C "$dir" rev-list --count HEAD --not --remotes 2>/dev/null || echo 0)
     fi

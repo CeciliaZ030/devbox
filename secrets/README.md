@@ -68,6 +68,7 @@ reference.
 - It writes each item through a 0600 JSON template in a private temp dir. Values never go to argv, stdout or logs.
 - It refuses production-looking variable names, item names, vault names and URL hosts. One refusal stops the run before any write.
 - It merges into an existing item. Generated dev keys are created once and never replaced.
+- It looks items up by exact title in `op item list`, then reads and edits the match by ID. It creates an item only when the listing succeeds and holds no item with that title. A failed listing, a failed read or two items with the same title stop the run. A wrong "absent" answer would create a duplicate and regenerate the dev keys.
 - `--check-guard` prints what the guard refuses.
 
 ## Dry run on 2026-11-05

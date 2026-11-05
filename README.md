@@ -105,13 +105,20 @@ It scans each root for git checkouts and linked worktrees, four levels deep. It 
 
 Set `DEVBOX_ROOTS` to a colon-separated list to change them.
 
+A commit counts as unpushed when `origin/<branch>` lacks it. That ref is what the push targets. When `origin/<branch>` does not exist, or HEAD is detached, a commit counts as unpushed when no remote ref contains it. Handoff reads remote refs as of the last fetch. A stale ref leads to a no-op push or a rejected push, and both are handled.
+
 For each checkout with changed files or unpushed commits:
 
 - On a `cecilia/*` branch, it runs `git add -A`, commits `wip: devbox handoff from <host>` and pushes to the same branch on origin. A new branch gets `--set-upstream`. The WIP commit uses `--no-verify` so lint hooks cannot block it.
 - On any other branch, a detached HEAD, a merge or rebase in progress, or a repo without origin, it touches nothing and prints a `REPORT` line.
+- When a submodule has changed files or commits that no remote has, it reports the parent checkout and touches nothing there. Pushing the parent alone would leave the submodule work behind.
 - A rejected push prints a `REPORT` line. It never force-pushes and never stashes.
 
 It exits non-zero when any line needs attention.
+
+## Tests
+
+`tests/run.sh` runs mocked checks in a temp dir. It uses local bare repos for handoff and a fake `op` for the secrets import. It needs no network and no 1Password login.
 
 ## iOS Shortcut
 
