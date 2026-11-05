@@ -20,6 +20,8 @@ The Mac runs the frontend and daily work. The VM runs Rust only: product-mono ba
 boat new --type large --ttl 28800 --name devbox
 ```
 
+The free trial caps auto-stop at 2 hours. Use `--ttl 7200` until the plan is paid.
+
 The `large` size has 8 vCPU, 16 GB of RAM and a 111 GB disk. boat runs it in the EU. `--ttl 28800` stops it 8 hours after each start or resume. The timer is fixed from the start. SSH and `boat exec` do not push it back. Run `boat extend <id> --hours N` to set a new remaining time.
 
 A stop removes the machine and keeps the disk for at least 14 days. A resume is a reboot: enabled systemd services start again, and the IP address and hostname change.
@@ -28,9 +30,12 @@ A stop removes the machine and keeps the disk for at least 14 days. A resume is 
 
 ```bash
 boat ssh <id>
-git clone https://github.com/CeciliaZ030/devbox ~/code/devbox
+gh auth login
+gh repo clone CeciliaZ030/devbox ~/code/devbox
 ~/code/devbox/bin/devbox bootstrap
 ```
+
+This repo is private, so sign in with `gh` before cloning. boat VMs ship with `gh`. Create the 1Password service account first: Developer, then Service Account, read access to "Aomi Dev" only. Its vault access is fixed at creation, so the vault must exist before it.
 
 Bootstrap asks for three things the first time. It opens `gh auth login` in the browser. It asks you to paste the 1Password service account token. It prints the Tailscale login URL.
 
