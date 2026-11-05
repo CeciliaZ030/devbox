@@ -169,10 +169,16 @@ WantedBy=multi-user.target"
   fi
 
   log "Rust toolchain from product-mono/rust-toolchain.toml"
-  if ! have rustup; then
+  # boat images ship rustup in /usr/local/cargo with RUSTUP_HOME set and
+  # CARGO_HOME unset. rustup then looks for itself in ~/.cargo and fails, so
+  # point CARGO_HOME at the directory that holds the existing rustup.
+  if have rustup; then
+    export CARGO_HOME="${CARGO_HOME:-$(dirname "$(dirname "$(command -v rustup)")")}"
+  else
     curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+    export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
   fi
-  export PATH="$HOME/.cargo/bin:$PATH"
+  export PATH="$CARGO_HOME/bin:$PATH"
   local toolchain_file="$PRODUCT_MONO_DIR/rust-toolchain.toml" channel components
   channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$toolchain_file")
   components=$(sed -n 's/^components *= *\[\(.*\)\]/\1/p' "$toolchain_file" | tr -d '" ')
