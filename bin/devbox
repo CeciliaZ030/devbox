@@ -211,7 +211,7 @@ WantedBy=multi-user.target"
   python3 "$PRODUCT_MONO_DIR/.agents/skills/aomi-workflow/scripts/install"
   export PATH="$HOME/.local/bin:$PATH"
 
-  log "aomi-dev host policy (cache_gib 60, cargo_lanes 2, reserve_gib 15, stop_free_gib 8, max_jobs 4, memory_reserve_gib 2)"
+  log "aomi-dev host policy (cache_gib 60, cargo_lanes 2, reserve_gib 15, stop_free_gib 8, max_jobs 4, memory_reserve_gib 2, rust_worker_gib 3)"
   # aomi-dev reads ~/.cache/aomi-dev/policy.json and has no other override.
   # boat snapshots drop ~/.cache, so that directory lives in ~/.local/state
   # and the boot unit links it back at every resume.
@@ -226,7 +226,7 @@ WantedBy=multi-user.target"
 import json, sys, pathlib
 path = pathlib.Path(sys.argv[1])
 current = json.loads(path.read_text()) if path.exists() else {}
-wanted = {**current, "cache_gib": 60, "cargo_lanes": 2, "reserve_gib": 15, "stop_free_gib": 8, "max_jobs": 4, "memory_reserve_gib": 2}
+wanted = {**current, "cache_gib": 60, "cargo_lanes": 2, "reserve_gib": 15, "stop_free_gib": 8, "max_jobs": 4, "memory_reserve_gib": 2, "rust_worker_gib": 3}
 if wanted != current:
     path.write_text(json.dumps(wanted, indent=2) + "\n")
     print("    wrote", path)
