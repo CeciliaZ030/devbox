@@ -1,0 +1,475 @@
+#!/usr/bin/env bash
+# devbox: set up the boat.dev Rust build host and hand work between hosts.
+#
+#   devbox bootstrap        run on the VM; installs and configures everything
+#   devbox doctor           run on the VM; checks what bootstrap set up
+#   devbox handoff [-n]     run on any host; commits WIP and pushes worktrees
+#   devbox op <args>        run on the VM; the 1Password CLI with the VM token
+#
+# Optional settings live in ~/.config/devbox/env (plain KEY=value shell).
+# Works with bash 3.2 so handoff runs on a stock Mac.
+set -euo pipefail
+
+CONFIG_FILE="${DEVBOX_CONFIG:-$HOME/.config/devbox/env}"
+# shellcheck source=/dev/null
+[ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
+
+# Defaults. Each one can be set in the config file or the environment.
+DEFAULT_PRODUCT_MONO_URL="https://github.com/aomi-labs/product-mono.git"
+CODE_DIR="${DEVBOX_CODE_DIR:-$HOME/code}"
+PRODUCT_MONO_DIR="${DEVBOX_PRODUCT_MONO_DIR:-$CODE_DIR/product-mono}"
+TS_HOSTNAME="${DEVBOX_TS_HOSTNAME:-devbox}"
+OP_TOKEN_FILE="${DEVBOX_OP_TOKEN_FILE:-/etc/devbox/op-service-account-token}"
+OP_VAULT="${DEVBOX_OP_VAULT:-Aomi Dev}"
+PG_MAJOR=17
+PG_PORT=54322 # aomi-dev's shared database port (aomi_dev/database.py)
+AOMI_DEV_HOST="$HOME/.cache/aomi-dev"
+AOMI_DEV_HOST_KEEP="$HOME/.local/state/aomi-dev"
+BOOT_UNIT=/etc/systemd/system/devbox-boot.service
+
+log() { printf '\033[1m==>\033[0m %s\n' "$*"; }
+skip() { printf '    skip: %s\n' "$*"; }
+warn() { printf '\033[33m    warn:\033[0m %s\n' "$*" >&2; }
+die() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+usage() {
+  sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+# Every apt install goes through here so the index refreshes once per run.
+APT_UPDATED=0
+apt_install() {
+  local missing=() pkg
+  for pkg in "$@"; do
+    dpkg -s "$pkg" >/dev/null 2>&1 || missing+=("$pkg")
+  done
+  [ "${#missing[@]}" -eq 0 ] && return 0
+  if [ "$APT_UPDATED" -eq 0 ]; then
+    sudo apt-get update -qq
+    APT_UPDATED=1
+  fi
+  log "apt install ${missing[*]}"
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}"
+}
+
+# ---------------------------------------------------------------- bootstrap
+
+cmd_bootstrap() {
+  [ "$(uname -s)" = Linux ] || die "bootstrap runs on the Linux VM only"
+  [ "$(id -u)" -ne 0 ] || die "run bootstrap as the normal user; it uses sudo where needed"
+  sudo -n true 2>/dev/null || die "bootstrap needs passwordless sudo"
+
+  log "base packages and Rust build dependencies"
+  apt_install ca-certificates curl gnupg jq git build-essential pkg-config \
+    libssl-dev libpq-dev protobuf-compiler clang cmake python3
+
+  log "devbox on PATH and boot unit"
+  # Snapshots keep /usr/local and enabled units. They drop ~/.cache and
+  # firewall rules, so a oneshot unit restores both at every resume.
+  sudo install -m 0755 "$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" /usr/local/bin/devbox
+  local unit
+  unit="[Unit]
+Description=devbox: restore state that boat snapshots drop
+Wants=network-online.target
+After=network-online.target tailscaled.service ufw.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/devbox boot $(id -un)
+
+[Install]
+WantedBy=multi-user.target"
+  if [ "$(cat "$BOOT_UNIT" 2>/dev/null)" != "$unit" ]; then
+    printf '%s\n' "$unit" | sudo tee "$BOOT_UNIT" >/dev/null
+    sudo systemctl daemon-reload
+  else
+    skip "boot unit up to date"
+  fi
+  sudo systemctl enable --quiet devbox-boot.service
+
+  log "gh CLI"
+  if have gh; then skip "gh $(gh --version | head -1 | awk '{print $3}')"; else
+    curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg |
+      sudo dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg status=none
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" |
+      sudo tee /etc/apt/sources.list.d/github-cli.list >/dev/null
+    APT_UPDATED=0
+    apt_install gh
+  fi
+  if gh auth status >/dev/null 2>&1; then skip "gh already signed in"; else
+    log "gh sign-in (interactive)"
+    gh auth login --git-protocol https --web
+  fi
+  gh auth setup-git
+
+  log "1Password CLI"
+  if have op; then skip "op $(op --version)"; else
+    curl -fsSL https://downloads.1password.com/linux/keys/1password.asc |
+      sudo gpg --batch --yes --dearmor --output /usr/share/keyrings/1password-archive-keyring.gpg
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/1password-archive-keyring.gpg] https://downloads.1password.com/linux/debian/$(dpkg --print-architecture) stable main" |
+      sudo tee /etc/apt/sources.list.d/1password.list >/dev/null
+    APT_UPDATED=0
+    apt_install 1password-cli
+  fi
+  if sudo test -s "$OP_TOKEN_FILE"; then skip "service account token present"; else
+    if [ -t 0 ]; then
+      log "paste the service account token for the \"$OP_VAULT\" vault (input hidden)"
+      local token
+      IFS= read -rs token
+      echo
+      [ -n "$token" ] || die "empty token"
+      sudo install -d -m 0700 -o root -g root "$(dirname "$OP_TOKEN_FILE")"
+      printf '%s\n' "$token" | sudo sh -c "umask 077 && cat >'$OP_TOKEN_FILE'"
+      unset token
+    else
+      warn "no token at $OP_TOKEN_FILE; rerun bootstrap in a terminal to paste it"
+    fi
+  fi
+
+  log "PostgreSQL $PG_MAJOR on 127.0.0.1:$PG_PORT"
+  if ! dpkg -s "postgresql-$PG_MAJOR" >/dev/null 2>&1; then
+    apt_install postgresql-common
+    # Ubuntu 24.04 ships PostgreSQL 16; aomi-dev needs 17 or newer.
+    sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+    APT_UPDATED=0
+    apt_install "postgresql-$PG_MAJOR"
+  else
+    skip "postgresql-$PG_MAJOR installed"
+  fi
+  if [ "$(sudo -u postgres psql -p "$PG_PORT" -tAc 'show listen_addresses' 2>/dev/null)" != localhost ]; then
+    sudo pg_conftool "$PG_MAJOR" main set port "$PG_PORT"
+    sudo pg_conftool "$PG_MAJOR" main set listen_addresses localhost
+    sudo systemctl restart "postgresql@$PG_MAJOR-main"
+  else
+    skip "port and listen address set"
+  fi
+  sudo systemctl enable --quiet "postgresql@$PG_MAJOR-main"
+  # aomi-dev connects as postgres/postgres over loopback. The server only
+  # listens on localhost, so this password never leaves the VM.
+  if PGPASSWORD=postgres psql -h 127.0.0.1 -p "$PG_PORT" -U postgres -d postgres -tAc 'select 1' >/dev/null 2>&1; then
+    skip "postgres login works"
+  else
+    sudo -u postgres psql -p "$PG_PORT" -qc "alter user postgres password 'postgres'"
+  fi
+
+  log "product-mono checkout"
+  local url="${DEVBOX_PRODUCT_MONO_URL:-$DEFAULT_PRODUCT_MONO_URL}"
+  if [ -d "$PRODUCT_MONO_DIR/.git" ]; then
+    skip "$PRODUCT_MONO_DIR exists ($(git -C "$PRODUCT_MONO_DIR" remote get-url origin))"
+  else
+    mkdir -p "$CODE_DIR"
+    git clone --filter=blob:none "$url" "$PRODUCT_MONO_DIR"
+  fi
+
+  log "Rust toolchain from product-mono/rust-toolchain.toml"
+  if ! have rustup; then
+    curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+  fi
+  export PATH="$HOME/.cargo/bin:$PATH"
+  local toolchain_file="$PRODUCT_MONO_DIR/rust-toolchain.toml" channel components
+  channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$toolchain_file")
+  components=$(sed -n 's/^components *= *\[\(.*\)\]/\1/p' "$toolchain_file" | tr -d '" ')
+  [ -n "$channel" ] || die "no channel in $toolchain_file"
+  if rustup toolchain list | grep -q "^$channel"; then skip "toolchain $channel installed"; else
+    rustup toolchain install "$channel" --profile minimal ${components:+--component "$components"}
+  fi
+
+  log "aomi-dev"
+  # The installer is idempotent: it reuses an existing version directory.
+  python3 "$PRODUCT_MONO_DIR/.agents/skills/aomi-workflow/scripts/install"
+  export PATH="$HOME/.local/bin:$PATH"
+
+  log "aomi-dev host policy (cache_gib 60, cargo_lanes 2, reserve_gib 15, stop_free_gib 8)"
+  # aomi-dev reads ~/.cache/aomi-dev/policy.json and has no other override.
+  # boat snapshots drop ~/.cache, so that directory lives in ~/.local/state
+  # and the boot unit links it back at every resume.
+  if [ -d "$AOMI_DEV_HOST" ] && [ ! -L "$AOMI_DEV_HOST" ]; then
+    [ ! -e "$AOMI_DEV_HOST_KEEP" ] || die "both $AOMI_DEV_HOST and $AOMI_DEV_HOST_KEEP exist; merge them by hand"
+    mkdir -p "$(dirname "$AOMI_DEV_HOST_KEEP")"
+    mv "$AOMI_DEV_HOST" "$AOMI_DEV_HOST_KEEP"
+  fi
+  mkdir -p "$AOMI_DEV_HOST_KEEP" "$(dirname "$AOMI_DEV_HOST")"
+  [ -L "$AOMI_DEV_HOST" ] || ln -s "$AOMI_DEV_HOST_KEEP" "$AOMI_DEV_HOST"
+  python3 - "$AOMI_DEV_HOST_KEEP/policy.json" <<'PY'
+import json, sys, pathlib
+path = pathlib.Path(sys.argv[1])
+current = json.loads(path.read_text()) if path.exists() else {}
+wanted = {**current, "cache_gib": 60, "cargo_lanes": 2, "reserve_gib": 15, "stop_free_gib": 8}
+if wanted != current:
+    path.write_text(json.dumps(wanted, indent=2) + "\n")
+    print("    wrote", path)
+else:
+    print("    skip: policy up to date")
+PY
+
+  log "Tailscale"
+  if have tailscale; then skip "tailscale $(tailscale version | head -1)"; else
+    curl -fsSL https://tailscale.com/install.sh | sh
+  fi
+  local flags=""
+  if [ -c /dev/net/tun ]; then
+    skip "/dev/net/tun present; kernel networking"
+  else
+    flags="--tun=userspace-networking"
+    warn "/dev/net/tun missing; tailscaled runs with $flags"
+  fi
+  if ! grep -qx "FLAGS=\"$flags\"" /etc/default/tailscaled 2>/dev/null; then
+    sudo sed -i '/^FLAGS=/d' /etc/default/tailscaled 2>/dev/null || true
+    echo "FLAGS=\"$flags\"" | sudo tee -a /etc/default/tailscaled >/dev/null
+    sudo systemctl restart tailscaled
+  fi
+  sudo systemctl enable --quiet tailscaled
+  if tailscale status >/dev/null 2>&1; then skip "tailscale is up"; else
+    # A fixed --hostname keeps the MagicDNS name stable; boat resets the OS
+    # hostname at every resume. --operator lets aomi-dev run `tailscale serve`.
+    sudo tailscale up --hostname="$TS_HOSTNAME" --operator="$(id -un)"
+  fi
+  sudo tailscale set --hostname="$TS_HOSTNAME" --operator="$(id -un)"
+  sudo systemctl start devbox-boot.service
+
+  log "T3 Code (headless)"
+  export PATH="$HOME/.local/bin:$PATH"
+  if have t3; then skip "t3 installed"; else
+    curl -fsSL https://t3.codes/install.sh | sh
+    have t3 || die "t3 installed but not on PATH; open a new shell and rerun bootstrap"
+  fi
+  if systemctl --user list-units --all --no-legend 't3*' 2>/dev/null | grep -q ' active '; then
+    skip "t3 user service active"
+  else
+    t3 up --connect --yes
+  fi
+
+  echo
+  log "bootstrap done. Next:"
+  echo "    - Disable key expiry for '$TS_HOSTNAME' in the Tailscale admin console (Machines > ... > Disable key expiry)."
+  echo "    - Run: devbox doctor"
+}
+
+# --------------------------------------------------------------------- boot
+
+# Runs as root from devbox-boot.service at every start and resume.
+cmd_boot() {
+  local user="${1:?usage: devbox boot <user>}" home
+  home=$(getent passwd "$user" | cut -d: -f6)
+  runuser -u "$user" -- sh -c "mkdir -p '$home/.cache' '$home/.local/state/aomi-dev' &&
+    { [ -e '$home/.cache/aomi-dev' ] || ln -s '$home/.local/state/aomi-dev' '$home/.cache/aomi-dev'; }"
+  # Kernel networking only: let tailnet peers reach VM ports. boat's own
+  # rules (wg0, TCP 8911, SSH) stay untouched.
+  if ip link show tailscale0 >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
+    ufw allow in on tailscale0 >/dev/null
+  fi
+}
+
+# -------------------------------------------------------------------- doctor
+
+cmd_doctor() {
+  local failed=0
+  check() { # check <label> <command...>
+    local label="$1"
+    shift
+    if "$@" >/dev/null 2>&1; then printf '  ok    %s\n' "$label"; else
+      printf '  FAIL  %s\n' "$label"
+      failed=1
+    fi
+  }
+  export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+
+  log "boat"
+  check "boat WireGuard tunnel wg0" ip link show wg0
+  check "boat agent listening on TCP 8911" sh -c 'ss -ltn | grep -q ":8911 "'
+  check "devbox-boot.service enabled" systemctl is-enabled devbox-boot.service
+  printf '        disk free: %s\n' "$(df -h --output=avail "$HOME" | tail -1 | tr -d ' ')"
+
+  log "tools"
+  check "gh signed in" gh auth status
+  check "rustup toolchain from rust-toolchain.toml" sh -c "cd '$PRODUCT_MONO_DIR' && rustup show active-toolchain"
+  check "aomi-dev on PATH" aomi-dev --help
+  check "aomi-dev host dir is the persistent symlink" test -L "$AOMI_DEV_HOST"
+  [ -f "$AOMI_DEV_HOST/policy.json" ] && printf '        policy: %s\n' "$(tr -d ' \n' <"$AOMI_DEV_HOST/policy.json")"
+
+  log "PostgreSQL"
+  check "postgres $PG_MAJOR on 127.0.0.1:$PG_PORT" sh -c \
+    "PGPASSWORD=postgres psql -h 127.0.0.1 -p $PG_PORT -U postgres -d postgres -tAc 'show server_version' | grep -q '^$PG_MAJOR'"
+
+  log "Tailscale"
+  if [ -c /dev/net/tun ]; then echo "        /dev/net/tun present"; else echo "        /dev/net/tun missing (userspace networking)"; fi
+  check "tailscale up" tailscale status
+  if have tailscale && tailscale status --json >/dev/null 2>&1; then
+    printf '        name: %s\n' "$(tailscale status --json | jq -r '.Self.DNSName')"
+    printf '        key expiry: %s\n' "$(tailscale status --json | jq -r '.Self.KeyExpiry // "disabled"')"
+  fi
+
+  log "T3 Code"
+  check "lingering enabled for $(id -un)" sh -c "loginctl show-user '$(id -un)' -p Linger | grep -q yes"
+  check "t3 user service active" sh -c "systemctl --user list-units --all --no-legend 't3*' | grep -q ' active '"
+
+  log "1Password"
+  check "token file is root-only (0600 root)" sh -c "[ \"\$(sudo stat -c '%a %U' '$OP_TOKEN_FILE')\" = '600 root' ]"
+  if sudo test -s "$OP_TOKEN_FILE" && have op; then
+    local vaults
+    vaults=$(cmd_op vault list --format json 2>/dev/null | jq -r '.[].name' || true)
+    printf '        vaults: %s\n' "$(echo "$vaults" | paste -sd, -)"
+    if [ "$vaults" = "$OP_VAULT" ]; then printf '  ok    only "%s" is readable\n' "$OP_VAULT"; else
+      printf '  FAIL  service account must read only "%s"\n' "$OP_VAULT"
+      failed=1
+    fi
+  fi
+
+  return "$failed"
+}
+
+# ------------------------------------------------------------------------ op
+
+cmd_op() {
+  have op || die "op is not installed; run devbox bootstrap"
+  OP_SERVICE_ACCOUNT_TOKEN="$(sudo cat "$OP_TOKEN_FILE")" op "$@"
+}
+
+# ------------------------------------------------------------------- handoff
+
+cmd_handoff() {
+  local dry=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n | --dry-run) dry=1 ;;
+      -h | --help)
+        echo "usage: devbox handoff [--dry-run]"
+        echo "roots: DEVBOX_ROOTS (colon-separated)"
+        return 0
+        ;;
+      *) die "unknown handoff option: $1" ;;
+    esac
+    shift
+  done
+
+  local roots
+  if [ "$(uname -s)" = Darwin ]; then
+    roots="${DEVBOX_ROOTS:-$HOME/Code:$HOME/Code/.worktrees}"
+  else
+    roots="${DEVBOX_ROOTS:-$HOME/code:$HOME/code/.worktrees}"
+  fi
+  local host
+  host=$(hostname -s 2>/dev/null || hostname)
+  [ "$dry" -eq 1 ] && log "dry run: nothing is committed or pushed"
+  log "scanning $roots"
+
+  # A .git directory marks a main checkout and a .git file marks a linked
+  # worktree or a submodule. Depth 4 reaches <root>/.worktrees/<ws>/<repo>.
+  local list root
+  list=$(
+    IFS=:
+    for root in $roots; do
+      [ -d "$root" ] || continue
+      find "$root" -maxdepth 4 \
+        \( -name node_modules -o -name target -o -name .state \) -prune \
+        -o -name .git -print 2>/dev/null
+    done | sed 's#/\.git$##' | sort -u
+  )
+
+  local pushed=0 clean=0 attention=0 dir branch dirty ahead upstream state ok
+  while IFS= read -r dir; do
+    [ -n "$dir" ] || continue
+    # Submodules belong to their parent checkout.
+    [ -z "$(git -C "$dir" rev-parse --show-superproject-working-tree 2>/dev/null)" ] || continue
+    git -C "$dir" rev-parse --git-dir >/dev/null 2>&1 || continue
+
+    dirty=$(git -C "$dir" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+    branch=$(git -C "$dir" symbolic-ref --short -q HEAD || true)
+    upstream=$(git -C "$dir" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)
+    if [ -z "$branch" ]; then
+      ahead=0
+    elif [ -n "$upstream" ]; then
+      ahead=$(git -C "$dir" rev-list --count '@{u}..HEAD' 2>/dev/null || echo 0)
+    else
+      ahead=$(git -C "$dir" rev-list --count HEAD --not --remotes 2>/dev/null || echo 0)
+    fi
+    if [ "$dirty" -eq 0 ] && [ "$ahead" -eq 0 ]; then
+      clean=$((clean + 1))
+      continue
+    fi
+
+    state="${dirty} changed, ${ahead} unpushed"
+    if [ -z "$branch" ]; then
+      printf '  REPORT  %s: detached HEAD, %s\n' "$dir" "$state"
+      attention=$((attention + 1))
+      continue
+    fi
+    case "$branch" in
+      cecilia/*) ;;
+      *)
+        printf '  REPORT  %s: %s is not a cecilia/* branch, %s\n' "$dir" "$branch" "$state"
+        attention=$((attention + 1))
+        continue
+        ;;
+    esac
+    local gitdir
+    gitdir=$(git -C "$dir" rev-parse --absolute-git-dir)
+    if [ -e "$gitdir/MERGE_HEAD" ] || [ -d "$gitdir/rebase-merge" ] || [ -d "$gitdir/rebase-apply" ] ||
+      [ -e "$gitdir/CHERRY_PICK_HEAD" ]; then
+      printf '  REPORT  %s: %s has a merge or rebase in progress, %s\n' "$dir" "$branch" "$state"
+      attention=$((attention + 1))
+      continue
+    fi
+    if ! git -C "$dir" remote get-url origin >/dev/null 2>&1; then
+      printf '  REPORT  %s: %s has no origin remote, %s\n' "$dir" "$branch" "$state"
+      attention=$((attention + 1))
+      continue
+    fi
+
+    if [ "$dry" -eq 1 ]; then
+      printf '  WOULD   %s: %s, %s ->%s push%s\n' "$dir" "$branch" "$state" \
+        "$([ "$dirty" -gt 0 ] && echo ' commit WIP,')" "$([ -z "$upstream" ] && echo ' -u origin')"
+      pushed=$((pushed + 1))
+      continue
+    fi
+
+    if [ "$dirty" -gt 0 ]; then
+      # --no-verify: a WIP safety commit must not be blocked by lint hooks.
+      git -C "$dir" add -A
+      if ! git -C "$dir" commit -q --no-verify -m "wip: devbox handoff from $host"; then
+        printf '  REPORT  %s: %s, WIP commit failed\n' "$dir" "$branch"
+        attention=$((attention + 1))
+        continue
+      fi
+    fi
+    # Push to the same-named branch on origin, whatever the upstream is.
+    # Plain push only, so a diverged remote is rejected and reported.
+    local set_upstream=""
+    [ -n "$upstream" ] || set_upstream="--set-upstream"
+    if git -C "$dir" push -q $set_upstream origin "$branch" </dev/null; then
+      ok=1
+    else
+      ok=0
+    fi
+    if [ "$ok" -eq 1 ]; then
+      printf '  PUSHED  %s: %s\n' "$dir" "$branch"
+      pushed=$((pushed + 1))
+    else
+      printf '  REPORT  %s: %s push rejected (diverged?); resolve by hand\n' "$dir" "$branch"
+      attention=$((attention + 1))
+    fi
+  done <<EOF
+$list
+EOF
+
+  echo
+  if [ "$dry" -eq 1 ]; then
+    log "$pushed would push, $attention need attention, $clean clean"
+  else
+    log "$pushed pushed, $attention need attention, $clean clean"
+  fi
+  [ "$attention" -eq 0 ]
+}
+
+# ---------------------------------------------------------------------- main
+
+case "${1:-}" in
+  bootstrap) shift; cmd_bootstrap "$@" ;;
+  doctor) shift; cmd_doctor "$@" ;;
+  handoff) shift; cmd_handoff "$@" ;;
+  op) shift; cmd_op "$@" ;;
+  boot) shift; cmd_boot "$@" ;;
+  -h | --help | help | "") usage ;;
+  *) die "unknown command: $1 (try devbox --help)" ;;
+esac
