@@ -9,6 +9,7 @@ devbox turns a fresh boat.dev VM into Cecilia's Rust build host and hands work b
 | `devbox handoff [--dry-run]` | Mac or VM | Commits WIP and pushes dirty `cecilia/*` worktrees before you switch hosts. |
 | `devbox op <args>` | VM | Runs `op` with the VM's service account token. |
 | `devbox skills [--dry-run]` | Mac or VM | Mac: pushes `~/.agents` (personal skills, repo snapshots, `skills-sync`) to the VM and relinks there. VM: relinks `~/.claude/skills` and `~/.codex/skills` from the pushed home and hooks `skills-sync` into Claude's settings. |
+| `devbox warm [url]` | VM | Loads the Portal in headless Chrome until Vite's cold bundle is done. Run it after `aomi-dev up` on every create or resume, before handing out the URL. |
 | `devbox boot <user>` | VM, systemd | Restores what a boat resume drops. The `devbox-boot` unit runs it. |
 
 ## Setup
@@ -24,6 +25,7 @@ devbox turns a fresh boat.dev VM into Cecilia's Rust build host and hands work b
 - **Secrets.** The service account token sits in `~/.config/devbox/op.env` (0600). Shells and the T3 service load it, so aomi-dev resolves `op://` refs in `.env.dev` anywhere. Start `.env.dev` from `secrets/env.dev.op.tpl`.
 - **GitHub.** boat injects a `GITHUB_TOKEN` and rewrites `~/.config/gh` with a token that cannot read aomi-labs. The real login lives in `~/.config/gh-devbox`; shells, git and T3 use it.
 - **Resume.** A resume is a reboot that drops `~/.cache`, the hostname, the SSH host keys and the tailnet firewall rule. `devbox-boot` relinks aomi-dev's state from `~/.local/state/aomi-dev`, restores the saved host keys and adds `ufw allow in on tailscale0`. Tailscale keeps the fixed hostname `devbox`.
+- **Cold Portal.** Vite bundles the Portal on the first browser request, and boat hydrates the disk lazily, so the first page load after a create or resume takes minutes while aomi-dev already reports the frontend healthy. `devbox warm` loads `https://<name>:3443` in headless Chrome until a load finishes in under 5 seconds (`DEVBOX_WARM_FAST`), within 15 minutes (`DEVBOX_WARM_BUDGET`). Pass another URL for a different port or box.
 - **Builds.** Bootstrap writes aomi-dev's policy for 16 GB: `cache_gib` 60, `reserve_gib` 15, `stop_free_gib` 8 (boat snapshots fail near 95% disk), `memory_reserve_gib` 2 and `rust_worker_gib` 3 (heavy crates take about 2.8 GB each).
 - **Postgres.** PostgreSQL 17 from PGDG on `127.0.0.1:54322`, `postgres/postgres`, localhost only.
 
@@ -42,4 +44,4 @@ Agents push at the end of each turn on `cecilia/<provider>/<work>` branches. `de
 
 ## Settings
 
-Overrides go in `~/.config/devbox/env`: `DEVBOX_CODE_DIR`, `DEVBOX_PRODUCT_MONO_DIR`, `DEVBOX_PRODUCT_MONO_URL`, `DEVBOX_TS_HOSTNAME`, `DEVBOX_OP_TOKEN_FILE`, `DEVBOX_OP_VAULT`, `DEVBOX_ROOTS`.
+Overrides go in `~/.config/devbox/env`: `DEVBOX_CODE_DIR`, `DEVBOX_PRODUCT_MONO_DIR`, `DEVBOX_PRODUCT_MONO_URL`, `DEVBOX_TS_HOSTNAME`, `DEVBOX_OP_TOKEN_FILE`, `DEVBOX_OP_VAULT`, `DEVBOX_ROOTS`, `DEVBOX_PORTAL_PORT`, `DEVBOX_WARM_BROWSER`, `DEVBOX_WARM_BUDGET`, `DEVBOX_WARM_FAST`.

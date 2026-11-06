@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Mocked regression checks for devbox handoff and the phase 1 import script.
-# Everything runs in a temp dir with local bare repos and a fake `op`.
+# Mocked regression checks for devbox handoff and warm.
+# Everything runs in a temp dir with local bare repos and a fake browser.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -120,6 +120,40 @@ if [ -z "$(git -C "$TMP/root/parent" log origin/cecilia/claude/parent..HEAD --on
   [ -n "$(git -C "$TMP/root/parent/sub" status --porcelain)" ]; then
   pass "submodule change left untouched"
 else fail "submodule change left untouched"; fi
+
+echo
+echo "warm"
+# A fake browser: the first load sleeps 2 seconds (Vite's cold bundle), later
+# loads return at once. Each call appends its URL to a log.
+mkdir -p "$TMP/bin"
+cat >"$TMP/bin/fake-chrome" <<'EOF'
+#!/usr/bin/env bash
+log="${FAKE_CHROME_LOG:?}"
+printf '%s\n' "${@: -1}" >>"$log"
+[ "$(wc -l <"$log")" -gt 1 ] || sleep 2
+echo '<html></html>'
+EOF
+chmod +x "$TMP/bin/fake-chrome"
+warm() { # warm <out> [args]
+  local out="$1"
+  shift
+  DEVBOX_CONFIG=/nonexistent DEVBOX_WARM_BROWSER="$TMP/bin/fake-chrome" "$REPO/bin/devbox" warm "$@" >"$out" 2>&1 || echo "exit $?" >>"$out"
+}
+
+export FAKE_CHROME_LOG="$TMP/chrome-1.log"
+DEVBOX_WARM_FAST=1 warm "$TMP/warm.out" http://portal.test:3443
+expect "slow first load is reported" "pass 1: loaded in 2s" "$TMP/warm.out"
+expect "stops at the first fast load" "warm: http://portal.test:3443 loads in 0s" "$TMP/warm.out"
+expect_not "no third load after a fast one" "pass 3" "$TMP/warm.out"
+expect "browser gets the given URL" "^http://portal.test:3443$" "$FAKE_CHROME_LOG"
+
+export FAKE_CHROME_LOG="$TMP/chrome-2.log"
+DEVBOX_WARM_FAST=1 DEVBOX_WARM_BUDGET=1 warm "$TMP/warm-budget.out" http://portal.test:3443
+expect "budget exhaustion fails with a reason" "still slow after 1s" "$TMP/warm-budget.out"
+expect "budget exhaustion exits non-zero" "^exit 1" "$TMP/warm-budget.out"
+
+warm "$TMP/warm-opt.out" --bogus
+expect "unknown option is rejected" "unknown warm option: --bogus" "$TMP/warm-opt.out"
 
 echo
 if [ "$FAILED" -eq 0 ]; then echo "all checks passed"; else
