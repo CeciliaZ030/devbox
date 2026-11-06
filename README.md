@@ -8,6 +8,7 @@ devbox turns a fresh boat.dev VM into Cecilia's Rust build host and hands work b
 | `devbox doctor` | VM | Checks each piece and exits non-zero when one fails. |
 | `devbox handoff [--dry-run]` | Mac or VM | Commits WIP and pushes dirty `cecilia/*` worktrees before you switch hosts. |
 | `devbox op <args>` | VM | Runs `op` with the VM's service account token. |
+| `devbox skills [--dry-run]` | Mac or VM | Mac: pushes `~/.agents` (personal skills, repo snapshots, `skills-sync`) to the VM and relinks there. VM: relinks `~/.claude/skills` and `~/.codex/skills` from the pushed home and hooks `skills-sync` into Claude's settings. |
 | `devbox boot <user>` | VM, systemd | Restores what a boat resume drops. The `devbox-boot` unit runs it. |
 
 ## Setup
@@ -30,6 +31,10 @@ devbox turns a fresh boat.dev VM into Cecilia's Rust build host and hands work b
 
 - **Resume from the phone.** iOS Shortcuts call `POST https://boat.dev/api/v1/sandboxes/<id>/resume` (or `/stop`) with `Authorization: Bearer <key>`. The key is `boat api-key create devbox-phone --sandbox <id> --actions sandbox.read,sandbox.resume,sandbox.stop,sandbox.update --ttl 365d`, kept in 1Password.
 - **Dot (ChatGPT).** Each host is a custom MCP app in ChatGPT: the T3 MCP URL from T3 Settings → Environments, OAuth, Full access. The sign-in page asks for a pairing code: `t3 auth pairing create` on the VM, `t3 pair` on the Mac.
+
+## Skills
+
+Claude Code, Codex and T3 Code (which runs both) read `~/.claude/skills` and `~/.codex/skills`. On the Mac every entry is a symlink that `~/.agents/bin/skills-sync` resolves from one home, `~/.agents`. `devbox skills` on the Mac copies that home to the VM over rsync and runs the same script there, so both hosts see the same list. Repos not cloned on the VM (aomi-design, aomi-sdk) still serve skills from the pushed snapshot. The VM keeps its own `boat` skill and T3's `synced` bundle untouched. Settings: `DEVBOX_SSH_TARGET` (default `user@devbox.ratfish-drum.ts.net`), `DEVBOX_SSH_KEY` (default `~/.ssh/ascii_box_ed25519`).
 
 ## Handoff contract
 
