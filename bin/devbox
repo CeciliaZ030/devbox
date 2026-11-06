@@ -557,7 +557,7 @@ cmd_join() {
 
 # ------------------------------------------------------------------- boxes
 
-boat_json() { boat --json --no-update "$@"; }
+boat_json() { boat --json --no-update "$@" 2>&1; }
 
 # box_id <name>: the sandbox id for a name, or empty.
 box_id() {
@@ -729,7 +729,7 @@ EOF
     --file ".devbox-golden/gh-token=$tmp/gh-token" \
     --file ".devbox-golden/ref=$tmp/ref" \
     $([ "$warm" -eq 1 ] && printf -- '--file .devbox-golden/warm=%s' "$tmp/warm") \
-    --setup-file "$tmp/setup.sh") || die "boat new failed"
+    --setup-file "$tmp/setup.sh") || die "boat new failed: $(printf '%s' "$out" | jq -r '.error // .' 2>/dev/null || printf '%s' "$out")"
   id=$(printf '%s' "$out" | jq -r '.id // .sandboxId // empty' 2>/dev/null | head -1)
   [ -n "$id" ] || id=$(printf '%s' "$out" | grep -oE 'bx_[a-z0-9]+' | head -1)
   [ -n "$id" ] || die "boat new printed no id: $out"
@@ -820,7 +820,7 @@ EOF
     --file ".devbox-new/gh-token=$tmp/gh-token" \
     --file ".devbox-new/name=$tmp/name" \
     --file ".devbox-new/feature=$tmp/feature" \
-    --setup-file "$tmp/setup.sh") || die "boat new failed"
+    --setup-file "$tmp/setup.sh") || die "boat new failed: $(printf '%s' "$out" | jq -r '.error // .' 2>/dev/null || printf '%s' "$out")"
   id=$(printf '%s' "$out" | jq -r '.id // .sandboxId // empty' 2>/dev/null | head -1)
   [ -n "$id" ] || id=$(printf '%s' "$out" | grep -oE 'bx_[a-z0-9]+' | head -1)
   [ -n "$id" ] || die "boat new printed no id: $out"
