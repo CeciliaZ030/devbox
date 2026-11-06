@@ -19,7 +19,7 @@ DEFAULT_PRODUCT_MONO_URL="https://github.com/aomi-labs/product-mono.git"
 CODE_DIR="${DEVBOX_CODE_DIR:-$HOME/code}"
 PRODUCT_MONO_DIR="${DEVBOX_PRODUCT_MONO_DIR:-$CODE_DIR/product-mono}"
 TS_HOSTNAME="${DEVBOX_TS_HOSTNAME:-devbox}"
-OP_TOKEN_FILE="${DEVBOX_OP_TOKEN_FILE:-/etc/devbox/op-service-account-token}"
+OP_TOKEN_FILE="${DEVBOX_OP_TOKEN_FILE:-$HOME/.config/devbox/op.env}"
 OP_VAULT="${DEVBOX_OP_VAULT:-Aomi Dev}"
 PG_MAJOR=17
 PG_PORT=54322 # aomi-dev's shared database port (aomi_dev/database.py)
@@ -111,11 +111,11 @@ WantedBy=multi-user.target"
   unset GITHUB_TOKEN
   export GH_CONFIG_DIR="$HOME/.config/gh-devbox"
   mkdir -p "$GH_CONFIG_DIR" "$HOME/.config/environment.d" "$HOME/.config/systemd/user/t3code.service.d"
-  if ! grep -q 'GH_CONFIG_DIR=' "$HOME/.bashrc" 2>/dev/null; then
-    printf '\n# devbox: boat injects a GITHUB_TOKEN and rewrites ~/.config/gh\nunset GITHUB_TOKEN\nexport GH_CONFIG_DIR="$HOME/.config/gh-devbox"\n' >>"$HOME/.bashrc"
+  if ! grep -q 'devbox/op.env' "$HOME/.bashrc" 2>/dev/null; then
+    printf '\n# devbox: GitHub login boat cannot overwrite, plus the 1Password token for op:// refs\nunset GITHUB_TOKEN\nexport GH_CONFIG_DIR="$HOME/.config/gh-devbox"\n[ -r "%s" ] && { set -a; . "%s"; set +a; }\n' "$OP_TOKEN_FILE" "$OP_TOKEN_FILE" >>"$HOME/.bashrc"
   fi
   printf 'GH_CONFIG_DIR=%s\n' "$GH_CONFIG_DIR" >"$HOME/.config/environment.d/50-devbox-gh.conf"
-  printf '[Service]\nEnvironment=GH_CONFIG_DIR=%s\nUnsetEnvironment=GITHUB_TOKEN\n' "$GH_CONFIG_DIR" \
+  printf '[Service]\nEnvironment=GH_CONFIG_DIR=%s\nUnsetEnvironment=GITHUB_TOKEN\nEnvironmentFile=-%s\n' "$GH_CONFIG_DIR" "$OP_TOKEN_FILE" \
     >"$HOME/.config/systemd/user/t3code.service.d/gh.conf"
   systemctl --user daemon-reload 2>/dev/null || true
   if gh api "repos/$(printf '%s' "$DEFAULT_PRODUCT_MONO_URL" | sed -E 's#https://github.com/##; s#\.git$##')" >/dev/null 2>&1; then
@@ -137,15 +137,15 @@ WantedBy=multi-user.target"
     APT_UPDATED=0
     apt_install 1password-cli
   fi
-  if sudo test -s "$OP_TOKEN_FILE"; then skip "service account token present"; else
+  if [ -s "$OP_TOKEN_FILE" ]; then skip "service account token present"; else
     if [ -t 0 ]; then
       log "paste the service account token for the \"$OP_VAULT\" vault (input hidden)"
       local token
       IFS= read -rs token
       echo
       [ -n "$token" ] || die "empty token"
-      sudo install -d -m 0700 -o root -g root "$(dirname "$OP_TOKEN_FILE")"
-      printf '%s\n' "$token" | sudo sh -c "umask 077 && cat >'$OP_TOKEN_FILE'"
+      mkdir -p "$(dirname "$OP_TOKEN_FILE")"
+      (umask 077 && printf 'OP_SERVICE_ACCOUNT_TOKEN=%s\n' "$token" >"$OP_TOKEN_FILE")
       unset token
     else
       warn "no token at $OP_TOKEN_FILE; rerun bootstrap in a terminal to paste it"
@@ -211,7 +211,7 @@ WantedBy=multi-user.target"
   python3 "$PRODUCT_MONO_DIR/.agents/skills/aomi-workflow/scripts/install"
   export PATH="$HOME/.local/bin:$PATH"
 
-  log "aomi-dev host policy (cache_gib 60, reserve_gib 15, stop_free_gib 8, max_jobs 4, memory_reserve_gib 2, rust_worker_gib 3)"
+  log "aomi-dev host policy (cache_gib 60, reserve_gib 15, stop_free_gib 8, memory_reserve_gib 2, rust_worker_gib 3)"
   # aomi-dev reads ~/.cache/aomi-dev/policy.json and has no other override.
   # boat snapshots drop ~/.cache, so that directory lives in ~/.local/state
   # and the boot unit links it back at every resume.
@@ -227,8 +227,8 @@ import json, sys, pathlib
 path = pathlib.Path(sys.argv[1])
 current = json.loads(path.read_text()) if path.exists() else {}
 # aomi-dev no longer has Cargo lanes; drop the old key.
-wanted = {key: value for key, value in current.items() if key != "cargo_lanes"}
-wanted = {**wanted, "cache_gib": 60, "reserve_gib": 15, "stop_free_gib": 8, "max_jobs": 4, "memory_reserve_gib": 2, "rust_worker_gib": 3}
+wanted = {key: value for key, value in current.items() if key not in ("cargo_lanes", "max_jobs")}
+wanted = {**wanted, "cache_gib": 60, "reserve_gib": 15, "stop_free_gib": 8, "memory_reserve_gib": 2, "rust_worker_gib": 3}
 if wanted != current:
     path.write_text(json.dumps(wanted, indent=2) + "\n")
     print("    wrote", path)
@@ -352,8 +352,8 @@ cmd_doctor() {
   check "t3 user service active" sh -c "systemctl --user list-units --all --no-legend 't3*' | grep -q ' active '"
 
   log "1Password"
-  check "token file is root-only (0600 root)" sh -c "[ \"\$(sudo stat -c '%a %U' '$OP_TOKEN_FILE')\" = '600 root' ]"
-  if sudo test -s "$OP_TOKEN_FILE" && have op; then
+  check "token file is private (0600 $(id -un))" sh -c "[ \"\$(stat -c '%a %U' '$OP_TOKEN_FILE')\" = '600 $(id -un)' ]"
+  if [ -s "$OP_TOKEN_FILE" ] && have op; then
     local vaults
     vaults=$(cmd_op vault list --format json 2>/dev/null | jq -r '.[].name' || true)
     printf '        vaults: %s\n' "$(echo "$vaults" | paste -sd, -)"
@@ -370,7 +370,7 @@ cmd_doctor() {
 
 cmd_op() {
   have op || die "op is not installed; run devbox bootstrap"
-  OP_SERVICE_ACCOUNT_TOKEN="$(sudo cat "$OP_TOKEN_FILE")" op "$@"
+  (set -a; . "$OP_TOKEN_FILE"; set +a; op "$@")
 }
 
 # ------------------------------------------------------------------- handoff
