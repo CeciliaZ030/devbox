@@ -43,3 +43,46 @@ Agents push at the end of each turn on `cecilia/<provider>/<work>` branches. `de
 ## Settings
 
 Overrides go in `~/.config/devbox/env`: `DEVBOX_CODE_DIR`, `DEVBOX_PRODUCT_MONO_DIR`, `DEVBOX_PRODUCT_MONO_URL`, `DEVBOX_TS_HOSTNAME`, `DEVBOX_OP_TOKEN_FILE`, `DEVBOX_OP_VAULT`, `DEVBOX_ROOTS`.
+
+## Grok Bot mailbox bridge (Mac only)
+
+`python3 ~/Code/devbox/bin/install-mailbox` installs a per-user LaunchAgent that
+runs an installed copy of `bin/devbox-mailbox` every 60 seconds. Reinstall after
+updating the source; branch switches cannot remove the running copy. For an immediate retry on the Mac:
+`python3 ~/Code/devbox/bin/devbox-mailbox`. The bridge uses the existing
+`~/.ssh/ascii_box_ed25519` key, batch SSH and strict known-host verification to
+`user@devbox.ratfish-drum.ts.net`. It opens no listener and requires no reverse
+SSH, Tunnel, new key, or VM access to the Mac filesystem. Optional
+`DEVBOX_SSH_TARGET` / `DEVBOX_SSH_KEY` overrides must be exported when installing;
+this standalone relay does not source the shell config file.
+
+On devbox, write redacted skill-format messages into
+`~/grokbot-mailbox/to-grokbot/`, using a temporary filename without `.md`, then
+atomically rename to `YYYYMMDD-HHMM-codex-to-codia-<slug>.md`. The Mac copies only
+top-level Markdown files up to 256 KiB, validates the envelope, publishes each
+atomically into its own `~/grokbot-mailbox/to-grokbot/`, and runs `notify.sh`.
+One recipient per message; attachments need manual Mac delivery. Never queue
+OTPs, cookies, tokens, signatures, keys, or environment contents. Pattern checks
+are defense in depth, not a complete secret detector.
+
+The relay never deletes VM messages or touches the Mac inbox/archive. It records
+filename+SHA256 receipts in `~/grokbot-mailbox/.devbox-bridge/receipts/` and uploads
+them to devbox `~/grokbot-mailbox/bridge-receipts/`. Parent agents can inspect
+`cat ~/grokbot-mailbox/bridge-receipts/<message-name>.md.json` on devbox.
+`delivered_to_mac_mailbox` proves transport only, not bot acknowledgement or
+browser acceptance. `sweep_fallback` means the notifier reported no webhook;
+Codia must collect the queued message through the normal sweep. Bot replies
+remain in the Mac inbox for explicit handling; they are not mirrored to devbox.
+
+Reusing a delivered filename with changed content fails; create a new message
+name for corrections. A successful receipt prevents resending even after Codia
+consumes the Mac copy. A crash between publication and receipt persistence may
+repeat notification. Notification errors are recorded without payloads; failed
+notifications do not remove queued mail. SSH/rsync failures retry at the next
+interval. The Mac must be awake and logged in, and devbox must be reachable.
+Logs: `~/grokbot-mailbox/.devbox-bridge/relay{,-error}.log`.
+
+Stop: `launchctl bootout gui/$(id -u)/dev.cecilia.devbox-mailbox`.
+Remove `~/Library/LaunchAgents/dev.cecilia.devbox-mailbox.plist` to disable future
+login startup. Retain mailbox messages and receipts. Verify relay boundaries with
+`python3 tests/mailbox.py`.

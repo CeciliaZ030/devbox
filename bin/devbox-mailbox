@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Mac-only outbound Markdown relay; no listener, inbox sync, or remote deletion."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+
+NAME = re.compile(r"[0-9]{8}-[0-9]{4}-(codex|claude|cecilia)-to-[a-z0-9-]+\.md")
+BOTS = "codia appli jaimie noah pheobe ui-tester kbw-bot tigee zhuzhu".split()
+
+def validate(name, data):
+    if not NAME.fullmatch(name) or len(data) > 262144:
+        raise ValueError("invalid filename or oversized message")
+    body = data.decode("utf-8")
+    parts = body.split("---", 2)
+    if len(parts) != 3 or parts[0].strip():
+        raise ValueError("missing frontmatter")
+    fields = dict(re.findall(r"^([a-z_]+):[ \t]*(.*)$", parts[1], re.M))
+    if fields.get("from") not in ("codex", "claude", "cecilia") or fields.get("to") not in BOTS:
+        raise ValueError("invalid sender or recipient; one recipient required")
+    if fields.get("kind") not in "pr status file answer risk idea request".split():
+        raise ValueError("invalid kind")
+    if not fields.get("subject") or "## Deliverable" not in parts[2] or "## Notes" not in parts[2]:
+        raise ValueError("missing subject or sections")
+    if fields.get("attachments", "[]") != "[]":
+        raise ValueError("attachments require manual Mac delivery")
+    # Defense in depth only. The sender must redact all secrets before queueing.
+    if re.search(r"eyJ[A-Za-z0-9_-]{15,}\.|(?i:Bearer)\s+[A-Za-z0-9._-]{15,}|-----BEGIN .*PRIVATE KEY|0x[0-9a-fA-F]{128}", body):
+        raise ValueError("possible credential; redact before queueing")
+
+def run(args, **kwargs):
+    return subprocess.run(args, check=True, timeout=45, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, **kwargs)
+
+def relay(staged, mailbox, receipts):
+    delivered = []
+    for source in sorted(staged.iterdir()):
+        if source.is_symlink() or not source.is_file():
+            continue
+        data = source.read_bytes()
+        validate(source.name, data)
+        digest = hashlib.sha256(data).hexdigest()
+        receipt = receipts / (source.name + ".json")
+        if receipt.exists():
+            if json.loads(receipt.read_text())["sha256"] != digest:
+                raise ValueError("previously delivered filename changed: " + source.name)
+            continue
+        target = mailbox / "to-grokbot" / source.name
+        if target.is_symlink():
+            raise ValueError("destination is a symlink")
+        if target.exists():
+            if target.read_bytes() != data:
+                raise ValueError("destination collision: " + source.name)
+        else:
+            # Atomic, exclusive publication: Codia never sees a partial message.
+            fd, temp = tempfile.mkstemp(prefix=".relay-", dir=target.parent)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(data)
+                os.link(temp, target)
+            finally:
+                os.unlink(temp)
+        status = "failed_or_timed_out"
+        try:
+            result = run([str(mailbox / "notify.sh"), "codex: new devbox mailbox request"])
+            status = "sweep_fallback" if b"webhook not configured" in result.stdout else "notify_exit_0_unverified"
+        except (subprocess.SubprocessError, OSError):
+            pass
+        receipt.write_text(json.dumps({"filename": source.name, "sha256": digest,
+            "state": "delivered_to_mac_mailbox", "notification": status}) + "\n")
+        receipt.chmod(0o600)
+        delivered.append(source.name)
+        print("delivered_to_mac_mailbox " + source.name + " notification=" + status)
+    return delivered
+
+def main():
+    if sys.platform != "darwin":
+        raise ValueError("run on the Mac; queue messages in ~/grokbot-mailbox/to-grokbot on devbox")
+    os.umask(0o077)
+    mailbox = Path.home() / "grokbot-mailbox"
+    state = mailbox / ".devbox-bridge"
+    receipts = state / "receipts"
+    receipts.mkdir(parents=True, exist_ok=True)
+    with (state / "lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        target = os.environ.get("DEVBOX_SSH_TARGET", "user@devbox.ratfish-drum.ts.net")
+        key = os.environ.get("DEVBOX_SSH_KEY", str(Path.home() / ".ssh/ascii_box_ed25519"))
+        if not re.fullmatch(r"[a-zA-Z0-9_.@-]+", target) or target.startswith("-"):
+            raise ValueError("invalid SSH target")
+        ssh = ["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+               "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2", "-i", key]
+        with tempfile.TemporaryDirectory(prefix="pull-", dir=state) as temp:
+            run(["/usr/bin/rsync", "-rt", "--max-size=256k", "--include=/*.md", "--exclude=*",
+                 "-e", shlex.join(ssh), target + ":grokbot-mailbox/to-grokbot/", temp + "/"])
+            relay(Path(temp), mailbox, receipts)
+        # Receipts contain only filename, digest and transport state. Never mirror inbox.
+        run(ssh + [target, "umask 077; mkdir -p ~/grokbot-mailbox/bridge-receipts"])
+        run(["/usr/bin/rsync", "-rtp", "-e", shlex.join(ssh),
+             str(receipts) + "/", target + ":grokbot-mailbox/bridge-receipts/"])
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        # SSH/curl errors can contain endpoints or credentials. Keep their output private.
+        print("mailbox relay failed: " + (str(error) if isinstance(error, ValueError) else type(error).__name__), file=sys.stderr)
+        sys.exit(1)
