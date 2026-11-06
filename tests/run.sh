@@ -124,20 +124,29 @@ else fail "submodule change left untouched"; fi
 echo
 echo "warm"
 # A fake browser: the first load sleeps 2 seconds (Vite's cold bundle), later
-# loads return at once. Each call appends its URL to a log.
+# loads return at once. Each call appends its URL to a log. A fake curl
+# answers the status in FAKE_CURL_STATUS (default 200), one per line, in
+# order, repeating the last one.
 mkdir -p "$TMP/bin"
 cat >"$TMP/bin/fake-chrome" <<'EOF'
 #!/usr/bin/env bash
 log="${FAKE_CHROME_LOG:?}"
 printf '%s\n' "${@: -1}" >>"$log"
 [ "$(wc -l <"$log")" -gt 1 ] || sleep 2
-echo '<html></html>'
+echo "${FAKE_CHROME_DOM:-<html><script></script></html>}"
 EOF
-chmod +x "$TMP/bin/fake-chrome"
+cat >"$TMP/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+log="${FAKE_CHROME_LOG:?}.curl"
+echo x >>"$log"
+n=$(wc -l <"$log")
+printf '%s\n' ${FAKE_CURL_STATUS:-200} | awk -v n="$n" 'NR==n{s=$0} {last=$0} END{if(s=="")s=last; printf "%s", s}'
+EOF
+chmod +x "$TMP/bin/fake-chrome" "$TMP/bin/curl"
 warm() { # warm <out> [args]
   local out="$1"
   shift
-  DEVBOX_CONFIG=/nonexistent DEVBOX_WARM_BROWSER="$TMP/bin/fake-chrome" "$REPO/bin/devbox" warm "$@" >"$out" 2>&1 || echo "exit $?" >>"$out"
+  PATH="$TMP/bin:$PATH" DEVBOX_CONFIG=/nonexistent DEVBOX_WARM_BROWSER="$TMP/bin/fake-chrome" "$REPO/bin/devbox" warm "$@" >"$out" 2>&1 || echo "exit $?" >>"$out"
 }
 
 export FAKE_CHROME_LOG="$TMP/chrome-1.log"
@@ -151,6 +160,17 @@ export FAKE_CHROME_LOG="$TMP/chrome-2.log"
 DEVBOX_WARM_FAST=1 DEVBOX_WARM_BUDGET=1 warm "$TMP/warm-budget.out" http://portal.test:3443
 expect "budget exhaustion fails with a reason" "still slow after 1s" "$TMP/warm-budget.out"
 expect "budget exhaustion exits non-zero" "^exit 1" "$TMP/warm-budget.out"
+
+export FAKE_CHROME_LOG="$TMP/chrome-3.log"
+FAKE_CURL_STATUS="503 503 200" DEVBOX_WARM_FAST=5 warm "$TMP/warm-503.out" http://portal.test:3443
+expect "a 503 is not a load" "pass 1: status 503" "$TMP/warm-503.out"
+expect "a later 200 completes the warm" "pass 3: loaded in" "$TMP/warm-503.out"
+if [ "$(wc -l <"$FAKE_CHROME_LOG")" -eq 1 ]; then pass "browser ran once, on the 200"; else fail "browser ran once, on the 200"; fi
+
+export FAKE_CHROME_LOG="$TMP/chrome-4.log"
+FAKE_CHROME_DOM='<html><h1>503</h1></html>' DEVBOX_WARM_FAST=5 DEVBOX_WARM_BUDGET=8 warm "$TMP/warm-noscript.out" http://portal.test:3443
+expect "a page without a script is not a load" "pass 1: no app page" "$TMP/warm-noscript.out"
+expect "it keeps trying until the budget ends" "still slow after 8s" "$TMP/warm-noscript.out"
 
 warm "$TMP/warm-opt.out" --bogus
 expect "unknown option is rejected" "unknown warm option: --bogus" "$TMP/warm-opt.out"

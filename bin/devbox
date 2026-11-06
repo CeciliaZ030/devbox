@@ -417,25 +417,37 @@ cmd_warm() {
   [ -n "$browser" ] || die "no Chrome or Chromium on PATH; set DEVBOX_WARM_BROWSER"
 
   log "warming $url with $browser (done under ${fast}s, budget ${budget}s)"
-  local start began took left pass=0
+  local start began took left status pass=0
   start=$(date +%s)
   while :; do
     pass=$((pass + 1))
     began=$(date +%s)
     left=$((budget - (began - start)))
     [ "$left" -gt 0 ] || die "Portal still slow after ${budget}s; check the frontend log"
-    if timeout "$left" "$browser" --headless=new --disable-gpu --no-first-run --dump-dom "$url" >/dev/null 2>&1; then
-      took=$(($(date +%s) - began))
-      printf '  pass %d: loaded in %ds\n' "$pass" "$took"
-      if [ "$took" -le "$fast" ]; then
-        log "warm: $url loads in ${took}s"
-        return 0
-      fi
-    else
-      took=$(($(date +%s) - began))
-      printf '  pass %d: no page after %ds\n' "$pass" "$took"
-      [ "$took" -ge 5 ] || sleep 5
-    fi
+    # Chrome dumps a DOM for an error page too, and the Portal's dev server
+    # answers 503 while its SSR environment reloads. A pass needs a 2xx
+    # status and a page that carries a script, which an error page lacks.
+    status=$(curl -s -o /dev/null -w '%{http_code}' --max-time "$left" "$url" 2>/dev/null || echo 000)
+    case "$status" in
+      2??)
+        if timeout "$left" "$browser" --headless=new --disable-gpu --no-first-run --dump-dom "$url" 2>/dev/null | grep -q '<script'; then
+          took=$(($(date +%s) - began))
+          printf '  pass %d: loaded in %ds\n' "$pass" "$took"
+          if [ "$took" -le "$fast" ]; then
+            log "warm: $url loads in ${took}s"
+            return 0
+          fi
+          continue
+        fi
+        took=$(($(date +%s) - began))
+        printf '  pass %d: no app page after %ds\n' "$pass" "$took"
+        ;;
+      *)
+        took=$(($(date +%s) - began))
+        printf '  pass %d: status %s after %ds\n' "$pass" "$status" "$took"
+        ;;
+    esac
+    [ "$took" -ge 5 ] || sleep 5
   done
 }
 
