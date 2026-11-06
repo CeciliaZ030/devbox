@@ -6,6 +6,7 @@
 #   devbox handoff [-n]     run on any host; commits WIP and pushes worktrees
 #   devbox op <args>        run on the VM; the 1Password CLI with the VM token
 #   devbox skills [-n]      Mac: push every agent skill to the VM; VM: relink
+#   devbox warm [url]       run on the VM; loads the Portal until Vite is warm
 #
 # Optional settings live in ~/.config/devbox/env (plain KEY=value shell).
 # Works with bash 3.2 so handoff runs on a stock Mac.
@@ -37,7 +38,7 @@ die() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
 usage() {
-  sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # Every apt install goes through here so the index refreshes once per run.
@@ -376,6 +377,80 @@ cmd_op() {
   (set -a; . "$OP_TOKEN_FILE"; set +a; op "$@")
 }
 
+# ---------------------------------------------------------------------- warm
+
+# Vite bundles the Portal on the first browser request. On boat's lazily
+# hydrated disk that takes minutes after every create or resume, and
+# aomi-dev's health check only waits for the dev server to answer. warm
+# loads the page in headless Chrome, which pulls the whole module graph,
+# and repeats until one load finishes quickly.
+cmd_warm() {
+  local url="" budget="${DEVBOX_WARM_BUDGET:-900}" fast="${DEVBOX_WARM_FAST:-5}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -h | --help)
+        echo "usage: devbox warm [url]"
+        echo "default url: https://<tailscale name>:\${DEVBOX_PORTAL_PORT:-3443}"
+        echo "settings: DEVBOX_WARM_BUDGET (${budget}s total), DEVBOX_WARM_FAST (done under ${fast}s), DEVBOX_WARM_BROWSER"
+        return 0
+        ;;
+      -*) die "unknown warm option: $1" ;;
+      *) url="$1" ;;
+    esac
+    shift
+  done
+  if [ -z "$url" ]; then
+    local name
+    name=$(tailscale status --json 2>/dev/null | jq -r '.Self.DNSName // empty' | sed 's/\.$//')
+    [ -n "$name" ] || die "pass the Portal URL; tailscale reports no name for this host"
+    url="https://$name:${DEVBOX_PORTAL_PORT:-3443}"
+  fi
+  local browser="${DEVBOX_WARM_BROWSER:-}" candidate
+  if [ -z "$browser" ]; then
+    for candidate in google-chrome google-chrome-stable chromium chromium-browser; do
+      if have "$candidate"; then
+        browser=$candidate
+        break
+      fi
+    done
+  fi
+  [ -n "$browser" ] || die "no Chrome or Chromium on PATH; set DEVBOX_WARM_BROWSER"
+
+  log "warming $url with $browser (done under ${fast}s, budget ${budget}s)"
+  local start began took left status pass=0
+  start=$(date +%s)
+  while :; do
+    pass=$((pass + 1))
+    began=$(date +%s)
+    left=$((budget - (began - start)))
+    [ "$left" -gt 0 ] || die "Portal still slow after ${budget}s; check the frontend log"
+    # Chrome dumps a DOM for an error page too, and the Portal's dev server
+    # answers 503 while its SSR environment reloads. A pass needs a 2xx
+    # status and a page that carries a script, which an error page lacks.
+    status=$(curl -s -o /dev/null -w '%{http_code}' --max-time "$left" "$url" 2>/dev/null || echo 000)
+    case "$status" in
+      2??)
+        if timeout "$left" "$browser" --headless=new --disable-gpu --no-first-run --dump-dom "$url" 2>/dev/null | grep -q '<script'; then
+          took=$(($(date +%s) - began))
+          printf '  pass %d: loaded in %ds\n' "$pass" "$took"
+          if [ "$took" -le "$fast" ]; then
+            log "warm: $url loads in ${took}s"
+            return 0
+          fi
+          continue
+        fi
+        took=$(($(date +%s) - began))
+        printf '  pass %d: no app page after %ds\n' "$pass" "$took"
+        ;;
+      *)
+        took=$(($(date +%s) - began))
+        printf '  pass %d: status %s after %ds\n' "$pass" "$status" "$took"
+        ;;
+    esac
+    [ "$took" -ge 5 ] || sleep 5
+  done
+}
+
 # ------------------------------------------------------------------- handoff
 
 cmd_handoff() {
@@ -609,6 +684,7 @@ case "${1:-}" in
   handoff) shift; cmd_handoff "$@" ;;
   op) shift; cmd_op "$@" ;;
   skills) shift; cmd_skills "$@" ;;
+  warm) shift; cmd_warm "$@" ;;
   boot) shift; cmd_boot "$@" ;;
   -h | --help | help | "") usage ;;
   *) die "unknown command: $1 (try devbox --help)" ;;
