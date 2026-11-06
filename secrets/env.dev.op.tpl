@@ -47,3 +47,11 @@ PARA_ENVIRONMENT=beta
 
 # Sentry stays off in dev.
 SENTRY_DSN=
+
+# Account providers for the local Edges (wallet and Para sign-in). Staging values.
+PRIVY_APP_ID=op://Aomi Dev/Privy/app_id
+PRIVY_IDENTITY_JWT_VERIFICATION_KEY=op://Aomi Dev/Privy/identity_jwt_verification_key
+PARA_JWKS_URL=op://Aomi Dev/Para Staging/jwks_url
+PARA_JWT_AUDIENCE=op://Aomi Dev/Para Staging/jwt_audience
+NEXT_PUBLIC_PRIVY_APP_ID=op://Aomi Dev/Privy/app_id
+NEXT_PUBLIC_PARA_API_KEY=op://Aomi Dev/Para Staging/public_api_key
