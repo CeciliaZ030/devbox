@@ -176,6 +176,115 @@ warm "$TMP/warm-opt.out" --bogus
 expect "unknown option is rejected" "unknown warm option: --bogus" "$TMP/warm-opt.out"
 
 echo
+echo "pool"
+# Fake boat, op, gh, ssh and t3. boat records every argv line to BOAT_LOG and
+# answers from canned JSON. The fake box's setup completes on the second poll.
+mkdir -p "$TMP/pool/bin" "$TMP/pool/home/.config/devbox"
+cat >"$TMP/pool/bin/boat" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${BOAT_LOG:?}"
+args=("$@")
+cmd=""
+for a in "${args[@]}"; do case "$a" in --json|--no-update) ;; *) cmd=$a; break ;; esac; done
+case "$cmd" in
+  list) cat "${BOAT_LIST:?}" ;;
+  usage) echo '{"seconds":7200,"dollars":0.14}' ;;
+  new) echo '{"id":"bx_new00001","name":"x"}' ;;
+  info) n=$(( $(grep -c '^--json --no-update info' "$BOAT_LOG") )); if [ "$n" -ge 2 ]; then echo '{"setupStatus":"completed"}'; else echo '{"setupStatus":"running"}'; fi ;;
+  stop|resume|snapshot) echo ok ;;
+  ssh) echo "ssh: $*" ;;
+  *) echo "fake boat: $*" >&2; exit 1 ;;
+esac
+EOF
+cat >"$TMP/pool/bin/op" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  "read op://Aomi Dev/Tailscale devbox auth key/credential") echo tskey-auth-FAKE1234-abcdef ;;
+  "read op://Employee/box token/credential") echo ops_FAKETOKEN0001 ;;
+  *) echo "fake op: $*" >&2; exit 1 ;;
+esac
+EOF
+cat >"$TMP/pool/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+[ "$*" = "auth token" ] && { echo gho_FAKEGH0001; exit 0; }
+echo "fake gh: $*" >&2; exit 1
+EOF
+cat >"$TMP/pool/bin/ssh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${SSH_LOG:?}"
+case "$*" in
+  *pairing*create*) echo '{"id":"x","credential":"PAIRCODE1234"}' ;;
+esac
+exit 0
+EOF
+cat >"$TMP/pool/bin/t3" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${T3_LOG:?}"
+EOF
+chmod +x "$TMP/pool/bin/"*
+cat >"$TMP/pool/list.json" <<'EOF'
+{"sandboxes":[
+ {"id":"bx_devbox000","name":"devbox","state":"idle","type":"large"},
+ {"id":"bx_slot10000","name":"devbox-1","state":"stopped","type":"large"},
+ {"id":"bx_other0000","name":"scratch","state":"idle","type":"small"}
+]}
+EOF
+printf 'devbox-1 old-feature\n' >"$TMP/pool/home/.config/devbox/slots"
+printf 'OP_SERVICE_ACCOUNT_TOKEN=ops_HOSTTOKEN0002\n' >"$TMP/pool/home/.config/devbox/op.env"
+chmod 600 "$TMP/pool/home/.config/devbox/op.env"
+export BOAT_LOG="$TMP/pool/boat.log" BOAT_LIST="$TMP/pool/list.json" SSH_LOG="$TMP/pool/ssh.log" T3_LOG="$TMP/pool/t3.log"
+pool() { # pool <out> <args...>
+  local out="$1"
+  shift
+  : >"$BOAT_LOG"; : >"$SSH_LOG"; : >"$T3_LOG"
+  HOME="$TMP/pool/home" PATH="$TMP/pool/bin:$PATH" DEVBOX_CONFIG=/nonexistent DEVBOX_OP_TOKEN_FILE="$TMP/pool/home/.config/devbox/op.env" \
+    "$REPO/bin/devbox" "$@" >"$out" 2>&1 || echo "exit $?" >>"$out"
+}
+
+pool "$TMP/list.out" list
+expect "list shows the pool only" "^devbox-1 *bx_slot10000 *stopped *large *2.0 *0.14  old-feature" "$TMP/list.out"
+expect "list shows the original VM" "^devbox *bx_devbox000 *idle" "$TMP/list.out"
+expect_not "list hides other sandboxes" "scratch" "$TMP/list.out"
+
+pool "$TMP/stop.out" stop old-feature
+expect "stop resolves a feature to its box id" "^stop bx_slot10000 --yes" "$BOAT_LOG"
+expect "stop brings the stack down first" "aomi-dev.*down.*vm" "$SSH_LOG"
+pool "$TMP/stop-devbox.out" stop devbox
+expect "stop refuses the original VM" "'devbox' is the original VM" "$TMP/stop-devbox.out"
+pool "$TMP/stop-none.out" stop nothing-here
+expect "stop fails on an unknown feature" "no box for 'nothing-here'" "$TMP/stop-none.out"
+
+pool "$TMP/resume.out" resume old-feature
+expect "resume calls boat" "^resume bx_slot10000" "$BOAT_LOG"
+expect "resume restarts the stack and warms the Portal" "aomi-dev.*up.*vm.*--no-build.*devbox.*warm.*https://devbox-1.ratfish-drum.ts.net:3443" "$SSH_LOG"
+
+pool "$TMP/new.out" new para-key
+expect "new picks the next free slot" "devbox-2 for 'para-key'" "$TMP/new.out"
+expect "new creates from the golden snapshot" "^--json --no-update new --from golden --no-env --type large --ttl 28800 --name devbox-2 " "$BOAT_LOG"
+expect "credentials go in as files" "--file .devbox-new/ts-authkey=" "$BOAT_LOG"
+expect_not "no token value on boat argv" "tskey-auth-FAKE1234\|ops_HOSTTOKEN0002\|gho_FAKEGH0001" "$BOAT_LOG"
+expect "new waits for setup" "^--json --no-update info bx_new00001" "$BOAT_LOG"
+expect "new links the box through T3" "^environment link https://devbox-2.ratfish-drum.ts.net --pairing-code PAIRCODE1234 --access full-access" "$T3_LOG"
+expect "new records the slot" "^devbox-2 para-key$" "$TMP/pool/home/.config/devbox/slots"
+expect "new prints the Portal URL" "Portal:  https://devbox-2.ratfish-drum.ts.net:3443" "$TMP/new.out"
+pool "$TMP/new-dup.out" new para-key
+expect "new refuses a feature that has a box" "already has box devbox-2" "$TMP/new-dup.out"
+pool "$TMP/new-bad.out" new "Bad Name"
+expect "new rejects a bad feature name" "feature must be a short lowercase name" "$TMP/new-bad.out"
+
+# A separate token ref for the box, read through op.
+DEVBOX_OP_TOKEN_REF="op://Employee/box token/credential" pool "$TMP/new-ref.out" new other-thing
+expect_not "the ref's token is not on boat argv" "ops_FAKETOKEN0001" "$BOAT_LOG"
+expect "new with a token ref still creates the box" "^--json --no-update new --from golden" "$BOAT_LOG"
+
+pool "$TMP/golden.out" golden
+expect "golden creates a no-env box" "^--json --no-update new --no-env --type large --ttl 10800 --name golden-build --file .devbox-golden/gh-token=" "$BOAT_LOG"
+expect_not "golden keeps the gh token off argv" "gho_FAKEGH0001" "$BOAT_LOG"
+expect "golden checks the box before saving" "^ssh bx_new00001 bash -lc \"~/code/devbox/bin/devbox doctor --golden\"" "$BOAT_LOG"
+expect "golden saves the snapshot" "^snapshot bx_new00001 golden" "$BOAT_LOG"
+expect "golden stops the build box" "^stop bx_new00001 --yes" "$BOAT_LOG"
+
+echo
 if [ "$FAILED" -eq 0 ]; then echo "all checks passed"; else
   echo "some checks failed"
   exit 1
