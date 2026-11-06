@@ -5,6 +5,7 @@
 #   devbox doctor           run on the VM; checks what bootstrap set up
 #   devbox handoff [-n]     run on any host; commits WIP and pushes worktrees
 #   devbox op <args>        run on the VM; the 1Password CLI with the VM token
+#   devbox skills [-n]      Mac: push every agent skill to the VM; VM: relink
 #
 # Optional settings live in ~/.config/devbox/env (plain KEY=value shell).
 # Works with bash 3.2 so handoff runs on a stock Mac.
@@ -21,6 +22,8 @@ PRODUCT_MONO_DIR="${DEVBOX_PRODUCT_MONO_DIR:-$CODE_DIR/product-mono}"
 TS_HOSTNAME="${DEVBOX_TS_HOSTNAME:-devbox}"
 OP_TOKEN_FILE="${DEVBOX_OP_TOKEN_FILE:-$HOME/.config/devbox/op.env}"
 OP_VAULT="${DEVBOX_OP_VAULT:-Aomi Dev}"
+SSH_TARGET="${DEVBOX_SSH_TARGET:-user@devbox.ratfish-drum.ts.net}"
+SSH_KEY="${DEVBOX_SSH_KEY:-$HOME/.ssh/ascii_box_ed25519}"
 PG_MAJOR=17
 PG_PORT=54322 # aomi-dev's shared database port (aomi_dev/database.py)
 AOMI_DEV_HOST="$HOME/.cache/aomi-dev"
@@ -34,7 +37,7 @@ die() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
 usage() {
-  sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # Every apt install goes through here so the index refreshes once per run.
@@ -521,6 +524,83 @@ EOF
   [ "$attention" -eq 0 ]
 }
 
+# -------------------------------------------------------------------- skills
+
+# Every skill Claude Code, Codex and T3 Code see on the Mac comes from one
+# home, ~/.agents (personal skills, repo snapshots, the skills-sync script).
+# On the Mac this pushes that home to the VM and relinks there. On the VM it
+# relinks ~/.claude/skills and ~/.codex/skills from the pushed home and hooks
+# skills-sync into Claude's settings. T3 Code runs Claude and Codex, so it
+# reads the same two directories. T3's own bundle (~/.claude/skills/synced)
+# is left alone.
+cmd_skills() {
+  local dry=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n | --dry-run) dry=1 ;;
+      -h | --help)
+        echo "usage: devbox skills [--dry-run]"
+        echo "settings: DEVBOX_SSH_TARGET, DEVBOX_SSH_KEY"
+        return 0
+        ;;
+      *) die "unknown skills option: $1" ;;
+    esac
+    shift
+  done
+
+  local sync="$HOME/.agents/bin/skills-sync"
+  if [ "$(uname -s)" = Darwin ]; then
+    [ -x "$sync" ] || die "$sync missing; it is the one place skills are resolved from"
+    have rsync || die "rsync missing"
+    local ssh_opts=(-o ConnectTimeout=15 -o BatchMode=yes)
+    [ -f "$SSH_KEY" ] && ssh_opts+=(-i "$SSH_KEY")
+    local rsync_opts=(-az --delete --exclude '*.old' --exclude '*.tmp' --exclude '.skills-sync.lock')
+    [ "$dry" -eq 1 ] && rsync_opts+=(-n -v)
+    log "pushing ~/.agents/{skills,sources,bin/skills-sync} to $SSH_TARGET"
+    ssh "${ssh_opts[@]}" "$SSH_TARGET" 'mkdir -p ~/.agents/skills ~/.agents/sources ~/.agents/bin'
+    rsync "${rsync_opts[@]}" -e "ssh ${ssh_opts[*]}" "$HOME/.agents/skills/" "$SSH_TARGET:.agents/skills/"
+    rsync "${rsync_opts[@]}" -e "ssh ${ssh_opts[*]}" "$HOME/.agents/sources/" "$SSH_TARGET:.agents/sources/"
+    rsync -az -e "ssh ${ssh_opts[*]}" "$sync" "$SSH_TARGET:.agents/bin/skills-sync"
+    if [ "$dry" -eq 1 ]; then
+      log "dry run: VM relink skipped"
+      return 0
+    fi
+    # The VM's devbox checkout may be older than this script, so run this copy there.
+    log "relinking on the VM"
+    rsync -az -e "ssh ${ssh_opts[*]}" "$0" "$SSH_TARGET:.agents/bin/devbox-skills"
+    ssh "${ssh_opts[@]}" "$SSH_TARGET" 'bash -lc "~/.agents/bin/devbox-skills skills"'
+    return
+  fi
+
+  [ -x "$sync" ] || die "$sync missing; run 'devbox skills' on the Mac first"
+  if [ "$dry" -eq 1 ]; then
+    python3 "$sync" --dry-run
+    return 0
+  fi
+  python3 "$sync"
+  # Relink after every SKILL.md write and at session start, as on the Mac.
+  python3 - "$sync" "$HOME/.claude/settings.json" <<'PY'
+import json, os, sys
+sync, path = sys.argv[1:]
+hook = {"type": "command", "command": sync + " --hook", "timeout": 10}
+cfg = json.load(open(path)) if os.path.isfile(path) else {}
+hooks = cfg.setdefault("hooks", {})
+changed = False
+for event, matcher in (("SessionStart", None), ("PostToolUse", "Write|Edit|MultiEdit")):
+    entries = hooks.setdefault(event, [])
+    if any(h.get("command") == hook["command"] for e in entries for h in e.get("hooks", [])):
+        continue
+    entry = {"matcher": matcher, "hooks": [hook]} if matcher else {"hooks": [hook]}
+    entries.append(entry)
+    changed = True
+if changed:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    json.dump(cfg, open(path, "w"), indent=2)
+    print("hooked skills-sync into " + path)
+PY
+  log "claude: $(ls "$HOME/.claude/skills" | wc -l | tr -d ' ') entries, codex: $(ls "$HOME/.codex/skills" | wc -l | tr -d ' ') entries"
+}
+
 # ---------------------------------------------------------------------- main
 
 case "${1:-}" in
@@ -528,6 +608,7 @@ case "${1:-}" in
   doctor) shift; cmd_doctor "$@" ;;
   handoff) shift; cmd_handoff "$@" ;;
   op) shift; cmd_op "$@" ;;
+  skills) shift; cmd_skills "$@" ;;
   boot) shift; cmd_boot "$@" ;;
   -h | --help | help | "") usage ;;
   *) die "unknown command: $1 (try devbox --help)" ;;
