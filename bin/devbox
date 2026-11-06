@@ -285,9 +285,24 @@ cmd_boot() {
   home=$(getent passwd "$user" | cut -d: -f6)
   runuser -u "$user" -- sh -c "mkdir -p '$home/.cache' '$home/.local/state/aomi-dev' &&
     { [ -e '$home/.cache/aomi-dev' ] || ln -s '$home/.local/state/aomi-dev' '$home/.cache/aomi-dev'; }"
+  # boat regenerates SSH host keys on every resume, which trips known_hosts
+  # on every client. Keep the first set in the persistent home and restore it.
+  local keys="$home/.local/state/devbox/ssh-host-keys"
+  if [ -d "$keys" ] && ls "$keys"/ssh_host_*_key >/dev/null 2>&1; then
+    if ! cmp -s "$keys/ssh_host_ed25519_key" /etc/ssh/ssh_host_ed25519_key; then
+      install -o root -g root -m 600 "$keys"/ssh_host_*_key /etc/ssh/
+      install -o root -g root -m 644 "$keys"/ssh_host_*_key.pub /etc/ssh/
+      systemctl reload-or-restart ssh 2>/dev/null || systemctl reload-or-restart sshd 2>/dev/null || true
+    fi
+  else
+    install -d -o root -g root -m 700 "$keys"
+    install -o root -g root -m 600 /etc/ssh/ssh_host_*_key "$keys"/
+    install -o root -g root -m 644 /etc/ssh/ssh_host_*_key.pub "$keys"/
+  fi
   # Kernel networking only: let tailnet peers reach VM ports. boat's own
-  # rules (wg0, TCP 8911, SSH) stay untouched.
-  if ip link show tailscale0 >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
+  # rules (wg0, TCP 8911, SSH) stay untouched. ufw matches the interface by
+  # name, so the rule works before tailscaled creates tailscale0.
+  if [ -c /dev/net/tun ] && ufw status 2>/dev/null | grep -q 'Status: active'; then
     ufw allow in on tailscale0 >/dev/null
   fi
 }
@@ -322,6 +337,9 @@ cmd_doctor() {
   local ts
   ts=$(tailscale status --json 2>/dev/null || true)
   check "tailscale up" [ "$(printf '%s' "$ts" | jq -r .BackendState 2>/dev/null)" = Running ]
+  if [ -c /dev/net/tun ]; then
+    check "ufw lets tailnet peers in" sh -c "sudo ufw status | grep -q '^Anywhere on tailscale0 .*ALLOW'"
+  fi
   if [ -n "$ts" ]; then
     printf '        name: %s\n' "$(printf '%s' "$ts" | jq -r '.Self.DNSName')"
     printf '        key expiry: %s\n' "$(printf '%s' "$ts" | jq -r '.Self.KeyExpiry // "disabled"')"
