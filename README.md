@@ -88,7 +88,6 @@ Bootstrap writes this aomi-dev policy and keeps any other keys:
 | Field | Default | VM | Reason |
 | - | -: | -: | - |
 | `cache_gib` | 90 | 60 | Budget for managed Cargo targets on a 111 GB disk. |
-| `cargo_lanes` | 2 | 2 | Two worktrees compile at the same time. |
 | `reserve_gib` | 20 | 15 | Free disk a build needs before it is admitted. |
 | `stop_free_gib` | 5 | 8 | boat snapshots fail at 95% disk use, about 5.5 GB free. A floor of 8 keeps stop and resume working. |
 | `max_jobs` | 32 | 4 | aomi-dev plans 1.25 GB per Rust worker. Crates such as diesel, rig-core and alloy need more. On 16 GB with 5 workers the build cgroup sat over `MemoryHigh` and stalled about 65% of the time. 4 workers keep it under the limit. |
