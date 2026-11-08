@@ -7,6 +7,11 @@
 #   devbox op <args>        run on the VM; the 1Password CLI with the VM token
 #   devbox skills [-n]      Mac: push every agent skill to the VM; VM: relink
 #   devbox warm [url]       run on the VM; loads the Portal until Vite is warm
+#   devbox list             boxes in the pool: state, size, hours and cost
+#   devbox golden [--warm]  build the credential-free snapshot new boxes start from
+#   devbox new <feature>    a box from the golden snapshot with the full stack
+#   devbox stop <feature>   snapshot a box and free its slot
+#   devbox resume <feature> bring a stopped box back, restart the stack, warm it
 #
 # Optional settings live in ~/.config/devbox/env (plain KEY=value shell).
 # Works with bash 3.2 so handoff runs on a stock Mac.
@@ -25,6 +30,26 @@ OP_TOKEN_FILE="${DEVBOX_OP_TOKEN_FILE:-$HOME/.config/devbox/op.env}"
 OP_VAULT="${DEVBOX_OP_VAULT:-Aomi Dev}"
 SSH_TARGET="${DEVBOX_SSH_TARGET:-user@devbox.ratfish-drum.ts.net}"
 SSH_KEY="${DEVBOX_SSH_KEY:-$HOME/.ssh/ascii_box_ed25519}"
+# The pool: boxes are named devbox-1 .. devbox-<POOL_SIZE> so their origins
+# can be registered once with the sign-in providers. The original "devbox" is
+# slot 0 and is never created, stopped or resumed by these commands.
+POOL_SIZE="${DEVBOX_POOL:-6}"
+TS_DOMAIN="${DEVBOX_TS_DOMAIN:-ratfish-drum.ts.net}"
+PORTAL_PORT="${DEVBOX_PORTAL_PORT:-3443}"
+BOX_TYPE="${DEVBOX_TYPE:-large}"
+BOX_TTL="${DEVBOX_TTL:-28800}"
+GOLDEN="${DEVBOX_GOLDEN:-golden}"
+# The devbox branch the golden build box clones and runs bootstrap from.
+GOLDEN_REF="${DEVBOX_GOLDEN_REF:-main}"
+# Where `devbox new` reads the box's credentials. The 1Password token for the
+# box comes from DEVBOX_OP_TOKEN_REF (an op:// ref), or from this host's own
+# token file when the ref is unset. The Tailscale auth key is an op:// ref.
+# The GitHub token is the gh login on this host.
+OP_TOKEN_REF="${DEVBOX_OP_TOKEN_REF:-}"
+TS_AUTHKEY_REF="${DEVBOX_TS_AUTHKEY_REF:-op://Aomi Dev/Tailscale devbox auth key/credential}"
+BRANCH_PREFIX="${DEVBOX_BRANCH_PREFIX:-cecilia/claude}"
+FRONTEND_URL="${DEVBOX_FRONTEND_URL:-https://github.com/aomi-labs/aomi.git}"
+FRONTEND_DIR="${DEVBOX_FRONTEND_DIR:-$CODE_DIR/aomi}"
 PG_MAJOR=17
 PG_PORT=54322 # aomi-dev's shared database port (aomi_dev/database.py)
 AOMI_DEV_HOST="$HOME/.cache/aomi-dev"
@@ -38,7 +63,7 @@ die() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
 usage() {
-  sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # Every apt install goes through here so the index refreshes once per run.
@@ -60,6 +85,22 @@ apt_install() {
 # ---------------------------------------------------------------- bootstrap
 
 cmd_bootstrap() {
+  # --golden builds the snapshot every box starts from: tools, checkouts and
+  # caches, but no 1Password token, no Tailscale identity and no GitHub
+  # login. DEVBOX_GH_TOKEN_FILE lends a token for the clones; `devbox scrub`
+  # removes it afterwards.
+  local golden=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --golden) golden=1 ;;
+      -h | --help)
+        echo "usage: devbox bootstrap [--golden]"
+        return 0
+        ;;
+      *) die "unknown bootstrap option: $1" ;;
+    esac
+    shift
+  done
   [ "$(uname -s)" = Linux ] || die "bootstrap runs on the Linux VM only"
   [ "$(id -u)" -ne 0 ] || die "run bootstrap as the normal user; it uses sudo where needed"
   sudo -n true 2>/dev/null || die "bootstrap needs passwordless sudo"
@@ -124,6 +165,11 @@ WantedBy=multi-user.target"
   systemctl --user daemon-reload 2>/dev/null || true
   if gh api "repos/$(printf '%s' "$DEFAULT_PRODUCT_MONO_URL" | sed -E 's#https://github.com/##; s#\.git$##')" >/dev/null 2>&1; then
     skip "gh signed in with product-mono access"
+  elif [ -s "${DEVBOX_GH_TOKEN_FILE:-}" ]; then
+    log "gh sign-in from $DEVBOX_GH_TOKEN_FILE"
+    gh auth login --hostname github.com --git-protocol https --with-token <"$DEVBOX_GH_TOKEN_FILE"
+  elif [ "$golden" -eq 1 ]; then
+    die "golden needs DEVBOX_GH_TOKEN_FILE to clone the repositories"
   else
     log "gh sign-in (interactive)"
     gh auth login --hostname github.com --git-protocol https --web --scopes repo,read:org,workflow
@@ -141,7 +187,8 @@ WantedBy=multi-user.target"
     APT_UPDATED=0
     apt_install 1password-cli
   fi
-  if [ -s "$OP_TOKEN_FILE" ]; then skip "service account token present"; else
+  if [ "$golden" -eq 1 ]; then skip "golden: no service account token"
+  elif [ -s "$OP_TOKEN_FILE" ]; then skip "service account token present"; else
     if [ -t 0 ]; then
       log "paste the service account token for the \"$OP_VAULT\" vault (input hidden)"
       local token
@@ -182,13 +229,25 @@ WantedBy=multi-user.target"
     sudo -u postgres psql -p "$PG_PORT" -qc "alter user postgres password 'postgres'"
   fi
 
-  log "product-mono checkout"
+  log "product-mono and frontend checkouts"
   local url="${DEVBOX_PRODUCT_MONO_URL:-$DEFAULT_PRODUCT_MONO_URL}"
   if [ -d "$PRODUCT_MONO_DIR/.git" ]; then
     skip "$PRODUCT_MONO_DIR exists ($(git -C "$PRODUCT_MONO_DIR" remote get-url origin))"
   else
     mkdir -p "$CODE_DIR"
     git clone --filter=blob:none "$url" "$PRODUCT_MONO_DIR"
+  fi
+  if [ -d "$FRONTEND_DIR/.git" ]; then
+    skip "$FRONTEND_DIR exists"
+  else
+    git clone --filter=blob:none "$FRONTEND_URL" "$FRONTEND_DIR"
+  fi
+  # .env.dev holds op:// references only, so it is safe in the snapshot.
+  local devbox_dir
+  devbox_dir="$(cd "$(dirname "$0")/.." && pwd)"
+  if [ -f "$PRODUCT_MONO_DIR/.env.dev" ]; then skip ".env.dev present"; else
+    [ -f "$devbox_dir/secrets/env.dev.op.tpl" ] || die "no secrets/env.dev.op.tpl next to this script"
+    sed "s#/home/<user>#$HOME#g" "$devbox_dir/secrets/env.dev.op.tpl" >"$PRODUCT_MONO_DIR/.env.dev"
   fi
 
   log "Rust toolchain from product-mono/rust-toolchain.toml"
@@ -214,6 +273,13 @@ WantedBy=multi-user.target"
   # The installer is idempotent: it reuses an existing version directory.
   python3 "$PRODUCT_MONO_DIR/.agents/skills/aomi-workflow/scripts/install"
   export PATH="$HOME/.local/bin:$PATH"
+
+  log "aomi-dev workspace vm (both repos)"
+  if aomi-dev workspace list 2>/dev/null | jq -e '.[] | select(.name == "vm")' >/dev/null; then
+    skip "workspace vm registered"
+  else
+    (cd "$PRODUCT_MONO_DIR" && aomi-dev workspace adopt vm --repos both --backend "$PRODUCT_MONO_DIR" --frontend "$FRONTEND_DIR")
+  fi
 
   log "aomi-dev host policy (cache_gib 60, reserve_gib 15, stop_free_gib 8, memory_reserve_gib 2, rust_worker_gib 3)"
   # aomi-dev reads ~/.cache/aomi-dev/policy.json and has no other override.
@@ -257,13 +323,27 @@ PY
     sudo systemctl restart tailscaled
   fi
   sudo systemctl enable --quiet tailscaled
-  if tailscale status >/dev/null 2>&1; then skip "tailscale is up"; else
-    # A fixed --hostname keeps the MagicDNS name stable; boat resets the OS
-    # hostname at every resume. --operator lets aomi-dev run `tailscale serve`.
-    sudo tailscale up --hostname="$TS_HOSTNAME" --operator="$(id -un)"
+  if [ "$golden" -eq 1 ]; then
+    skip "golden: tailscale stays logged out; devbox join signs each box in"
+  else
+    if tailscale status >/dev/null 2>&1; then skip "tailscale is up"; else
+      # A fixed --hostname keeps the MagicDNS name stable; boat resets the OS
+      # hostname at every resume. --operator lets aomi-dev run `tailscale serve`.
+      sudo tailscale up --hostname="$TS_HOSTNAME" --operator="$(id -un)"
+    fi
+    sudo tailscale set --hostname="$TS_HOSTNAME" --operator="$(id -un)"
   fi
-  sudo tailscale set --hostname="$TS_HOSTNAME" --operator="$(id -un)"
   sudo systemctl start devbox-boot.service
+
+  log "headless Chrome for devbox warm"
+  if have google-chrome || have chromium; then skip "chrome installed"; else
+    curl -fsSL https://dl.google.com/linux/linux_signing_key.pub |
+      sudo gpg --batch --yes --dearmor --output /usr/share/keyrings/google-chrome.gpg
+    echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" |
+      sudo tee /etc/apt/sources.list.d/google-chrome.list >/dev/null
+    APT_UPDATED=0
+    apt_install google-chrome-stable
+  fi
 
   log "T3 Code (headless)"
   export PATH="$HOME/.local/bin:$PATH"
@@ -271,12 +351,19 @@ PY
     curl -fsSL https://t3.codes/install.sh | sh
     have t3 || die "t3 installed but not on PATH; open a new shell and rerun bootstrap"
   fi
-  if systemctl --user list-units --all --no-legend 't3*' 2>/dev/null | grep -q ' active '; then
+  if [ "$golden" -eq 1 ]; then
+    skip "golden: no T3 account; devbox join starts the service with tailnet access"
+  elif systemctl --user list-units --all --no-legend 't3*' 2>/dev/null | grep -q ' active '; then
     skip "t3 user service active"
   else
     t3 up --connect --yes
   fi
 
+  if [ "$golden" -eq 1 ]; then
+    echo
+    log "golden bootstrap done. Run: devbox scrub, then devbox doctor --golden"
+    return 0
+  fi
   echo
   log "bootstrap done. Next:"
   echo "    - Disable key expiry for '$TS_HOSTNAME' in the Tailscale admin console (Machines > ... > Disable key expiry)."
@@ -316,6 +403,12 @@ cmd_boot() {
 # -------------------------------------------------------------------- doctor
 
 cmd_doctor() {
+  local golden=0
+  [ "${1:-}" = --golden ] && golden=1
+  if [ "$golden" -eq 1 ]; then
+    cmd_doctor_golden
+    return
+  fi
   local failed=0
   check() { # check <label> <command...>
     local label="$1"
@@ -368,6 +461,423 @@ cmd_doctor() {
   fi
 
   return "$failed"
+}
+
+# A golden image must hold no credential. Every check here is about absence.
+cmd_doctor_golden() {
+  local failed=0
+  check() { # check <label> <command...>
+    local label="$1"
+    shift
+    if "$@" >/dev/null 2>&1; then printf '  ok    %s\n' "$label"; else
+      printf '  FAIL  %s\n' "$label"
+      failed=1
+    fi
+  }
+  export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+  log "golden: nothing signed in"
+  check "no 1Password token file" test ! -e "$OP_TOKEN_FILE"
+  check "no gh login" sh -c "! env -u GITHUB_TOKEN GH_CONFIG_DIR='$HOME/.config/gh-devbox' gh auth status 2>/dev/null"
+  check "tailscale logged out" sh -c "[ \"\$(tailscale status --json 2>/dev/null | jq -r .BackendState)\" != Running ]"
+  check "no tailscale state" test ! -s /var/lib/tailscale/tailscaled.state
+  check "no T3 service" sh -c "! systemctl --user list-units --all --no-legend 't3*' 2>/dev/null | grep -q ' active '"
+  check "no git credentials file" test ! -e "$HOME/.git-credentials"
+  log "golden: tools present"
+  check "aomi-dev on PATH" aomi-dev --help
+  check "product-mono checkout" test -d "$PRODUCT_MONO_DIR/.git"
+  check "frontend checkout" test -d "$FRONTEND_DIR/.git"
+  check "chrome for warm" sh -c "command -v google-chrome || command -v chromium"
+  log "golden: secret scan of \$HOME"
+  local hits
+  hits=$(grep -rIl --exclude-dir=node_modules --exclude-dir=target --exclude-dir=.git --exclude-dir=.cargo --exclude-dir=.rustup --exclude-dir=.t3 \
+    -E 'OP_SERVICE_ACCOUNT_TOKEN=ops_|gh[pousr]_[A-Za-z0-9]{20,}|tskey-(auth|client)-' "$HOME" 2>/dev/null | head -5 || true)
+  if [ -z "$hits" ]; then printf '  ok    no token-shaped strings\n'; else
+    printf '  FAIL  token-shaped strings in:\n'
+    printf '%s\n' "$hits" | sed 's/^/        /'
+    failed=1
+  fi
+  return "$failed"
+}
+
+# -------------------------------------------------------------------- scrub
+
+# Removes every credential before a golden snapshot. Run on the build box.
+cmd_scrub() {
+  export PATH="$HOME/.local/bin:$PATH"
+  log "scrub: credentials off this box"
+  env -u GITHUB_TOKEN GH_CONFIG_DIR="$HOME/.config/gh-devbox" gh auth logout --hostname github.com >/dev/null 2>&1 || true
+  rm -rf "$HOME/.config/gh-devbox" "$HOME/.git-credentials" "$HOME/.devbox-golden" "$HOME/.devbox-new"
+  rm -f "$OP_TOKEN_FILE"
+  if tailscale status >/dev/null 2>&1; then sudo tailscale logout || true; fi
+  sudo systemctl stop tailscaled 2>/dev/null || true
+  sudo rm -f /var/lib/tailscale/tailscaled.state
+  systemctl --user stop t3code.service 2>/dev/null || true
+  rm -rf "$HOME/.t3/userdata/secrets" "$HOME/.t3/userdata/server-owner.sqlite"*
+  rm -f "$HOME/.bash_history" "$HOME/.python_history" "$HOME/.lesshst"
+  history -c 2>/dev/null || true
+  log "scrub done"
+}
+
+# --------------------------------------------------------------------- join
+
+# Runs on a fresh box made from the golden snapshot. Reads the credential
+# files `devbox new` wrote, signs in, and deletes them.
+cmd_join() {
+  local dir="$HOME/.devbox-new"
+  [ -d "$dir" ] || die "$dir missing; this runs on a box created by devbox new"
+  export PATH="$HOME/.local/bin:$PATH"
+  local name
+  name=$(cat "$dir/name")
+  [ -n "$name" ] || die "no box name in $dir/name"
+
+  log "join: config and 1Password token"
+  mkdir -p "$(dirname "$OP_TOKEN_FILE")" "$HOME/.config/devbox"
+  (umask 077 && cp "$dir/op.env" "$OP_TOKEN_FILE")
+  chmod 600 "$OP_TOKEN_FILE"
+  if ! grep -q '^DEVBOX_TS_HOSTNAME=' "$HOME/.config/devbox/env" 2>/dev/null; then
+    printf 'DEVBOX_TS_HOSTNAME=%s\n' "$name" >>"$HOME/.config/devbox/env"
+  fi
+
+  log "join: GitHub"
+  mkdir -p "$HOME/.config/gh-devbox"
+  env -u GITHUB_TOKEN GH_CONFIG_DIR="$HOME/.config/gh-devbox" gh auth login --hostname github.com --git-protocol https --with-token <"$dir/gh-token"
+
+  log "join: Tailscale as $name"
+  sudo systemctl start tailscaled
+  sudo tailscale up --auth-key "file:$dir/ts-authkey" --hostname="$name" --operator="$(id -un)" --accept-dns
+  sudo tailscale set --hostname="$name" --operator="$(id -un)"
+  sudo systemctl start devbox-boot.service
+
+  log "join: T3 with tailnet access"
+  t3 up --lan --no-connect --yes >/dev/null 2>&1 || t3 up --lan --yes
+
+  rm -f "$dir/op.env" "$dir/gh-token" "$dir/ts-authkey"
+  log "join done: $name.$TS_DOMAIN"
+}
+
+# ------------------------------------------------------------------- boxes
+
+boat_json() { boat --json --no-update "$@" 2>&1; }
+
+# box_id <name>: the sandbox id for a name, or empty.
+box_id() {
+  boat_json list 2>/dev/null | jq -r --arg n "$1" '.sandboxes[] | select(.name == $n) | .id' | head -1
+}
+
+# box_name <feature|name|id>: a feature name maps through the slot file.
+slot_file() { echo "$HOME/.config/devbox/slots"; }
+# slots: "<name> <feature>" lines.
+box_for_feature() {
+  [ -f "$(slot_file)" ] || return 0
+  awk -v f="$1" '$2 == f {print $1}' "$(slot_file)" | head -1
+}
+feature_for_box() {
+  [ -f "$(slot_file)" ] || return 0
+  awk -v b="$1" '$1 == b {print $2}' "$(slot_file)" | head -1
+}
+record_slot() { # record_slot <name> <feature>
+  mkdir -p "$HOME/.config/devbox"
+  { [ -f "$(slot_file)" ] && awk -v b="$1" '$1 != b' "$(slot_file)"; printf '%s %s\n' "$1" "$2"; } >"$(slot_file).tmp"
+  mv "$(slot_file).tmp" "$(slot_file)"
+}
+
+# resolve_box <feature|name|id> -> "<id> <name>"
+resolve_box() {
+  local arg="$1" id name
+  case "$arg" in
+    bx_*)
+      id=$arg
+      name=$(boat_json list 2>/dev/null | jq -r --arg i "$id" '.sandboxes[] | select(.id == $i) | .name')
+      ;;
+    *)
+      name=$(box_for_feature "$arg")
+      [ -n "$name" ] || name=$arg
+      id=$(box_id "$name")
+      ;;
+  esac
+  [ -n "$id" ] || die "no box for '$arg' (try devbox list)"
+  [ "$name" != devbox ] || die "'devbox' is the original VM; these commands manage devbox-1 to devbox-$POOL_SIZE"
+  printf '%s %s\n' "$id" "$name"
+}
+
+free_slot() {
+  local used n
+  used=$(boat_json list 2>/dev/null | jq -r '.sandboxes[] | select(.state != "deleted") | .name')
+  for n in $(seq 1 "$POOL_SIZE"); do
+    printf '%s\n' "$used" | grep -qx "devbox-$n" || { echo "devbox-$n"; return 0; }
+  done
+  return 1
+}
+
+box_url() { echo "https://$1.$TS_DOMAIN:$PORTAL_PORT"; }
+
+# ssh_box <name> <command>: through the tailnet, in a login shell.
+ssh_box() {
+  local name="$1"
+  shift
+  local opts=(-o ConnectTimeout=15 -o BatchMode=yes -o StrictHostKeyChecking=accept-new)
+  [ -f "$SSH_KEY" ] && opts+=(-i "$SSH_KEY")
+  ssh "${opts[@]}" "user@$name.$TS_DOMAIN" "bash -lc $(printf '%q' "$*")"
+}
+
+wait_ssh() { # wait_ssh <name> [seconds]
+  local name="$1" budget="${2:-600}" start
+  start=$(date +%s)
+  until ssh_box "$name" true >/dev/null 2>&1; do
+    [ $(($(date +%s) - start)) -lt "$budget" ] || die "$name.$TS_DOMAIN did not answer SSH within ${budget}s"
+    sleep 10
+  done
+}
+
+# wait_setup <id> [seconds]: boat runs --setup-file in the background.
+wait_setup() {
+  local id="$1" budget="${2:-3600}" start status
+  start=$(date +%s)
+  while :; do
+    status=$(boat_json info "$id" 2>/dev/null | jq -r '.setupStatus // "pending"')
+    case "$status" in
+      completed | succeeded | done | ok) return 0 ;;
+      failed | error)
+        boat_json info "$id" | jq -r '.setupError // empty' >&2
+        return 1
+        ;;
+    esac
+    [ $(($(date +%s) - start)) -lt "$budget" ] || die "setup on $id still $status after ${budget}s"
+    sleep 15
+  done
+}
+
+# ---------------------------------------------------------------------- list
+
+cmd_list() {
+  local boxes
+  boxes=$(boat_json list 2>/dev/null) || die "boat list failed; run boat login"
+  printf '%-10s %-13s %-9s %-8s %7s %7s  %s\n' NAME ID STATE TYPE HOURS COST FEATURE
+  local id name state type usage secs dollars feature
+  while IFS=$'\t' read -r id name state type; do
+    case "$name" in devbox | devbox-*) ;; *) continue ;; esac
+    usage=$(boat_json usage "$id" 2>/dev/null || echo '{}')
+    secs=$(printf '%s' "$usage" | jq -r '.seconds // 0')
+    dollars=$(printf '%s' "$usage" | jq -r '.dollars // 0')
+    feature=$(feature_for_box "$name")
+    printf '%-10s %-13s %-9s %-8s %7.1f %7.2f  %s\n' "$name" "$id" "$state" "$type" \
+      "$(awk -v s="$secs" 'BEGIN{print s/3600}')" "$dollars" "${feature:--}"
+  done <<EOF
+$(printf '%s' "$boxes" | jq -r '.sandboxes[] | [.id, (.name // ""), .state, .type] | @tsv')
+EOF
+}
+
+# -------------------------------------------------------------------- golden
+
+cmd_golden() {
+  local warm=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --warm) warm=1 ;;
+      -h | --help)
+        echo "usage: devbox golden [--warm]"
+        echo "Builds a fresh $BOX_TYPE box with devbox bootstrap --golden, scrubs it, checks it, and saves it as snapshot '$GOLDEN'."
+        echo "--warm also builds product-mono and the frontend once so the caches are hot."
+        return 0
+        ;;
+      *) die "unknown golden option: $1" ;;
+    esac
+    shift
+  done
+  have boat || die "boat is not installed"
+  local token
+  token=$(env -u GITHUB_TOKEN GH_CONFIG_DIR="${GH_CONFIG_DIR:-$HOME/.config/gh-devbox}" gh auth token 2>/dev/null || gh auth token 2>/dev/null || true)
+  [ -n "$token" ] || die "gh has no token; run gh auth login"
+  local tmp
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' RETURN
+  (umask 077 && printf '%s\n' "$token" >"$tmp/gh-token")
+  unset token
+  cat >"$tmp/setup.sh" <<'EOF'
+#!/bin/bash
+# devbox golden: runs on the build box right after boat reports it ready.
+set -euo pipefail
+if [ "$(id -u)" -eq 0 ]; then exec runuser -u user -- env HOME=/home/user bash "$0"; fi
+cd "$HOME"
+exec >>"$HOME/.devbox-golden/setup.log" 2>&1
+echo "=== golden setup $(date -u +%FT%TZ)"
+cat >"$HOME/.devbox-golden/askpass" <<'ASK'
+#!/bin/sh
+cat "$HOME/.devbox-golden/gh-token"
+ASK
+chmod 700 "$HOME/.devbox-golden/askpass"
+mkdir -p "$HOME/code"
+if [ ! -d "$HOME/code/devbox/.git" ]; then
+  GIT_ASKPASS="$HOME/.devbox-golden/askpass" GIT_TERMINAL_PROMPT=0 git clone --branch "$(cat "$HOME/.devbox-golden/ref")" https://x-access-token@github.com/CeciliaZ030/devbox "$HOME/code/devbox"
+fi
+DEVBOX_GH_TOKEN_FILE="$HOME/.devbox-golden/gh-token" "$HOME/code/devbox/bin/devbox" bootstrap --golden
+if [ -f "$HOME/.devbox-golden/warm" ]; then
+  export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+  cd "$HOME/code/product-mono"
+  aomi-dev plan --mode full --app portal --backend-target local --database shared --expose local --llm env vm
+  aomi-dev prepare vm || true
+  aomi-dev down vm || true
+fi
+"$HOME/code/devbox/bin/devbox" scrub
+echo "=== golden setup done $(date -u +%FT%TZ)"
+EOF
+  [ "$warm" -eq 1 ] && : >"$tmp/warm"
+  printf '%s\n' "$GOLDEN_REF" >"$tmp/ref"
+  log "creating the golden build box ($BOX_TYPE, no stored secrets)"
+  local out id
+  out=$(boat_json new --no-env --type "$BOX_TYPE" --ttl 10800 --name "$GOLDEN-build" \
+    --file ".devbox-golden/gh-token=$tmp/gh-token" \
+    --file ".devbox-golden/ref=$tmp/ref" \
+    $([ "$warm" -eq 1 ] && printf -- '--file .devbox-golden/warm=%s' "$tmp/warm") \
+    --setup-file "$tmp/setup.sh") || die "boat new failed: $(printf '%s' "$out" | jq -r '.error // .' 2>/dev/null || printf '%s' "$out")"
+  id=$(printf '%s' "$out" | jq -r '.id // .sandboxId // empty' 2>/dev/null | head -1)
+  [ -n "$id" ] || id=$(printf '%s' "$out" | grep -oE 'bx_[a-z0-9]+' | head -1)
+  [ -n "$id" ] || die "boat new printed no id: $out"
+  log "build box $id; waiting for setup (this installs toolchains and clones both repositories)"
+  if ! wait_setup "$id" 7200; then
+    boat ssh "$id" 'tail -40 ~/.devbox-golden/setup.log' 2>/dev/null || true
+    die "golden setup failed on $id; the box is left running for inspection"
+  fi
+  log "checking that nothing is signed in"
+  boat ssh "$id" 'bash -lc "~/code/devbox/bin/devbox doctor --golden"' || die "doctor --golden failed on $id; not saving a snapshot"
+  log "saving snapshot '$GOLDEN'"
+  boat snapshot "$id" "$GOLDEN"
+  log "stopping the build box"
+  boat stop "$id" --yes >/dev/null
+  log "golden done: boat new --from $GOLDEN"
+}
+
+# ----------------------------------------------------------------------- new
+
+cmd_new() {
+  local feature="${1:-}"
+  case "$feature" in
+    "" | -h | --help)
+      echo "usage: devbox new <feature>"
+      echo "settings: DEVBOX_OP_TOKEN_REF, DEVBOX_TS_AUTHKEY_REF, DEVBOX_TYPE ($BOX_TYPE), DEVBOX_TTL ($BOX_TTL), DEVBOX_POOL ($POOL_SIZE)"
+      return 0
+      ;;
+  esac
+  printf '%s' "$feature" | grep -Eq '^[a-z0-9][a-z0-9._-]{0,40}$' || die "feature must be a short lowercase name, like para-key"
+  have boat || die "boat is not installed"
+  [ -z "$(box_for_feature "$feature")" ] || die "feature '$feature' already has box $(box_for_feature "$feature"); resume it"
+  local name
+  name=$(free_slot) || die "all $POOL_SIZE slots are taken; stop one (devbox list)"
+
+  # Credentials: into 0600 files in a private temp dir, handed to boat with
+  # --file so they never appear on argv or in boat's stored environment.
+  local tmp
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' RETURN
+  log "$name for '$feature': reading credentials"
+  if [ -n "$OP_TOKEN_REF" ]; then
+    (umask 077 && printf 'OP_SERVICE_ACCOUNT_TOKEN=%s\n' "$(op read "$OP_TOKEN_REF")" >"$tmp/op.env")
+  elif [ -s "$OP_TOKEN_FILE" ]; then
+    (umask 077 && cp "$OP_TOKEN_FILE" "$tmp/op.env")
+  else
+    die "set DEVBOX_OP_TOKEN_REF to the op:// ref of the box's service account token"
+  fi
+  grep -q '^OP_SERVICE_ACCOUNT_TOKEN=.' "$tmp/op.env" || die "empty 1Password token"
+  local ts_read="op read"
+  [ -s "$OP_TOKEN_FILE" ] && ! [ "$(uname -s)" = Darwin ] && ts_read="cmd_op read"
+  (umask 077 && $ts_read "$TS_AUTHKEY_REF" >"$tmp/ts-authkey") || die "cannot read the Tailscale auth key at $TS_AUTHKEY_REF"
+  grep -q '^tskey-' "$tmp/ts-authkey" || die "the value at $TS_AUTHKEY_REF is not a Tailscale auth key"
+  (umask 077 && env -u GITHUB_TOKEN GH_CONFIG_DIR="${GH_CONFIG_DIR:-$HOME/.config/gh-devbox}" gh auth token >"$tmp/gh-token" 2>/dev/null) ||
+    (umask 077 && gh auth token >"$tmp/gh-token") || die "gh has no token; run gh auth login"
+  printf '%s\n' "$name" >"$tmp/name"
+  printf '%s\n' "$feature" >"$tmp/feature"
+
+  cat >"$tmp/setup.sh" <<EOF
+#!/bin/bash
+# devbox new: runs on the box right after boat reports it ready.
+set -euo pipefail
+if [ "\$(id -u)" -eq 0 ]; then exec runuser -u user -- env HOME=/home/user bash "\$0"; fi
+cd "\$HOME"
+exec >>"\$HOME/.devbox-new/setup.log" 2>&1
+echo "=== new setup \$(date -u +%FT%TZ)"
+export PATH="\$HOME/.local/bin:\$HOME/.cargo/bin:\$PATH"
+devbox join
+unset GITHUB_TOKEN
+export GH_CONFIG_DIR="\$HOME/.config/gh-devbox"
+set -a; . "$OP_TOKEN_FILE"; set +a
+for repo in "$PRODUCT_MONO_DIR" "$FRONTEND_DIR"; do
+  git -C "\$repo" fetch -q origin main
+  git -C "\$repo" checkout -q -B "$BRANCH_PREFIX/$feature" origin/main
+done
+cd "$PRODUCT_MONO_DIR"
+aomi-dev plan --mode full --app portal --backend-target local --database shared --expose tailscale --llm env --port https=$PORTAL_PORT vm
+aomi-dev up vm &
+up=\$!
+devbox warm "$(box_url "$name")" || true
+wait "\$up"
+echo "=== new setup done \$(date -u +%FT%TZ)"
+EOF
+  log "creating $name from snapshot '$GOLDEN' ($BOX_TYPE, ttl ${BOX_TTL}s)"
+  local out id
+  out=$(boat_json new --from "$GOLDEN" --no-env --type "$BOX_TYPE" --ttl "$BOX_TTL" --name "$name" \
+    --file ".devbox-new/op.env=$tmp/op.env" \
+    --file ".devbox-new/ts-authkey=$tmp/ts-authkey" \
+    --file ".devbox-new/gh-token=$tmp/gh-token" \
+    --file ".devbox-new/name=$tmp/name" \
+    --file ".devbox-new/feature=$tmp/feature" \
+    --setup-file "$tmp/setup.sh") || die "boat new failed: $(printf '%s' "$out" | jq -r '.error // .' 2>/dev/null || printf '%s' "$out")"
+  id=$(printf '%s' "$out" | jq -r '.id // .sandboxId // empty' 2>/dev/null | head -1)
+  [ -n "$id" ] || id=$(printf '%s' "$out" | grep -oE 'bx_[a-z0-9]+' | head -1)
+  [ -n "$id" ] || die "boat new printed no id: $out"
+  record_slot "$name" "$feature"
+  log "$name is $id; waiting for setup (join, branches, full stack, warm)"
+  if ! wait_setup "$id" 3600; then
+    boat ssh "$id" 'tail -40 ~/.devbox-new/setup.log' 2>/dev/null || true
+    die "setup failed on $name ($id); it stays up for inspection"
+  fi
+  link_box "$name" || warn "T3 link skipped; link $name by hand with t3 environment link"
+  echo
+  log "$name ready for '$feature'"
+  echo "    Portal:  $(box_url "$name")"
+  echo "    SSH:     ssh user@$name.$TS_DOMAIN"
+  echo "    Branch:  $BRANCH_PREFIX/$feature"
+  echo "    Log:     ~/.devbox-new/setup.log on the box"
+}
+
+# link_box <name>: pair this host's T3 with the box, so threads here can
+# delegate work there. The pairing code moves over SSH and is used at once.
+link_box() {
+  have t3 || return 1
+  local name="$1" code
+  code=$(ssh_box "$name" 't3 auth pairing create --ttl 5m --json' 2>/dev/null | jq -r '.credential // .token // empty' | head -1)
+  [ -n "$code" ] || return 1
+  t3 environment link "https://$name.$TS_DOMAIN" --pairing-code "$code" --access full-access >/dev/null 2>&1 || return 1
+  log "T3: $name linked as an environment"
+}
+
+# -------------------------------------------------------------- stop/resume
+
+cmd_stop() {
+  local arg="${1:-}"
+  case "$arg" in "" | -h | --help) echo "usage: devbox stop <feature|name|id>"; return 0 ;; esac
+  local id name
+  read -r id name <<EOF
+$(resolve_box "$arg")
+EOF
+  log "stopping $name ($id); the snapshot keeps its disk 14 days"
+  ssh_box "$name" 'aomi-dev down vm' >/dev/null 2>&1 || true
+  boat stop "$id" --yes
+}
+
+cmd_resume() {
+  local arg="${1:-}"
+  case "$arg" in "" | -h | --help) echo "usage: devbox resume <feature|name|id>"; return 0 ;; esac
+  local id name
+  read -r id name <<EOF
+$(resolve_box "$arg")
+EOF
+  log "resuming $name ($id)"
+  boat resume "$id" >/dev/null
+  log "waiting for $name.$TS_DOMAIN over SSH"
+  wait_ssh "$name" 900
+  log "restarting the stack and warming the Portal"
+  ssh_box "$name" "aomi-dev up vm --no-build & up=\$!; devbox warm '$(box_url "$name")'; wait \$up"
+  log "$name ready: $(box_url "$name")"
 }
 
 # ------------------------------------------------------------------------ op
@@ -685,6 +1195,13 @@ case "${1:-}" in
   op) shift; cmd_op "$@" ;;
   skills) shift; cmd_skills "$@" ;;
   warm) shift; cmd_warm "$@" ;;
+  list) shift; cmd_list "$@" ;;
+  golden) shift; cmd_golden "$@" ;;
+  new) shift; cmd_new "$@" ;;
+  stop) shift; cmd_stop "$@" ;;
+  resume) shift; cmd_resume "$@" ;;
+  join) shift; cmd_join "$@" ;;
+  scrub) shift; cmd_scrub "$@" ;;
   boot) shift; cmd_boot "$@" ;;
   -h | --help | help | "") usage ;;
   *) die "unknown command: $1 (try devbox --help)" ;;

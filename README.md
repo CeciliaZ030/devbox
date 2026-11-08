@@ -10,6 +10,14 @@ devbox turns a fresh boat.dev VM into Cecilia's Rust build host and hands work b
 | `devbox op <args>` | VM | Runs `op` with the VM's service account token. |
 | `devbox skills [--dry-run]` | Mac or VM | Mac: pushes `~/.agents` (personal skills, repo snapshots, `skills-sync`) to the VM and relinks there. VM: relinks `~/.claude/skills` and `~/.codex/skills` from the pushed home and hooks `skills-sync` into Claude's settings. |
 | `devbox warm [url]` | VM | Loads the Portal in headless Chrome until Vite's cold bundle is done. Run it after `aomi-dev up` on every create or resume, before handing out the URL. |
+| `devbox list` | Mac or VM | The pool: each `devbox*` sandbox with state, size, running hours, cost and the feature it holds. |
+| `devbox golden [--warm]` | Mac or VM | Builds a fresh box with `bootstrap --golden`, scrubs every credential, runs `doctor --golden`, saves it as the `golden` snapshot and stops the build box. `--warm` builds both repositories once so the caches are hot. |
+| `devbox new <feature>` | Mac or VM | Picks a free slot `devbox-N`, creates it from `golden` with the credentials as 0600 files, and waits while the box joins the tailnet, checks out `cecilia/claude/<feature>` in both repos, starts the full stack on `:3443` and warms it. Then links the box as a T3 environment here. |
+| `devbox stop <feature>` | Mac or VM | Stops the stack, snapshots the box (14 days) and frees its slot. |
+| `devbox resume <feature>` | Mac or VM | Resumes the box, restarts the stack without rebuilding, warms the Portal. |
+| `devbox join` | VM, setup | On a new box: installs the token file, signs in to GitHub and Tailscale as `devbox-N`, starts T3 with tailnet access, deletes the credential files. `devbox new` runs it. |
+| `devbox scrub` | VM | Removes every credential before a golden snapshot. `devbox golden` runs it. |
+| `devbox doctor --golden` | VM | Checks that nothing is signed in and no token-shaped string sits in `$HOME`. |
 | `devbox boot <user>` | VM, systemd | Restores what a boat resume drops. The `devbox-boot` unit runs it. |
 
 ## Setup
@@ -29,6 +37,16 @@ devbox turns a fresh boat.dev VM into Cecilia's Rust build host and hands work b
 - **Builds.** Bootstrap writes aomi-dev's policy for 16 GB: `cache_gib` 60, `reserve_gib` 15, `stop_free_gib` 8 (boat snapshots fail near 95% disk), `memory_reserve_gib` 2 and `rust_worker_gib` 3 (heavy crates take about 2.8 GB each).
 - **Postgres.** PostgreSQL 17 from PGDG on `127.0.0.1:54322`, `postgres/postgres`, localhost only.
 
+## The pool
+
+Each feature gets its own box running the whole stack: Portal, both Edges, backend, manager, Agent API, payment and Postgres. The Mac or the original VM only drives it.
+
+- **Golden snapshot.** `devbox golden` builds it from a fresh `--no-env` box: Rust toolchain, Node and pnpm, Postgres 17, `op`, `gh`, Tailscale, T3, Chrome, aomi-dev, both checkouts, `.env.dev` with `op://` refs only, and the `vm` workspace. It holds no 1Password token, no GitHub login and no Tailscale identity, so `doctor --golden` must pass before the snapshot is saved. A GitHub token is lent for the clones and scrubbed. Rebuild it after `main` moves far enough that the caches are cold.
+- **Slots.** Boxes are `devbox-1` to `devbox-6` (`DEVBOX_POOL`), so six origins, `https://devbox-N.ratfish-drum.ts.net:3443`, can be registered once with Privy, Para and Better Auth. `~/.config/devbox/slots` maps slot to feature. The original `devbox` is slot 0 and is never created, stopped or resumed by these commands.
+- **Credentials into a box.** `devbox new` reads three values: the box's 1Password service account token (`DEVBOX_OP_TOKEN_REF`, or this host's own token file), the Tailscale auth key (`DEVBOX_TS_AUTHKEY_REF`, default `op://Aomi Dev/Tailscale devbox auth key/credential`, a reusable key tagged `tag:devbox`) and this host's `gh` token. They go in as 0600 files through `boat new --file`, never on argv or in boat's stored environment. `devbox join` consumes and deletes them.
+- **T3.** Each box runs T3 with tailnet access and no account. `devbox new` mints a five-minute pairing code on the box over SSH and links it here with `t3 environment link`, so threads on this host can delegate work to the box. "Linked environments" must be on under Settings → Labs here.
+- **Size.** `DEVBOX_TYPE` defaults to `large` (8 vCPU, 16 GB); `xlarge` needs the $100 boat plan.
+
 ## Phone and Dot
 
 - **Resume from the phone.** iOS Shortcuts call `POST https://boat.dev/api/v1/sandboxes/<id>/resume` (or `/stop`) with `Authorization: Bearer <key>`. The key is `boat api-key create devbox-phone --sandbox <id> --actions sandbox.read,sandbox.resume,sandbox.stop,sandbox.update --ttl 365d`, kept in 1Password.
@@ -44,4 +62,4 @@ Agents push at the end of each turn on `cecilia/<provider>/<work>` branches. `de
 
 ## Settings
 
-Overrides go in `~/.config/devbox/env`: `DEVBOX_CODE_DIR`, `DEVBOX_PRODUCT_MONO_DIR`, `DEVBOX_PRODUCT_MONO_URL`, `DEVBOX_TS_HOSTNAME`, `DEVBOX_OP_TOKEN_FILE`, `DEVBOX_OP_VAULT`, `DEVBOX_ROOTS`, `DEVBOX_PORTAL_PORT`, `DEVBOX_WARM_BROWSER`, `DEVBOX_WARM_BUDGET`, `DEVBOX_WARM_FAST`.
+Overrides go in `~/.config/devbox/env`: `DEVBOX_CODE_DIR`, `DEVBOX_PRODUCT_MONO_DIR`, `DEVBOX_PRODUCT_MONO_URL`, `DEVBOX_TS_HOSTNAME`, `DEVBOX_OP_TOKEN_FILE`, `DEVBOX_OP_VAULT`, `DEVBOX_ROOTS`, `DEVBOX_PORTAL_PORT`, `DEVBOX_WARM_BROWSER`, `DEVBOX_WARM_BUDGET`, `DEVBOX_WARM_FAST`, `DEVBOX_POOL`, `DEVBOX_TS_DOMAIN`, `DEVBOX_TYPE`, `DEVBOX_TTL`, `DEVBOX_GOLDEN`, `DEVBOX_GOLDEN_REF`, `DEVBOX_OP_TOKEN_REF`, `DEVBOX_TS_AUTHKEY_REF`, `DEVBOX_BRANCH_PREFIX`, `DEVBOX_FRONTEND_URL`, `DEVBOX_FRONTEND_DIR`.
