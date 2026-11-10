@@ -187,7 +187,13 @@ args=("$@")
 cmd=""
 for a in "${args[@]}"; do case "$a" in --json|--no-update) ;; *) cmd=$a; break ;; esac; done
 case "$cmd" in
-  list) cat "${BOAT_LIST:?}" ;;
+  list)
+    # The real CLI defaults to running boxes; retained stopped boxes need --all.
+    case " $* " in
+      *' --all '*) cat "${BOAT_LIST:?}" ;;
+      *) jq '.sandboxes |= map(select(.state != "stopped"))' "${BOAT_LIST:?}" ;;
+    esac
+    ;;
   usage) echo '{"seconds":7200,"dollars":0.14}' ;;
   new)
     for ((i=0; i<${#args[@]}; i++)); do
@@ -279,11 +285,13 @@ pool() { # pool <out> <args...>
 }
 
 pool "$TMP/list.out" list
+expect "pool inventory includes stopped boxes explicitly" '^--json --no-update list --all$' "$BOAT_LOG"
 expect "list shows the pool only" "^devbox-1 *bx_slot10000 *stopped *large *2.0 *0.14  old-feature" "$TMP/list.out"
 expect "list shows the original VM" "^devbox *bx_devbox000 *idle" "$TMP/list.out"
 expect_not "list hides other sandboxes" "scratch" "$TMP/list.out"
 
 pool "$TMP/stop.out" stop old-feature
+expect "feature lookup includes stopped boxes explicitly" '^--json --no-update list --all$' "$BOAT_LOG"
 expect "stop resolves a feature to its box id" "^stop bx_slot10000 --yes" "$BOAT_LOG"
 expect "stop brings the stack down first" "aomi-dev.*down.*vm" "$SSH_LOG"
 pool "$TMP/stop-devbox.out" stop devbox
@@ -292,10 +300,16 @@ pool "$TMP/stop-none.out" stop nothing-here
 expect "stop fails on an unknown feature" "no box for 'nothing-here'" "$TMP/stop-none.out"
 
 pool "$TMP/resume.out" resume old-feature
+expect "resume can find a retained stopped feature" '^--json --no-update list --all$' "$BOAT_LOG"
 expect "resume calls boat" "^resume bx_slot10000" "$BOAT_LOG"
 expect "resume starts without verification then warms and verifies" "aomi-dev.*up.*vm.*--no-build.*--no-verify.*devbox.*warm.*https://devbox-1.ratfish-drum.ts.net:3443.*aomi-dev.*verify.*vm" "$SSH_LOG"
+pool "$TMP/resume-id.out" resume bx_slot10000
+expect "id lookup includes stopped boxes explicitly" '^--json --no-update list --all$' "$BOAT_LOG"
+expect "resuming a stopped box id resolves its tailnet name" 'user@devbox-1.ratfish-drum.ts.net' "$SSH_LOG"
+expect "resuming a stopped box id reaches Boat" '^resume bx_slot10000$' "$BOAT_LOG"
 
 pool "$TMP/new.out" new para-key
+expect "free-slot lookup retains stopped boxes explicitly" '^--json --no-update list --all$' "$BOAT_LOG"
 expect "new picks the next free slot" "devbox-2 for 'para-key'" "$TMP/new.out"
 expect "new creates from the golden snapshot" "^--json --no-update new --from golden --no-env --type large --ttl 28800 --name devbox-2 " "$BOAT_LOG"
 expect "credentials go in as files" "--file .devbox-new/ts-authkey=" "$BOAT_LOG"

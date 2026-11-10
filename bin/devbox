@@ -622,7 +622,7 @@ boat_json() { boat --json --no-update "$@" 2>&1; }
 
 # box_id <name>: the sandbox id for a name, or empty.
 box_id() {
-  boat_json list 2>/dev/null | jq -r --arg n "$1" '.sandboxes[] | select(.name == $n) | .id' | head -1
+  boat_json list --all 2>/dev/null | jq -r --arg n "$1" '.sandboxes[] | select(.name == $n) | .id' | head -1
 }
 
 # box_name <feature|name|id>: a feature name maps through the slot file.
@@ -648,7 +648,7 @@ resolve_box() {
   case "$arg" in
     bx_*)
       id=$arg
-      name=$(boat_json list 2>/dev/null | jq -r --arg i "$id" '.sandboxes[] | select(.id == $i) | .name')
+      name=$(boat_json list --all 2>/dev/null | jq -r --arg i "$id" '.sandboxes[] | select(.id == $i) | .name')
       ;;
     *)
       name=$(box_for_feature "$arg")
@@ -663,7 +663,7 @@ resolve_box() {
 
 free_slot() {
   local used n
-  used=$(boat_json list 2>/dev/null | jq -r '.sandboxes[] | select(.state != "deleted") | .name')
+  used=$(boat_json list --all 2>/dev/null | jq -r '.sandboxes[] | select(.state != "deleted") | .name')
   for n in $(seq 1 "$POOL_SIZE"); do
     grep -qx "devbox-$n" <<<"$used" || { echo "devbox-$n"; return 0; }
   done
@@ -712,7 +712,7 @@ wait_setup() {
 
 cmd_list() {
   local boxes
-  boxes=$(boat_json list 2>/dev/null) || die "boat list failed; run boat login"
+  boxes=$(boat_json list --all 2>/dev/null) || die "boat list failed; run boat login"
   printf '%-10s %-13s %-9s %-8s %7s %7s  %s\n' NAME ID STATE TYPE HOURS COST FEATURE
   local id name state type usage secs dollars feature
   while IFS=$'\t' read -r id name state type; do
