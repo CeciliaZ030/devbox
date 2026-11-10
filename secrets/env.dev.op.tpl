@@ -30,7 +30,7 @@ AOMI_APP_SECRET_KEY="op://Aomi Dev/Backend Dev Keys/app_secret_key"
 
 # Para signing against the staging (beta) project.
 PARA_ENVIRONMENT=beta
-# PARA_SECRET_API_KEY="op://Aomi Dev/Para Staging/secret_api_key"
+# PARA_API_SECRET_KEY="op://Aomi Dev/Para Staging/secret_api_key"
 # Live AA test only (aomi/crates/sign/src/aa/tests.rs).
 # PARA_TEST_AGENT_WALLET_ID="op://Aomi Dev/Para Staging/test_agent_wallet_id"
 # PARA_TEST_AGENT_ADDRESS="op://Aomi Dev/Para Staging/test_agent_address"
