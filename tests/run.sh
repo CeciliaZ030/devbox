@@ -196,6 +196,7 @@ case "$cmd" in
     ;;
   usage) echo '{"seconds":7200,"dollars":0.14}' ;;
   new)
+    if [ "${FAKE_CREATE_FAIL:-0}" = 1 ]; then echo '{"error":"fixture create rejected"}'; exit 24; fi
     for ((i=0; i<${#args[@]}; i++)); do
       [ "${args[$i]}" != --setup-file ] || cp "${args[$((i+1))]}" "${BOAT_LOG}.setup"
       case "${args[$i]}" in .devbox-new/devbox=*) cp "${args[$i]#*=}" "${BOAT_LOG}.devbox" ;; esac
@@ -345,7 +346,9 @@ FAKE_HYDRATION_ERROR=1 pool "$TMP/resume-hydration-error.out" resume old-feature
 expect "resume rejects hydration failure" '^exit 1' "$TMP/resume-hydration-error.out"
 expect_not "resume never connects to an unhydrated failed box" 'user@' "$SSH_LOG"
 
-pool "$TMP/new.out" new para-key
+mkdir -p "$TMP/private-credential-temps"
+TMPDIR="$TMP/private-credential-temps" pool "$TMP/new.out" new para-key
+if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "successful new removes only its private credential temp"; else fail "successful new removes only its private credential temp"; fi
 expect "free-slot lookup retains stopped boxes explicitly" '^--json --no-update list --all$' "$BOAT_LOG"
 expect "new picks the next free slot" "devbox-2 for 'para-key'" "$TMP/new.out"
 expect "new creates from the golden snapshot" "^--json --no-update new --from golden --no-env --type large --ttl 28800 --name devbox-2 " "$BOAT_LOG"
@@ -506,9 +509,13 @@ jq '{sandboxes: [range(1; 7) | {id: ("bx_slot" + tostring), name: ("devbox-" + t
 BOAT_LIST="$TMP/pool/full.json" pool "$TMP/new-full.out" new extra-feature
 expect "six stopped features exhaust retained slots" "all 6 retained feature slots are taken" "$TMP/new-full.out"
 expect_not "capacity error does not claim stop frees a slot" "stop one" "$TMP/new-full.out"
-FAKE_SETUP_FAIL=1 pool "$TMP/new-failed.out" new failed-setup
+TMPDIR="$TMP/private-credential-temps" FAKE_SETUP_FAIL=1 pool "$TMP/new-failed.out" new failed-setup
 expect "nested setup failure is reported" "test bootstrap failure" "$TMP/new-failed.out"
 expect "nested setup failure exits non-zero" "^exit 1" "$TMP/new-failed.out"
+if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "failed new setup removes its private credential temp"; else fail "failed new setup removes its private credential temp"; fi
+TMPDIR="$TMP/private-credential-temps" FAKE_CREATE_FAIL=1 pool "$TMP/new-create-error.out" new failed-create
+expect "new create failure exits non-zero" '^exit 1' "$TMP/new-create-error.out"
+if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "failed new create removes its private credential temp"; else fail "failed new create removes its private credential temp"; fi
 FAKE_HYDRATION_ERROR=1 pool "$TMP/new-hydration-error.out" new failed-hydration
 expect "new rejects hydration failure" '^exit 1' "$TMP/new-hydration-error.out"
 expect_not "new never releases a box whose hydration failed" '^--json --no-update exec ' "$BOAT_LOG"
@@ -531,12 +538,16 @@ expect "Darwin arbitrary token ref retains caller auth" '^employee: caller-auth$
 expect "Darwin new creates the feature box without desktop auth" '^--json --no-update new --from golden' "$BOAT_LOG"
 expect_not "Darwin credentials are absent from boat argv" 'ops_HOSTTOKEN0002\|ops_FAKETOKEN0001\|tskey-auth-FAKE1234\|gho_FAKEGH0001' "$BOAT_LOG"
 
-pool "$TMP/golden.out" golden
+TMPDIR="$TMP/private-credential-temps" pool "$TMP/golden.out" golden
+if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "successful golden removes only its private credential temp"; else fail "successful golden removes only its private credential temp"; fi
 expect "golden creates a no-env box" "^--json --no-update new --no-env --type large --ttl 10800 --name golden-build --file .devbox-golden/gh-token=" "$BOAT_LOG"
 expect_not "golden keeps the gh token off argv" "gho_FAKEGH0001" "$BOAT_LOG"
 expect "golden checks the box before saving" "^ssh bx_new00001 bash -lc \"~/code/devbox/bin/devbox doctor --golden\"" "$BOAT_LOG"
 expect "golden saves the snapshot" "^snapshot bx_new00001 golden" "$BOAT_LOG"
 expect "golden stops the build box" "^stop bx_new00001 --yes" "$BOAT_LOG"
+TMPDIR="$TMP/private-credential-temps" FAKE_CREATE_FAIL=1 pool "$TMP/golden-create-error.out" golden
+expect "golden create failure exits non-zero" '^exit 1' "$TMP/golden-create-error.out"
+if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "failed golden removes its private credential temp"; else fail "failed golden removes its private credential temp"; fi
 pool "$TMP/golden-warm.out" golden --warm
 cp "${BOAT_LOG}.setup" "$TMP/golden-setup.sh"
 mkdir -p "$TMP/build-home/.devbox-golden" "$TMP/build-home/code/devbox/.git" "$TMP/build-home/code/devbox/bin" "$TMP/build-home/code/product-mono" "$TMP/build-home/bin"

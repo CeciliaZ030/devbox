@@ -784,7 +784,7 @@ cmd_golden() {
   [ -n "$token" ] || die "gh has no token; run gh auth login"
   local tmp
   tmp=$(mktemp -d)
-  trap 'rm -rf "$tmp"' RETURN
+  trap 'rm -rf "$tmp"; trap - RETURN EXIT' RETURN EXIT
   (umask 077 && printf '%s\n' "$token" >"$tmp/gh-token")
   unset token
   cat >"$tmp/setup.sh" <<'EOF'
@@ -867,7 +867,7 @@ cmd_new() {
   # --file so they never appear on argv or in boat's stored environment.
   local tmp
   tmp=$(mktemp -d)
-  trap 'rm -rf "$tmp"' RETURN
+  trap 'rm -rf "$tmp"; trap - RETURN EXIT' RETURN EXIT
   log "$name for '$feature': reading credentials"
   if [ -n "$OP_TOKEN_REF" ]; then
     (umask 077 && printf 'OP_SERVICE_ACCOUNT_TOKEN=%s\n' "$(op read "$OP_TOKEN_REF")" >"$tmp/op.env")
