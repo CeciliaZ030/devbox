@@ -417,6 +417,75 @@ mkdir -p "$TMP/golden/.config/gh"
 printf 'fixture login\n' >"$TMP/golden/.config/gh/hosts.yml"
 golden_doctor "$TMP/doctor-gh.out"
 expect "golden doctor rejects default gh credentials" "FAIL  no default gh login" "$TMP/doctor-gh.out"
+mkdir -p "$TMP/golden/.codex"
+printf '{"fixture":"saved-auth"}\n' >"$TMP/golden/.codex/auth.json"
+golden_doctor "$TMP/doctor-codex.out"
+expect "golden doctor rejects Codex auth" "FAIL  no Codex auth file" "$TMP/doctor-codex.out"
+
+echo
+echo "child agent authentication"
+mkdir -p "$TMP/join/home" "$TMP/join/bin"
+export JOIN_AUTH_LOG="$TMP/join/auth.log"
+cat >"$TMP/join/bin/op" <<'EOF'
+#!/usr/bin/env bash
+printf 'op: %s\n' "$*" >>"$JOIN_AUTH_LOG"
+[ "${FAIL_AGENT_KEY:-0}" = 0 ] || exit 17
+[ "$OP_SERVICE_ACCOUNT_TOKEN" = fixture-op ] || exit 18
+[ "$*" = 'read op://Aomi Dev/OpenAI/credential' ] || exit 19
+printf 'sk-fixture-agent-key\n'
+EOF
+cat >"$TMP/join/bin/codex" <<'EOF'
+#!/usr/bin/env bash
+printf 'codex: %s\n' "$*" >>"$JOIN_AUTH_LOG"
+case "$*" in
+  'login status') test -s "$CODEX_HOME/auth.json" ;;
+  'login --with-api-key')
+    key=$(cat)
+    # Deliberately echo the fixture: the caller must suppress CLI output.
+    printf 'received %s\n' "$key"
+    [ "$key" = sk-fixture-agent-key ] || exit 20
+    printf '%s\n' "$key" >"$CODEX_HOME/auth.json"
+    ;;
+  *) exit 21 ;;
+esac
+EOF
+printf '#!/bin/sh\nexit 0\n' >"$TMP/join/bin/gh"
+cp "$TMP/join/bin/gh" "$TMP/join/bin/sudo"
+cp "$TMP/join/bin/gh" "$TMP/join/bin/t3"
+cp "$TMP/join/bin/gh" "$TMP/join/bin/systemctl"
+printf '#!/bin/sh\nexit 1\n' >"$TMP/join/bin/tailscale"
+chmod +x "$TMP/join/bin/"*
+seed_join() {
+  mkdir -p "$TMP/join/home/.devbox-new"
+  printf 'devbox-3\n' >"$TMP/join/home/.devbox-new/name"
+  printf 'OP_SERVICE_ACCOUNT_TOKEN=fixture-op\n' >"$TMP/join/home/.devbox-new/op.env"
+  printf 'fixture-gh\n' >"$TMP/join/home/.devbox-new/gh-token"
+  printf 'fixture-ts\n' >"$TMP/join/home/.devbox-new/ts-authkey"
+}
+join_box() {
+  HOME="$TMP/join/home" CODEX_HOME="$TMP/join/home/.codex" PATH="$TMP/join/bin:$PATH" DEVBOX_CONFIG=/nonexistent \
+    "$REPO/bin/devbox" "$@"
+}
+seed_join
+if join_box join >"$TMP/join-first.out" 2>&1; then pass "child join authenticates Codex"; else fail "child join authenticates Codex"; fi
+expect "Codex login receives key through stdin" '^codex: login --with-api-key$' "$JOIN_AUTH_LOG"
+expect_not "agent key is absent from setup output" 'sk-fixture-agent-key' "$TMP/join-first.out"
+expect_not "agent key is absent from command arguments" 'sk-fixture-agent-key' "$JOIN_AUTH_LOG"
+if [ "$(stat -c '%a' "$TMP/join/home/.codex")" = 700 ] && [ "$(stat -c '%a' "$TMP/join/home/.codex/auth.json")" = 600 ]; then
+  pass "Codex auth directory and file are private"
+else fail "Codex auth directory and file are private"; fi
+seed_join
+: >"$JOIN_AUTH_LOG"
+join_box join >"$TMP/join-again.out" 2>&1 || fail "repeat join succeeds"
+expect_not "repeat join preserves existing Codex auth" 'login --with-api-key\|^op:' "$JOIN_AUTH_LOG"
+rm "$TMP/join/home/.codex/auth.json"
+seed_join
+if FAIL_AGENT_KEY=1 join_box join >"$TMP/join-failed.out" 2>&1; then fail "missing agent credential blocks join"; else pass "missing agent credential blocks join"; fi
+expect "failed key resolution has actionable error" 'Codex sign-in failed' "$TMP/join-failed.out"
+expect_not "failed key resolution prints no agent key" 'sk-fixture-agent-key' "$TMP/join-failed.out"
+printf 'fixture-auth\n' >"$TMP/join/home/.codex/auth.json"
+join_box scrub >"$TMP/join-scrub.out" 2>&1 || fail "scrub completes"
+if [ ! -e "$TMP/join/home/.codex/auth.json" ]; then pass "scrub removes Codex auth before snapshot"; else fail "scrub removes Codex auth before snapshot"; fi
 
 echo
 if [ "$FAILED" -eq 0 ]; then echo "all checks passed"; else

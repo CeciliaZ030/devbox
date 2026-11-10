@@ -483,6 +483,8 @@ cmd_doctor_golden() {
   check "no tailscale state" test ! -s /var/lib/tailscale/tailscaled.state
   check "no T3 service" sh -c "! systemctl --user list-units --all --no-legend 't3*' 2>/dev/null | grep -q ' active '"
   check "no git credentials file" test ! -e "$HOME/.git-credentials"
+  check "no Codex auth file" test ! -e "${CODEX_HOME:-$HOME/.codex}/auth.json"
+  check "no default Codex auth file" test ! -e "$HOME/.codex/auth.json"
   log "golden: tools present"
   check "aomi-dev on PATH" aomi-dev --help
   check "product-mono checkout" test -d "$PRODUCT_MONO_DIR/.git"
@@ -510,6 +512,7 @@ cmd_scrub() {
   env -u GITHUB_TOKEN -u GH_TOKEN GH_CONFIG_DIR="$HOME/.config/gh" gh auth logout --hostname github.com >/dev/null 2>&1 || true
   rm -rf "$HOME/.config/gh-devbox" "$HOME/.config/gh" "$HOME/.git-credentials" "$HOME/.devbox-golden" "$HOME/.devbox-new"
   rm -f "$OP_TOKEN_FILE"
+  rm -f "${CODEX_HOME:-$HOME/.codex}/auth.json" "$HOME/.codex/auth.json"
   if tailscale status >/dev/null 2>&1; then sudo tailscale logout || true; fi
   sudo systemctl stop tailscaled 2>/dev/null || true
   sudo rm -f /var/lib/tailscale/tailscaled.state
@@ -549,6 +552,24 @@ cmd_join() {
   sudo tailscale up --auth-key "file:$dir/ts-authkey" --hostname="$name" --operator="$(id -un)" --accept-dns
   sudo tailscale set --hostname="$name" --operator="$(id -un)"
   sudo systemctl start devbox-boot.service
+
+  log "join: Codex agent authentication"
+  have codex || die "codex is not installed; install Codex CLI before joining"
+  local codex_home="${CODEX_HOME:-$HOME/.codex}"
+  mkdir -p "$codex_home"
+  chmod 700 "$codex_home"
+  if env -u OPENAI_API_KEY -u CODEX_API_KEY CODEX_HOME="$codex_home" codex login status >/dev/null 2>&1; then
+    skip "Codex already signed in"
+  else
+    # Provider auth is installed only after cloning the credential-free golden.
+    # Feed the key over stdin; neither argv nor setup logs contain its value.
+    cmd_op read 'op://Aomi Dev/OpenAI/credential' 2>/dev/null |
+      env -u OPENAI_API_KEY -u CODEX_API_KEY CODEX_HOME="$codex_home" codex login --with-api-key >/dev/null 2>&1 ||
+      die "Codex sign-in failed; check the Aomi Dev OpenAI credential and op access"
+    env -u OPENAI_API_KEY -u CODEX_API_KEY CODEX_HOME="$codex_home" codex login status >/dev/null 2>&1 ||
+      die "Codex sign-in did not persist; check its credential store"
+  fi
+  [ ! -f "$codex_home/auth.json" ] || chmod 600 "$codex_home/auth.json"
 
   log "join: T3 with tailnet access"
   t3 up --lan --no-connect --yes >/dev/null 2>&1 || t3 up --lan --yes
