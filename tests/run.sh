@@ -421,11 +421,15 @@ mkdir -p "$TMP/golden/.codex"
 printf '{"fixture":"saved-auth"}\n' >"$TMP/golden/.codex/auth.json"
 golden_doctor "$TMP/doctor-codex.out"
 expect "golden doctor rejects Codex auth" "FAIL  no Codex auth file" "$TMP/doctor-codex.out"
+mkdir -p "$TMP/golden/.local/state/devbox/ssh-host-keys"
+golden_doctor "$TMP/doctor-hostkey.out"
+expect "golden doctor rejects saved SSH host identity" "FAIL  no saved SSH host identity" "$TMP/doctor-hostkey.out"
 
 echo
 echo "child agent authentication"
 mkdir -p "$TMP/join/home" "$TMP/join/bin"
 export JOIN_AUTH_LOG="$TMP/join/auth.log"
+export JOIN_SYSTEM_LOG="$TMP/join/system.log"
 cat >"$TMP/join/bin/op" <<'EOF'
 #!/usr/bin/env bash
 printf 'op: %s\n' "$*" >>"$JOIN_AUTH_LOG"
@@ -450,7 +454,22 @@ case "$*" in
 esac
 EOF
 printf '#!/bin/sh\nexit 0\n' >"$TMP/join/bin/gh"
-cp "$TMP/join/bin/gh" "$TMP/join/bin/sudo"
+cat >"$TMP/join/bin/sudo" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$JOIN_SYSTEM_LOG"
+case "$*" in
+  "rm -rf $HOME/.local/state/devbox/ssh-host-keys") rm -rf "$HOME/.local/state/devbox/ssh-host-keys" ;;
+  'ssh-keygen -A')
+    [ "${FAIL_HOST_KEYS:-0}" = 0 ] || exit 96
+    printf 'new child identity\n' >"$HOME/generated-host-key"
+    ;;
+  'systemctl restart devbox-boot.service')
+    [ -s "$HOME/generated-host-key" ] || exit 97
+    mkdir -p "$HOME/.local/state/devbox/ssh-host-keys"
+    cp "$HOME/generated-host-key" "$HOME/.local/state/devbox/ssh-host-keys/ssh_host_ed25519_key"
+    ;;
+esac
+EOF
 cp "$TMP/join/bin/gh" "$TMP/join/bin/t3"
 cp "$TMP/join/bin/gh" "$TMP/join/bin/systemctl"
 printf '#!/bin/sh\nexit 1\n' >"$TMP/join/bin/tailscale"
@@ -467,7 +486,23 @@ join_box() {
     "$REPO/bin/devbox" "$@"
 }
 seed_join
+mkdir -p "$TMP/join/home/.local/state/devbox/ssh-host-keys"
+printf 'inherited golden identity\n' >"$TMP/join/home/.local/state/devbox/ssh-host-keys/ssh_host_ed25519_key"
 if join_box join >"$TMP/join-first.out" 2>&1; then pass "child join authenticates Codex"; else fail "child join authenticates Codex"; fi
+if python3 - "$JOIN_SYSTEM_LOG" "$TMP/join/home" <<'PY'
+import pathlib, sys
+lines = pathlib.Path(sys.argv[1]).read_text().splitlines()
+home = sys.argv[2]
+remove_cache = lines.index(f"rm -rf {home}/.local/state/devbox/ssh-host-keys")
+remove_keys = next(i for i, line in enumerate(lines) if line.startswith("rm -f /etc/ssh/ssh_host_"))
+generate = lines.index("ssh-keygen -A")
+restart = lines.index("systemctl restart ssh")
+persist = lines.index("systemctl restart devbox-boot.service")
+enroll = next(i for i, line in enumerate(lines) if line.startswith("tailscale up "))
+assert remove_cache < remove_keys < generate < restart < persist < enroll
+assert pathlib.Path(home, ".local/state/devbox/ssh-host-keys/ssh_host_ed25519_key").read_text() == "new child identity\n"
+PY
+then pass "join replaces inherited identity before restarting SSH and persisting keys"; else fail "join replaces inherited identity before restarting SSH and persisting keys"; fi
 expect "Codex login receives key through stdin" '^codex: login --with-api-key$' "$JOIN_AUTH_LOG"
 expect_not "agent key is absent from setup output" 'sk-fixture-agent-key' "$TMP/join-first.out"
 expect_not "agent key is absent from command arguments" 'sk-fixture-agent-key' "$JOIN_AUTH_LOG"
@@ -476,8 +511,10 @@ if [ "$(stat -c '%a' "$TMP/join/home/.codex")" = 700 ] && [ "$(stat -c '%a' "$TM
 else fail "Codex auth directory and file are private"; fi
 seed_join
 : >"$JOIN_AUTH_LOG"
+: >"$JOIN_SYSTEM_LOG"
 join_box join >"$TMP/join-again.out" 2>&1 || fail "repeat join succeeds"
 expect_not "repeat join preserves existing Codex auth" 'login --with-api-key\|^op:' "$JOIN_AUTH_LOG"
+expect_not "repeat join preserves SSH identity for resume" 'ssh-keygen\|rm -rf.*ssh-host-keys' "$JOIN_SYSTEM_LOG"
 rm "$TMP/join/home/.codex/auth.json"
 seed_join
 if FAIL_AGENT_KEY=1 join_box join >"$TMP/join-failed.out" 2>&1; then fail "missing agent credential blocks join"; else pass "missing agent credential blocks join"; fi
@@ -486,6 +523,14 @@ expect_not "failed key resolution prints no agent key" 'sk-fixture-agent-key' "$
 printf 'fixture-auth\n' >"$TMP/join/home/.codex/auth.json"
 join_box scrub >"$TMP/join-scrub.out" 2>&1 || fail "scrub completes"
 if [ ! -e "$TMP/join/home/.codex/auth.json" ]; then pass "scrub removes Codex auth before snapshot"; else fail "scrub removes Codex auth before snapshot"; fi
+if [ ! -e "$TMP/join/home/.local/state/devbox/ssh-host-keys" ] && [ ! -e "$TMP/join/home/.config/devbox/ssh-identity-ready" ]; then
+  pass "scrub removes persistent host keys and join marker"
+else fail "scrub removes persistent host keys and join marker"; fi
+seed_join
+: >"$JOIN_SYSTEM_LOG"
+if FAIL_HOST_KEYS=1 join_box join >"$TMP/join-hostkey-failed.out" 2>&1; then fail "host-key generation failure blocks join"; else pass "host-key generation failure blocks join"; fi
+expect_not "failed host-key generation does not persist inherited keys" 'restart devbox-boot.service' "$JOIN_SYSTEM_LOG"
+if [ ! -e "$TMP/join/home/.config/devbox/ssh-identity-ready" ]; then pass "failed host-key generation does not mark identity ready"; else fail "failed host-key generation does not mark identity ready"; fi
 
 echo
 if [ "$FAILED" -eq 0 ]; then echo "all checks passed"; else

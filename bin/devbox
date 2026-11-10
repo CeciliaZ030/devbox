@@ -483,6 +483,8 @@ cmd_doctor_golden() {
   check "no tailscale state" test ! -s /var/lib/tailscale/tailscaled.state
   check "no T3 service" sh -c "! systemctl --user list-units --all --no-legend 't3*' 2>/dev/null | grep -q ' active '"
   check "no git credentials file" test ! -e "$HOME/.git-credentials"
+  check "no saved SSH host identity" test ! -e "$HOME/.local/state/devbox/ssh-host-keys"
+  check "no joined SSH identity marker" test ! -e "$HOME/.config/devbox/ssh-identity-ready"
   check "no Codex auth file" test ! -e "${CODEX_HOME:-$HOME/.codex}/auth.json"
   check "no default Codex auth file" test ! -e "$HOME/.codex/auth.json"
   log "golden: tools present"
@@ -516,6 +518,10 @@ cmd_scrub() {
   if tailscale status >/dev/null 2>&1; then sudo tailscale logout || true; fi
   sudo systemctl stop tailscaled 2>/dev/null || true
   sudo rm -f /var/lib/tailscale/tailscaled.state
+  # The boot unit persists private host keys for resume, but golden children
+  # must each receive a new identity instead of restoring the builder's keys.
+  sudo rm -rf "$HOME/.local/state/devbox/ssh-host-keys"
+  rm -f "$HOME/.config/devbox/ssh-identity-ready"
   systemctl --user stop t3code.service 2>/dev/null || true
   rm -rf "$HOME/.t3/userdata/secrets" "$HOME/.t3/userdata/server-owner.sqlite"*
   rm -f "$HOME/.bash_history" "$HOME/.python_history" "$HOME/.lesshst"
@@ -547,11 +553,23 @@ cmd_join() {
   mkdir -p "$HOME/.config/gh-devbox"
   env -u GITHUB_TOKEN GH_CONFIG_DIR="$HOME/.config/gh-devbox" gh auth login --hostname github.com --git-protocol https --with-token <"$dir/gh-token"
 
+  local ssh_marker="$HOME/.config/devbox/ssh-identity-ready"
+  if [ ! -f "$ssh_marker" ]; then
+    log "join: fresh SSH host identity"
+    sudo rm -rf "$HOME/.local/state/devbox/ssh-host-keys"
+    sudo rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub
+    sudo ssh-keygen -A
+    sudo systemctl restart ssh || sudo systemctl restart sshd
+    sudo systemctl restart devbox-boot.service
+    (umask 077 && printf '%s\n' "$name" >"$ssh_marker")
+  else
+    sudo systemctl start devbox-boot.service
+  fi
+
   log "join: Tailscale as $name"
   sudo systemctl start tailscaled
   sudo tailscale up --auth-key "file:$dir/ts-authkey" --hostname="$name" --operator="$(id -un)" --accept-dns
   sudo tailscale set --hostname="$name" --operator="$(id -un)"
-  sudo systemctl start devbox-boot.service
 
   log "join: Codex agent authentication"
   have codex || die "codex is not installed; install Codex CLI before joining"
