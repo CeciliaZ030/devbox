@@ -293,7 +293,7 @@ expect "stop fails on an unknown feature" "no box for 'nothing-here'" "$TMP/stop
 
 pool "$TMP/resume.out" resume old-feature
 expect "resume calls boat" "^resume bx_slot10000" "$BOAT_LOG"
-expect "resume restarts the stack and warms the Portal" "aomi-dev.*up.*vm.*--no-build.*devbox.*warm.*https://devbox-1.ratfish-drum.ts.net:3443" "$SSH_LOG"
+expect "resume starts without verification then warms and verifies" "aomi-dev.*up.*vm.*--no-build.*--no-verify.*devbox.*warm.*https://devbox-1.ratfish-drum.ts.net:3443.*aomi-dev.*verify.*vm" "$SSH_LOG"
 
 pool "$TMP/new.out" new para-key
 expect "new picks the next free slot" "devbox-2 for 'para-key'" "$TMP/new.out"
@@ -321,6 +321,7 @@ if [ "$1" = warm ]; then
   printf 'warm: %s\n' "$*" >>"$REMOTE_LOG"
   grep -q '^up-complete$' "$REMOTE_LOG" || exit 93
   [ "${FAIL_REMOTE_WARM:-0}" = 0 ] || exit 94
+  printf 'warm-complete\n' >>"$REMOTE_LOG"
 fi
 EOF
 cat >"$TMP/remote/bin/git" <<'EOF'
@@ -339,9 +340,15 @@ cat >"$TMP/remote/bin/aomi-dev" <<'EOF'
 [ "$1" != plan ] || grep -q '^aomi-install:' "$REMOTE_LOG" || exit 101
 printf '%s %s\n' "$PWD" "$*" >>"$REMOTE_LOG"
 if [ "$1" = up ]; then
+  case "$*" in *--no-verify*) ;; *) exit 104 ;; esac
   sleep 0.1
   printf 'up-complete\n' >>"$REMOTE_LOG"
   [ "${FAIL_REMOTE_UP:-0}" = 0 ] || exit 95
+fi
+if [ "$1" = verify ]; then
+  grep -q '^warm-complete$' "$REMOTE_LOG" || exit 105
+  [ "${FAIL_REMOTE_VERIFY:-0}" = 0 ] || exit 106
+  printf 'verify-complete\n' >>"$REMOTE_LOG"
 fi
 EOF
 cat >"$TMP/remote/bin/python3" <<'EOF'
@@ -358,7 +365,8 @@ HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" bas
 expect "generated setup installs the uploaded tool before joining" "^sudo: install -m0755 $TMP/remote/.devbox-new/devbox /usr/local/bin/devbox$" "$TMP/remote.log"
 expect "generated setup checks out remote backend path" "^-C $TMP/remote/repos/backend fetch" "$TMP/remote.log"
 expect "generated setup refreshes aomi-dev before planning" "^aomi-install: $TMP/remote/repos/backend/.agents/skills/aomi-workflow/scripts/install$" "$TMP/remote.log"
-expect "generated setup starts stack in remote checkout" "^$TMP/remote/repos/backend up vm" "$TMP/remote.log"
+expect "generated setup defers verification until after browser warm" "^$TMP/remote/repos/backend up vm --no-verify$" "$TMP/remote.log"
+expect "generated setup verifies the warmed stack" '^verify-complete$' "$TMP/remote.log"
 expect_not "generated setup does not use caller home" "$TMP/pool/home" "$TMP/new-setup.sh"
 : >"$TMP/remote.log"
 if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_INSTALL=1 bash "$TMP/new-setup.sh"; then
@@ -375,6 +383,12 @@ if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" 
   fail "new setup propagates browser warm failure"
 else pass "new setup propagates browser warm failure"; fi
 expect_not "failed new warm never marks setup complete" "=== new setup done" "$TMP/remote/.devbox-new/setup.log"
+expect_not "new never verifies after failed warm" ' verify vm' "$TMP/remote.log"
+: >"$TMP/remote.log"; : >"$TMP/remote/.devbox-new/setup.log"
+if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_VERIFY=1 bash "$TMP/new-setup.sh"; then
+  fail "new setup propagates verification failure"
+else pass "new setup propagates verification failure"; fi
+expect_not "failed new verification never marks setup complete" '=== new setup done' "$TMP/remote/.devbox-new/setup.log"
 : >"$TMP/remote.log"
 if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_UP=1 bash "$TMP/new-setup.sh"; then
   fail "new setup propagates stack startup failure"
@@ -384,6 +398,15 @@ expect_not "new does not warm before successful startup" "^warm:" "$TMP/remote.l
 PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_WARM=1 pool "$TMP/resume-warm-failed.out" resume old-feature
 expect "resume propagates browser warm failure" "^exit 94" "$TMP/resume-warm-failed.out"
 expect_not "resume does not announce ready on warm failure" "ready:" "$TMP/resume-warm-failed.out"
+expect_not "resume never verifies after failed warm" ' verify vm' "$TMP/remote.log"
+: >"$TMP/remote.log"
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_VERIFY=1 pool "$TMP/resume-verify-failed.out" resume old-feature
+expect "resume propagates verification failure" '^exit 106' "$TMP/resume-verify-failed.out"
+expect_not "resume does not announce ready on verification failure" 'ready:' "$TMP/resume-verify-failed.out"
+: >"$TMP/remote.log"
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" pool "$TMP/resume-ready.out" resume old-feature
+expect "resume verifies only after successful browser warm" '^verify-complete$' "$TMP/remote.log"
+expect "resume announces ready after verification" 'ready:' "$TMP/resume-ready.out"
 : >"$TMP/remote.log"
 PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_UP=1 pool "$TMP/resume-up-failed.out" resume old-feature
 expect "resume propagates stack startup failure" "^exit 95" "$TMP/resume-up-failed.out"

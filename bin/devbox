@@ -880,8 +880,9 @@ done
 cd "\$box_backend"
 python3 "\$box_backend/.agents/skills/aomi-workflow/scripts/install"
 aomi-dev plan --mode full --app portal --backend-target local --database shared --expose tailscale --llm env --port https=$PORTAL_PORT vm
-aomi-dev up vm
+aomi-dev up vm --no-verify
 devbox warm "$(box_url "$name")"
+aomi-dev verify vm
 echo "=== new setup done \$(date -u +%FT%TZ)"
 EOF
   log "creating $name from snapshot '$GOLDEN' ($BOX_TYPE, ttl ${BOX_TTL}s)"
@@ -950,7 +951,7 @@ EOF
   log "waiting for $name.$TS_DOMAIN over SSH"
   wait_ssh "$name" 900
   log "restarting the stack and warming the Portal"
-  ssh_box "$name" "aomi-dev up vm --no-build && devbox warm '$(box_url "$name")'"
+  ssh_box "$name" "aomi-dev up vm --no-build --no-verify && devbox warm '$(box_url "$name")' && aomi-dev verify vm"
   log "$name ready: $(box_url "$name")"
 }
 
