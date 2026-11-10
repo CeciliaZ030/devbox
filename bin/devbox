@@ -645,7 +645,7 @@ free_slot() {
   local used n
   used=$(boat_json list 2>/dev/null | jq -r '.sandboxes[] | select(.state != "deleted") | .name')
   for n in $(seq 1 "$POOL_SIZE"); do
-    printf '%s\n' "$used" | grep -qx "devbox-$n" || { echo "devbox-$n"; return 0; }
+    grep -qx "devbox-$n" <<<"$used" || { echo "devbox-$n"; return 0; }
   done
   return 1
 }
@@ -825,7 +825,7 @@ cmd_new() {
   fi
   grep -q '^OP_SERVICE_ACCOUNT_TOKEN=.' "$tmp/op.env" || die "empty 1Password token"
   local ts_read="op read"
-  [ -s "$OP_TOKEN_FILE" ] && ! [ "$(uname -s)" = Darwin ] && ts_read="cmd_op read"
+  [ -s "$OP_TOKEN_FILE" ] && ts_read="cmd_op read"
   (umask 077 && $ts_read "$TS_AUTHKEY_REF" >"$tmp/ts-authkey") || die "cannot read the Tailscale auth key at $TS_AUTHKEY_REF"
   grep -q '^tskey-' "$tmp/ts-authkey" || die "the value at $TS_AUTHKEY_REF is not a Tailscale auth key"
   (umask 077 && env -u GITHUB_TOKEN GH_CONFIG_DIR="${GH_CONFIG_DIR:-$HOME/.config/gh-devbox}" gh auth token >"$tmp/gh-token" 2>/dev/null) ||

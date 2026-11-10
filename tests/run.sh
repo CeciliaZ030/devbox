@@ -211,10 +211,26 @@ EOF
 cat >"$TMP/pool/bin/op" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
-  "read op://Aomi Dev/Tailscale devbox auth key/credential") echo tskey-auth-FAKE1234-abcdef ;;
-  "read op://Employee/box token/credential") echo ops_FAKETOKEN0001 ;;
+  "read op://Aomi Dev/Tailscale devbox auth key/credential")
+    if [ "${REQUIRE_OP_FILE:-0}" = 1 ]; then
+      [ "${OP_SERVICE_ACCOUNT_TOKEN:-}" = ops_HOSTTOKEN0002 ] || exit 27
+      printf 'tailscale: service-account\n' >>"$POOL_OP_LOG"
+    fi
+    echo tskey-auth-FAKE1234-abcdef
+    ;;
+  "read op://Employee/box token/credential")
+    if [ "${REQUIRE_OP_FILE:-0}" = 1 ]; then
+      [ "${OP_SERVICE_ACCOUNT_TOKEN:-}" = desktop-unavailable ] || exit 28
+      printf 'employee: caller-auth\n' >>"$POOL_OP_LOG"
+    fi
+    echo ops_FAKETOKEN0001
+    ;;
   *) echo "fake op: $*" >&2; exit 1 ;;
 esac
+EOF
+cat >"$TMP/pool/bin/uname" <<'EOF'
+#!/usr/bin/env bash
+if [ "${FAKE_UNAME_S:-}" = Darwin ] && [ "$*" = -s ]; then echo Darwin; else exec /usr/bin/uname "$@"; fi
 EOF
 cat >"$TMP/pool/bin/gh" <<'EOF'
 #!/usr/bin/env bash
@@ -355,6 +371,15 @@ expect "nested setup failure exits non-zero" "^exit 1" "$TMP/new-failed.out"
 DEVBOX_OP_TOKEN_REF="op://Employee/box token/credential" pool "$TMP/new-ref.out" new other-thing
 expect_not "the ref's token is not on boat argv" "ops_FAKETOKEN0001" "$BOAT_LOG"
 expect "new with a token ref still creates the box" "^--json --no-update new --from golden" "$BOAT_LOG"
+
+# On macOS, the Dev vault read must use the configured service account even
+# when arbitrary token refs still use the caller's normal authentication.
+FAKE_UNAME_S=Darwin REQUIRE_OP_FILE=1 POOL_OP_LOG="$TMP/pool/mac-op.log" OP_SERVICE_ACCOUNT_TOKEN=desktop-unavailable \
+  DEVBOX_OP_TOKEN_REF="op://Employee/box token/credential" pool "$TMP/new-mac.out" new mac-service-account
+expect "Darwin new reads Tailscale key with token file auth" '^tailscale: service-account$' "$TMP/pool/mac-op.log"
+expect "Darwin arbitrary token ref retains caller auth" '^employee: caller-auth$' "$TMP/pool/mac-op.log"
+expect "Darwin new creates the feature box without desktop auth" '^--json --no-update new --from golden' "$BOAT_LOG"
+expect_not "Darwin credentials are absent from boat argv" 'ops_HOSTTOKEN0002\|ops_FAKETOKEN0001\|tskey-auth-FAKE1234\|gho_FAKEGH0001' "$BOAT_LOG"
 
 pool "$TMP/golden.out" golden
 expect "golden creates a no-env box" "^--json --no-update new --no-env --type large --ttl 10800 --name golden-build --file .devbox-golden/gh-token=" "$BOAT_LOG"
