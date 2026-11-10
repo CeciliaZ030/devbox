@@ -337,7 +337,7 @@ expect "resume can find a retained stopped feature" '^--json --no-update list --
 expect "resume calls boat" "^resume bx_slot10000" "$BOAT_LOG"
 expect "resume waits for parent-observed hydration" 'hydration: hydrating (27%)' "$TMP/resume.out"
 if [ "$(grep -c '^--json --no-update info bx_slot10000$' "$BOAT_LOG")" -ge 2 ]; then pass "resume polls until hydrated"; else fail "resume polls until hydrated"; fi
-expect "resume starts without verification then warms and verifies" "aomi-dev.*up.*vm.*--no-build.*--no-verify.*devbox.*warm.*https://devbox-1.ratfish-drum.ts.net:3443.*aomi-dev.*verify.*vm" "$SSH_LOG"
+expect "resume primes before startup then warms and verifies" "devbox.*prime.*vm.*aomi-dev.*up.*vm.*--no-build.*--no-verify.*devbox.*warm.*https://devbox-1.ratfish-drum.ts.net:3443.*aomi-dev.*verify.*vm" "$SSH_LOG"
 pool "$TMP/resume-id.out" resume bx_slot10000
 expect "id lookup includes stopped boxes explicitly" '^--json --no-update list --all$' "$BOAT_LOG"
 expect "resuming a stopped box id resolves its tailnet name" 'user@devbox-1.ratfish-drum.ts.net' "$SSH_LOG"
@@ -379,6 +379,11 @@ if [ "$1" = warm ]; then
   [ "${FAIL_REMOTE_WARM:-0}" = 0 ] || exit 94
   printf 'warm-complete\n' >>"$REMOTE_LOG"
 fi
+if [ "$1" = prime ]; then
+  if [ "${LEGACY_REMOTE_CLI:-0}" = 1 ]; then grep -q '^controller-refreshed$' "$REMOTE_LOG" || exit 127; fi
+  [ "${FAIL_REMOTE_PRIME:-0}" = 0 ] || exit 110
+  printf 'prime-complete\n' >>"$REMOTE_LOG"
+fi
 EOF
 cat >"$TMP/remote/bin/git" <<'EOF'
 #!/usr/bin/env bash
@@ -387,6 +392,12 @@ EOF
 cat >"$TMP/remote/bin/sudo" <<'EOF'
 #!/usr/bin/env bash
 printf 'sudo: %s\n' "$*" >>"$REMOTE_LOG"
+if [ "$*" = 'install -m0755 /dev/stdin /usr/local/bin/devbox' ]; then
+  cat >"$HOME/refreshed-devbox"
+  grep -q '^cmd_prime()' "$HOME/refreshed-devbox" || exit 112
+  printf 'controller-refreshed\n' >>"$REMOTE_LOG"
+  exit 0
+fi
 [ "$1" = install ] && [ "$2" = -m0755 ] && [ -f "$3" ] && [ "$4" = /usr/local/bin/devbox ] || exit 99
 [ "${FAIL_REMOTE_INSTALL:-0}" = 0 ] || exit 100
 # Deliberately do not execute install: the test must never write /usr/local/bin.
@@ -397,6 +408,7 @@ cat >"$TMP/remote/bin/aomi-dev" <<'EOF'
 [ "$1" != plan ] || grep -q '^aomi-install:' "$REMOTE_LOG" || exit 101
 printf '%s %s\n' "$PWD" "$*" >>"$REMOTE_LOG"
 if [ "$1" = up ]; then
+  grep -q '^prime-complete$' "$REMOTE_LOG" || exit 111
   case "$*" in *--no-verify*) ;; *) exit 104 ;; esac
   sleep 0.1
   printf 'up-complete\n' >>"$REMOTE_LOG"
@@ -435,6 +447,7 @@ expect "generated setup installs the uploaded tool before joining" "^sudo: insta
 expect "generated setup checks out remote backend path" "^-C $TMP/remote/repos/backend fetch" "$TMP/remote.log"
 expect "generated setup refreshes aomi-dev before planning" "^aomi-install: $TMP/remote/repos/backend/.agents/skills/aomi-workflow/scripts/install$" "$TMP/remote.log"
 expect "generated setup defers verification until after browser warm" "^$TMP/remote/repos/backend up vm --no-verify$" "$TMP/remote.log"
+expect "generated setup primes the frontend before full startup" '^prime-complete$' "$TMP/remote.log"
 expect "generated setup verifies the warmed stack" '^verify-complete$' "$TMP/remote.log"
 expect_not "generated setup does not use caller home" "$TMP/pool/home" "$TMP/new-setup.sh"
 : >"$TMP/remote.log"
@@ -451,6 +464,12 @@ if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" 
   fail "failed aomi-dev refresh blocks startup"
 else pass "failed aomi-dev refresh blocks startup"; fi
 expect_not "plan never runs with stale aomi-dev after refresh failure" ' plan ' "$TMP/remote.log"
+: >"$TMP/remote.log"; : >"$TMP/remote/.devbox-new/setup.log"
+if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_PRIME=1 bash "$TMP/new-setup.sh"; then
+  fail "new setup propagates frontend prime failure"
+else pass "new setup propagates frontend prime failure"; fi
+expect_not "new never starts full stack after failed prime" ' up vm' "$TMP/remote.log"
+expect_not "failed new prime never marks setup complete" '=== new setup done' "$TMP/remote/.devbox-new/setup.log"
 : >"$TMP/remote.log"; : >"$TMP/remote/.devbox-new/setup.log"
 if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_WARM=1 bash "$TMP/new-setup.sh"; then
   fail "new setup propagates browser warm failure"
@@ -477,11 +496,17 @@ PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG=
 expect "resume propagates verification failure" '^exit 106' "$TMP/resume-verify-failed.out"
 expect_not "resume does not announce ready on verification failure" 'ready:' "$TMP/resume-verify-failed.out"
 : >"$TMP/remote.log"
-PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" pool "$TMP/resume-ready.out" resume old-feature
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" LEGACY_REMOTE_CLI=1 pool "$TMP/resume-ready.out" resume old-feature
 expect "resume verifies only after successful browser warm" '^verify-complete$' "$TMP/remote.log"
+expect "resume refreshes an older controller before prime" '^controller-refreshed$' "$TMP/remote.log"
 expect "resume announces ready after verification" 'ready:' "$TMP/resume-ready.out"
 expect_not "resume keeps the child token off SSH argv" 'fixture-child-op-token' "$SSH_LOG"
 expect_not "resume keeps the child token out of output" 'fixture-child-op-token' "$TMP/resume-ready.out"
+: >"$TMP/remote.log"
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_PRIME=1 pool "$TMP/resume-prime-failed.out" resume old-feature
+expect "resume propagates frontend prime failure" '^exit 110' "$TMP/resume-prime-failed.out"
+expect_not "resume never starts full stack after failed prime" ' up vm' "$TMP/remote.log"
+expect_not "resume never announces ready after failed prime" 'ready:' "$TMP/resume-prime-failed.out"
 mkdir -p "$TMP/remote/credentials"
 mv "$TMP/remote/.config/devbox/op.env" "$TMP/remote/credentials/op.env"
 printf 'DEVBOX_OP_TOKEN_FILE=%s\n' "$TMP/remote/credentials/op.env" >>"$TMP/remote/.config/devbox/env"
@@ -733,6 +758,7 @@ expect_not "failed host-key generation does not persist inherited keys" 'restart
 if [ ! -e "$TMP/join/home/.config/devbox/ssh-identity-ready" ]; then pass "failed host-key generation does not mark identity ready"; else fail "failed host-key generation does not mark identity ready"; fi
 
 echo
+python3 "$REPO/tests/prime.py" || FAILED=1
 if [ "$FAILED" -eq 0 ]; then echo "all checks passed"; else
   echo "some checks failed"
   exit 1

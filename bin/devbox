@@ -7,6 +7,7 @@
 #   devbox op <args>        run on the VM; the 1Password CLI with the VM token
 #   devbox skills [-n]      Mac: push every agent skill to the VM; VM: relink
 #   devbox warm [url]       run on the VM; loads the Portal until Vite is warm
+#   devbox prime [workspace] warm the saved Vite frontend alone before startup
 #   devbox list             boxes in the pool: state, size, hours and cost
 #   devbox golden [--warm]  build the credential-free snapshot new boxes start from
 #   devbox new <feature>    a box from the golden snapshot with the full stack
@@ -63,7 +64,7 @@ die() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
 usage() {
-  sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # Every apt install goes through here so the index refreshes once per run.
@@ -919,6 +920,7 @@ done
 cd "\$box_backend"
 python3 "\$box_backend/.agents/skills/aomi-workflow/scripts/install"
 aomi-dev plan --mode full --app portal --backend-target local --database shared --expose tailscale --llm env --port https=$PORTAL_PORT vm
+devbox prime vm
 aomi-dev up vm --no-verify
 devbox warm "$(box_url "$name")"
 aomi-dev verify vm
@@ -995,8 +997,12 @@ EOF
   wait_hydrated "$id"
   log "waiting for $name.$TS_DOMAIN over SSH"
   wait_ssh "$name" 900
+  local self
+  self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  log "refreshing the installed devbox controller on $name"
+  ssh_box "$name" 'sudo install -m0755 /dev/stdin /usr/local/bin/devbox' <"$self"
   log "restarting the stack and warming the Portal"
-  ssh_box "$name" "set -e; [ ! -f \"\$HOME/.config/devbox/env\" ] || . \"\$HOME/.config/devbox/env\"; set -a; . \"\${DEVBOX_OP_TOKEN_FILE:-\$HOME/.config/devbox/op.env}\"; set +a; aomi-dev up vm --no-build --no-verify && devbox warm '$(box_url "$name")' && aomi-dev verify vm"
+  ssh_box "$name" "set -e; [ ! -f \"\$HOME/.config/devbox/env\" ] || . \"\$HOME/.config/devbox/env\"; set -a; . \"\${DEVBOX_OP_TOKEN_FILE:-\$HOME/.config/devbox/op.env}\"; set +a; devbox prime vm && aomi-dev up vm --no-build --no-verify && devbox warm '$(box_url "$name")' && aomi-dev verify vm"
   log "$name ready: $(box_url "$name")"
 }
 
@@ -1005,6 +1011,134 @@ EOF
 cmd_op() {
   have op || die "op is not installed; run devbox bootstrap"
   (set -a; . "$OP_TOKEN_FILE"; set +a; op "$@")
+}
+
+# --------------------------------------------------------------------- prime
+
+cmd_prime() {
+  local workspace="${1:-vm}" tmp cleanup
+  case "$workspace" in -h | --help) echo "usage: devbox prime [workspace=vm]"; return 0 ;; esac
+  have aomi-dev || die "aomi-dev is not installed"
+  tmp=$(mktemp -d)
+  printf -v cleanup 'rm -rf -- %q; trap - RETURN EXIT' "$tmp"
+  trap "$cleanup" RETURN EXIT
+  aomi-dev context "$workspace" >"$tmp/context.json"
+  cat >"$tmp/prime.py" <<'PY'
+import json, os, pathlib, re, signal, socket, subprocess, sys, tempfile, time
+import urllib.error, urllib.request
+
+
+class PrimeFailure(Exception):
+    pass
+
+
+def stop(process):
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait(timeout=5)
+    # A server can exit before a descendant; always terminate its whole group.
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def main():
+    context = json.loads(pathlib.Path(sys.argv[1]).read_text())
+    plan_path = context.get("plan_path")
+    if not plan_path:
+        raise PrimeFailure("aomi-dev context has no plan_path; reinstall aomi-dev from the backend checkout")
+    plan = json.loads(pathlib.Path(plan_path).read_text())
+    frontend = next((service for service in plan["services"] if service["name"] == "frontend"), None)
+    if frontend is None or not frontend["command"] or pathlib.Path(frontend["command"][0]).name != "vite":
+        print("prime: skipped (saved frontend is not Vite)", flush=True)
+        return
+    command = list(frontend["command"])
+    if not all(isinstance(arg, str) for arg in command):
+        raise PrimeFailure("saved frontend command is invalid")
+    budget = float(sys.argv[2])
+    if budget <= 0:
+        raise PrimeFailure("DEVBOX_WARM_BUDGET must be positive")
+    deadline = time.monotonic() + budget
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise PrimeFailure("Vite priming budget exhausted")
+        return seconds
+
+    helpers = pathlib.Path(context["implementation"]).parent
+    root = pathlib.Path(context["repositories"]["frontend"])
+    with tempfile.TemporaryFile() as output:
+        # These are aomi-dev's canonical, fingerprinted preparation helpers.
+        # This entire command already owns an aomi-dev frontend resource grant.
+        preparation = [
+            [sys.executable, str(helpers / "pnpm-install"), "--require", command[0]],
+            [sys.executable, str(helpers / "frontend-packages"), "--app", plan["app"], "--cwd", str(root)],
+        ]
+        for prepare in preparation:
+            process = subprocess.Popen(prepare, cwd=root, stdout=output, stderr=output, start_new_session=True)
+            try:
+                if process.wait(timeout=remaining()) != 0:
+                    raise PrimeFailure("frontend preparation failed; run the canonical frontend dependency/package helpers to inspect it")
+            finally:
+                stop(process)
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        for flag, value in (("--host", "127.0.0.1"), ("--port", str(port))):
+            if flag not in command or command.index(flag) + 1 >= len(command):
+                raise PrimeFailure("saved Vite command lacks an explicit host/port")
+            command[command.index(flag) + 1] = value
+        if "--strictPort" not in command:
+            command.append("--strictPort")
+        process = subprocess.Popen(command, cwd=frontend["cwd"], stdout=output, stderr=output, start_new_session=True)
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            for path in ("/@vite/client", "/"):
+                while True:
+                    if process.poll() is not None:
+                        raise PrimeFailure("saved Vite frontend exited during priming")
+                    try:
+                        with opener.open(f"http://127.0.0.1:{port}{path}", timeout=min(60, remaining())) as response:
+                            body = response.read(8 * 1024 * 1024)
+                            ready = response.status == 200 and bool(body)
+                            if path == "/":
+                                ready = ready and bool(re.search(rb"<script\b[^>]*\bsrc\s*=", body, re.I))
+                            if ready:
+                                break
+                    except (OSError, urllib.error.URLError):
+                        pass
+                    time.sleep(min(0.2, remaining()))
+            print("prime: saved Vite frontend ready; generated caches preserved", flush=True)
+        finally:
+            stop(process)
+
+
+def interrupted(signum, frame):
+    raise KeyboardInterrupt
+
+
+signal.signal(signal.SIGTERM, interrupted)
+try:
+    main()
+except PrimeFailure as error:
+    print(f"prime: {error}", file=sys.stderr)
+    raise SystemExit(1)
+except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired, KeyboardInterrupt):
+    print("prime: could not complete saved frontend priming", file=sys.stderr)
+    raise SystemExit(1)
+PY
+  aomi-dev exec --repo frontend "$workspace" -- python3 "$tmp/prime.py" "$tmp/context.json" "${DEVBOX_WARM_BUDGET:-900}"
 }
 
 # ---------------------------------------------------------------------- warm
@@ -1315,6 +1449,7 @@ case "${1:-}" in
   op) shift; cmd_op "$@" ;;
   skills) shift; cmd_skills "$@" ;;
   warm) shift; cmd_warm "$@" ;;
+  prime) shift; cmd_prime "$@" ;;
   list) shift; cmd_list "$@" ;;
   golden) shift; cmd_golden "$@" ;;
   new) shift; cmd_new "$@" ;;
