@@ -192,6 +192,7 @@ case "$cmd" in
   new)
     for ((i=0; i<${#args[@]}; i++)); do
       [ "${args[$i]}" != --setup-file ] || cp "${args[$((i+1))]}" "${BOAT_LOG}.setup"
+      case "${args[$i]}" in .devbox-new/devbox=*) cp "${args[$i]#*=}" "${BOAT_LOG}.devbox" ;; esac
     done
     echo '{"sandbox":{"id":"bx_new00001","name":"x"}}'
     ;;
@@ -298,6 +299,8 @@ pool "$TMP/new.out" new para-key
 expect "new picks the next free slot" "devbox-2 for 'para-key'" "$TMP/new.out"
 expect "new creates from the golden snapshot" "^--json --no-update new --from golden --no-env --type large --ttl 28800 --name devbox-2 " "$BOAT_LOG"
 expect "credentials go in as files" "--file .devbox-new/ts-authkey=" "$BOAT_LOG"
+expect "new injects the controller tool into an older image" "--file .devbox-new/devbox=$REPO/bin/devbox" "$BOAT_LOG"
+if cmp -s "$REPO/bin/devbox" "${BOAT_LOG}.devbox"; then pass "injected tool matches the running controller"; else fail "injected tool matches the running controller"; fi
 expect_not "no token value on boat argv" "tskey-auth-FAKE1234\|ops_HOSTTOKEN0002\|gho_FAKEGH0001" "$BOAT_LOG"
 expect "new waits for setup" "^--json --no-update info bx_new00001" "$BOAT_LOG"
 expect "new links the box through T3 LAN listener" "^environment link http://devbox-2.ratfish-drum.ts.net:3773 --pairing-code PAIRCODE1234 --access full-access" "$T3_LOG"
@@ -309,7 +312,11 @@ mkdir -p "$TMP/remote/bin" "$TMP/remote/.config/devbox" "$TMP/remote/repos/backe
 printf 'DEVBOX_PRODUCT_MONO_DIR=%s\nDEVBOX_FRONTEND_DIR=%s\n' "$TMP/remote/repos/backend" "$TMP/remote/repos/frontend" >"$TMP/remote/.config/devbox/env"
 cat >"$TMP/remote/bin/devbox" <<'EOF'
 #!/usr/bin/env bash
-if [ "$1" = join ]; then printf 'OP_SERVICE_ACCOUNT_TOKEN=fixture\n' >"$HOME/.config/devbox/op.env"; fi
+if [ "$1" = join ]; then
+  grep -q '^sudo: install ' "$REMOTE_LOG" || exit 98
+  printf 'join\n' >>"$REMOTE_LOG"
+  printf 'OP_SERVICE_ACCOUNT_TOKEN=fixture\n' >"$HOME/.config/devbox/op.env"
+fi
 if [ "$1" = warm ]; then
   printf 'warm: %s\n' "$*" >>"$REMOTE_LOG"
   grep -q '^up-complete$' "$REMOTE_LOG" || exit 93
@@ -319,6 +326,13 @@ EOF
 cat >"$TMP/remote/bin/git" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$REMOTE_LOG"
+EOF
+cat >"$TMP/remote/bin/sudo" <<'EOF'
+#!/usr/bin/env bash
+printf 'sudo: %s\n' "$*" >>"$REMOTE_LOG"
+[ "$1" = install ] && [ "$2" = -m0755 ] && [ -f "$3" ] && [ "$4" = /usr/local/bin/devbox ] || exit 99
+[ "${FAIL_REMOTE_INSTALL:-0}" = 0 ] || exit 100
+# Deliberately do not execute install: the test must never write /usr/local/bin.
 EOF
 cat >"$TMP/remote/bin/aomi-dev" <<'EOF'
 #!/usr/bin/env bash
@@ -331,10 +345,17 @@ fi
 EOF
 chmod +x "$TMP/remote/bin/"*
 mkdir -p "$TMP/remote/.devbox-new"
+cp "${BOAT_LOG}.devbox" "$TMP/remote/.devbox-new/devbox"
 HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" bash "$TMP/new-setup.sh" || fail "generated setup executes on the remote host"
+expect "generated setup installs the uploaded tool before joining" "^sudo: install -m0755 $TMP/remote/.devbox-new/devbox /usr/local/bin/devbox$" "$TMP/remote.log"
 expect "generated setup checks out remote backend path" "^-C $TMP/remote/repos/backend fetch" "$TMP/remote.log"
 expect "generated setup starts stack in remote checkout" "^$TMP/remote/repos/backend up vm" "$TMP/remote.log"
 expect_not "generated setup does not use caller home" "$TMP/pool/home" "$TMP/new-setup.sh"
+: >"$TMP/remote.log"
+if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_INSTALL=1 bash "$TMP/new-setup.sh"; then
+  fail "failed tool installation blocks join"
+else pass "failed tool installation blocks join"; fi
+expect_not "join never runs with a stale tool after install failure" '^join$' "$TMP/remote.log"
 : >"$TMP/remote.log"; : >"$TMP/remote/.devbox-new/setup.log"
 if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_WARM=1 bash "$TMP/new-setup.sh"; then
   fail "new setup propagates browser warm failure"
@@ -495,7 +516,12 @@ case "$*" in
     ;;
 esac
 EOF
-cp "$TMP/join/bin/gh" "$TMP/join/bin/t3"
+cat >"$TMP/join/bin/t3" <<'EOF'
+#!/usr/bin/env python3
+import json, os, pathlib
+settings = pathlib.Path(os.environ.get("T3CODE_HOME", str(pathlib.Path.home() / ".t3"))) / "userdata/settings.json"
+assert json.loads(settings.read_text())["linkedEnvironmentsEnabled"] is True
+EOF
 cp "$TMP/join/bin/gh" "$TMP/join/bin/systemctl"
 printf '#!/bin/sh\nexit 1\n' >"$TMP/join/bin/tailscale"
 chmod +x "$TMP/join/bin/"*
@@ -506,14 +532,23 @@ seed_join() {
   printf 'fixture-gh\n' >"$TMP/join/home/.devbox-new/gh-token"
   printf 'fixture-ts\n' >"$TMP/join/home/.devbox-new/ts-authkey"
 }
+mkdir -p "$TMP/join/home/.t3/userdata"
+printf '{"fixture":"preserved","linkedEnvironmentsEnabled":false}\n' >"$TMP/join/home/.t3/userdata/settings.json"
 join_box() {
-  HOME="$TMP/join/home" CODEX_HOME="$TMP/join/home/.codex" PATH="$TMP/join/bin:$PATH" DEVBOX_CONFIG=/nonexistent \
+  HOME="$TMP/join/home" CODEX_HOME="$TMP/join/home/.codex" T3CODE_HOME="$TMP/join/home/.t3" PATH="$TMP/join/bin:$PATH" DEVBOX_CONFIG=/nonexistent \
     "$REPO/bin/devbox" "$@"
 }
 seed_join
 mkdir -p "$TMP/join/home/.local/state/devbox/ssh-host-keys"
 printf 'inherited golden identity\n' >"$TMP/join/home/.local/state/devbox/ssh-host-keys/ssh_host_ed25519_key"
 if join_box join >"$TMP/join-first.out" 2>&1; then pass "child join authenticates Codex"; else fail "child join authenticates Codex"; fi
+if python3 - "$TMP/join/home/.t3/userdata/settings.json" <<'PY'
+import json, sys
+settings = json.load(open(sys.argv[1]))
+assert settings["fixture"] == "preserved"
+assert settings["linkedEnvironmentsEnabled"] is True
+PY
+then pass "child enables peer links before T3 starts and preserves settings"; else fail "child enables peer links before T3 starts and preserves settings"; fi
 if python3 - "$JOIN_SYSTEM_LOG" "$TMP/join/home" <<'PY'
 import pathlib, sys
 lines = pathlib.Path(sys.argv[1]).read_text().splitlines()

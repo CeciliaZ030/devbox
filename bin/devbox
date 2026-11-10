@@ -590,6 +590,26 @@ cmd_join() {
   [ ! -f "$codex_home/auth.json" ] || chmod 600 "$codex_home/auth.json"
 
   log "join: T3 with tailnet access"
+  # Peer registration is disabled by default, independently of LAN binding.
+  # Enable it in T3's supported settings file before the service starts.
+  python3 - "${T3CODE_HOME:-$HOME/.t3}/userdata/settings.json" <<'PY'
+import json, os, pathlib, sys, tempfile
+path = pathlib.Path(sys.argv[1])
+settings = json.loads(path.read_text()) if path.exists() else {}
+if not isinstance(settings, dict):
+    raise ValueError("T3 settings must be a JSON object")
+if settings.get("linkedEnvironmentsEnabled") is not True:
+    settings["linkedEnvironmentsEnabled"] = True
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, temporary = tempfile.mkstemp(prefix=".settings-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as output:
+            output.write(json.dumps(settings, indent=2) + "\n")
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+PY
   t3 up --lan --no-connect --yes >/dev/null 2>&1 || t3 up --lan --yes
 
   rm -f "$dir/op.env" "$dir/gh-token" "$dir/ts-authkey"
@@ -842,6 +862,8 @@ cd "\$HOME"
 exec >>"\$HOME/.devbox-new/setup.log" 2>&1
 echo "=== new setup \$(date -u +%FT%TZ)"
 export PATH="\$HOME/.local/bin:\$HOME/.cargo/bin:\$PATH"
+# Use this controller's join fixes even when the warm image is older.
+sudo install -m0755 "\$HOME/.devbox-new/devbox" /usr/local/bin/devbox
 devbox join
 unset GITHUB_TOKEN
 export GH_CONFIG_DIR="\$HOME/.config/gh-devbox"
@@ -862,8 +884,10 @@ devbox warm "$(box_url "$name")"
 echo "=== new setup done \$(date -u +%FT%TZ)"
 EOF
   log "creating $name from snapshot '$GOLDEN' ($BOX_TYPE, ttl ${BOX_TTL}s)"
-  local out id
+  local out id self
+  self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
   out=$(boat_json new --from "$GOLDEN" --no-env --type "$BOX_TYPE" --ttl "$BOX_TTL" --name "$name" \
+    --file ".devbox-new/devbox=$self" \
     --file ".devbox-new/op.env=$tmp/op.env" \
     --file ".devbox-new/ts-authkey=$tmp/ts-authkey" \
     --file ".devbox-new/gh-token=$tmp/gh-token" \
