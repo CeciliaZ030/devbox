@@ -662,6 +662,17 @@ cmd_join() {
     printf 'DEVBOX_TS_HOSTNAME=%s\n' "$name" >>"$HOME/.config/devbox/env"
   fi
 
+  # The golden image trusts only the host that built it. Trust the host that
+  # ran `devbox new` too, or it could not reach its own box over SSH.
+  if [ -s "$dir/controller.pub" ]; then
+    log "join: trust the creating host's SSH key"
+    mkdir -p "$HOME/.ssh"
+    chmod 700 "$HOME/.ssh"
+    touch "$HOME/.ssh/authorized_keys"
+    chmod 600 "$HOME/.ssh/authorized_keys"
+    grep -qxF "$(cat "$dir/controller.pub")" "$HOME/.ssh/authorized_keys" || cat "$dir/controller.pub" >>"$HOME/.ssh/authorized_keys"
+  fi
+
   log "join: GitHub"
   mkdir -p "$HOME/.config/gh-devbox"
   env -u GITHUB_TOKEN GH_CONFIG_DIR="$HOME/.config/gh-devbox" gh auth login --hostname github.com --git-protocol https --with-token <"$dir/gh-token"
@@ -1045,6 +1056,8 @@ cmd_new() {
     (umask 077 && gh auth token >"$tmp/gh-token") || die "gh has no token; run gh auth login"
   printf '%s\n' "$name" >"$tmp/name"
   printf '%s\n' "$feature" >"$tmp/feature"
+  # This host's public SSH key, so the box lets it in. One line, not a secret.
+  if [ -s "$SSH_KEY.pub" ]; then head -1 "$SSH_KEY.pub" >"$tmp/controller.pub"; else : >"$tmp/controller.pub"; fi
 
   cat >"$tmp/setup.sh" <<EOF
 #!/bin/bash
@@ -1096,6 +1109,7 @@ EOF
     --file ".devbox-new/gh-token=$tmp/gh-token" \
     --file ".devbox-new/name=$tmp/name" \
     --file ".devbox-new/feature=$tmp/feature" \
+    --file ".devbox-new/controller.pub=$tmp/controller.pub" \
     --setup-file "$tmp/setup.sh") || die "boat new failed: $(printf '%s' "$out" | jq -r '.error // .' 2>/dev/null || printf '%s' "$out")"
   id=$(printf '%s' "$out" | jq -r '.sandbox.id // .id // .sandboxId // empty' 2>/dev/null | head -1)
   [ -n "$id" ] || id=$(printf '%s' "$out" | grep -oE 'bx_[a-z0-9]+' | head -1)
@@ -1165,6 +1179,11 @@ EOF
   log "refreshing the installed devbox controller on $name"
   ssh_box "$name" 'sudo install -m0755 /dev/stdin /usr/local/bin/devbox' <"$self"
   ssh_box "$name" 'devbox idle --install' >/dev/null || warn "could not install the idle timer on $name"
+  # A box made before box keys, or whose key was revoked, cannot extend itself.
+  if ! ssh_box "$name" "export PATH=\"\$HOME/.ascii/bin:\$PATH\"; boat --no-update --json info $id" >/dev/null 2>&1; then
+    revoke_box_key "$name"
+    grant_box_key "$id" "$name" || warn "$name has no boat key, so it stops on boat's timer even while in use"
+  fi
   log "restarting the stack and warming the Portal"
   ssh_box "$name" "set -e; [ ! -f \"\$HOME/.config/devbox/env\" ] || . \"\$HOME/.config/devbox/env\"; set -a; . \"\${DEVBOX_OP_TOKEN_FILE:-\$HOME/.config/devbox/op.env}\"; set +a; devbox prime vm && aomi-dev up vm --no-build --no-verify && url=\$(aomi-dev status vm --json 2>/dev/null | jq -r '.origins.portal // empty' 2>/dev/null || true) && devbox warm \"\${url:-$(tailnet_url "$name")}\" && aomi-dev verify vm"
   log "$name ready: devbox open $name"

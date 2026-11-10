@@ -306,6 +306,9 @@ if [ "${EXEC_REMOTE:-0}" = 1 ]; then
 fi
 case "$*" in
   *pairing*create*) echo '{"id":"x","credential":"PAIRCODE1234"}' ;;
+  *boat*--no-update*--json*info*)
+    [ "${FAKE_BOX_SIGNED_OUT:-0}" = 0 ] || exit 32
+    ;;
   *login*--key-stdin*)
     cat >"${SSH_LOG}.stdin"
     [ "${FAKE_KEY_INSTALL_FAIL:-0}" = 0 ] || exit 30
@@ -385,6 +388,11 @@ expect "resume calls boat" "^resume bx_slot10000" "$BOAT_LOG"
 expect "resume waits for parent-observed hydration" 'hydration: hydrating (27%)' "$TMP/resume.out"
 if [ "$(grep -c '^--json --no-update info bx_slot10000$' "$BOAT_LOG")" -ge 2 ]; then pass "resume polls until hydrated"; else fail "resume polls until hydrated"; fi
 expect "resume primes before startup then warms and verifies" "devbox.*prime.*vm.*aomi-dev.*up.*vm.*--no-build.*--no-verify.*devbox.*warm.*https://devbox-1.ratfish-drum.ts.net:3443.*aomi-dev.*verify.*vm" "$SSH_LOG"
+expect "resume installs the idle timer" 'devbox.*idle.*--install' "$SSH_LOG"
+expect_not "resume leaves a working box key alone" 'api-key create' "$BOAT_LOG"
+FAKE_BOX_SIGNED_OUT=1 pool "$TMP/resume-nokey.out" resume old-feature
+expect "resume gives a box without a key its own key" '^--json --no-update api-key create devbox-devbox-1 --sandbox bx_slot10000 --actions sandbox.read,sandbox.update --ttl never$' "$BOAT_LOG"
+expect "resume reports the new key" 'devbox-1 can extend its own lifetime' "$TMP/resume-nokey.out"
 pool "$TMP/resume-id.out" resume bx_slot10000
 expect "id lookup includes stopped boxes explicitly" '^--json --no-update list --all$' "$BOAT_LOG"
 expect "resuming a stopped box id resolves its tailnet name" 'user@devbox-1.ratfish-drum.ts.net' "$SSH_LOG"
@@ -405,6 +413,7 @@ expect "the box learns its own id for the idle timer" "DEVBOX_BOX_ID=bx_new00001
 expect_not "the box key is absent from SSH argv" 'boat_FAKESECRET0001' "$SSH_LOG"
 expect_not "the box key is absent from output" 'boat_FAKESECRET0001' "$TMP/new.out"
 expect "credentials go in as files" "--file .devbox-new/ts-authkey=" "$BOAT_LOG"
+expect "the creating host's public SSH key goes in as a file" "--file .devbox-new/controller.pub=" "$BOAT_LOG"
 expect "new injects the controller tool into an older image" "--file .devbox-new/devbox=$REPO/bin/devbox" "$BOAT_LOG"
 if cmp -s "$REPO/bin/devbox" "${BOAT_LOG}.devbox"; then pass "injected tool matches the running controller"; else fail "injected tool matches the running controller"; fi
 expect_not "no token value on boat argv" "tskey-auth-FAKE1234\|ops_HOSTTOKEN0002\|gho_FAKEGH0001" "$BOAT_LOG"
@@ -860,7 +869,14 @@ join_box() {
 seed_join
 mkdir -p "$TMP/join/home/.local/state/devbox/ssh-host-keys"
 printf 'inherited golden identity\n' >"$TMP/join/home/.local/state/devbox/ssh-host-keys/ssh_host_ed25519_key"
+printf 'ssh-ed25519 AAAAFIXTUREKEY controller\n' >"$TMP/join/home/.devbox-new/controller.pub"
 if join_box join >"$TMP/join-first.out" 2>&1; then pass "child join authenticates Codex"; else fail "child join authenticates Codex"; fi
+expect "join trusts the creating host's SSH key" '^ssh-ed25519 AAAAFIXTUREKEY controller$' "$TMP/join/home/.ssh/authorized_keys"
+if [ "$(stat -c '%a' "$TMP/join/home/.ssh/authorized_keys")" = 600 ]; then pass "authorized_keys stays private"; else fail "authorized_keys stays private"; fi
+seed_join
+printf 'ssh-ed25519 AAAAFIXTUREKEY controller\n' >"$TMP/join/home/.devbox-new/controller.pub"
+join_box join >"$TMP/join-key-again.out" 2>&1 || fail "second join with the same key succeeds"
+if [ "$(grep -c AAAAFIXTUREKEY "$TMP/join/home/.ssh/authorized_keys")" = 1 ]; then pass "a repeated join does not duplicate the key"; else fail "a repeated join does not duplicate the key"; fi
 if python3 - "$TMP/join/home/.t3/userdata/settings.json" <<'PY'
 import json, sys
 settings = json.load(open(sys.argv[1]))
