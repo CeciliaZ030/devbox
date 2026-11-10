@@ -13,6 +13,7 @@
 #   devbox new <feature>    a box named after the feature, with the full stack
 #   devbox stop <feature>   snapshot a box; boat keeps its disk 14 days
 #   devbox resume <feature> bring a stopped box back, restart the stack, warm it
+#   devbox open <feature>   bring a box's Portal to http://localhost here
 #   devbox done <feature>   push the box's work, then delete the box
 #   devbox idle [--install] run on the VM; keeps the box on while it is in use
 #
@@ -37,6 +38,13 @@ SSH_KEY="${DEVBOX_SSH_KEY:-$HOME/.ssh/ascii_box_ed25519}"
 # never created, stopped, resumed or deleted by these commands.
 TS_DOMAIN="${DEVBOX_TS_DOMAIN:-ratfish-drum.ts.net}"
 PORTAL_PORT="${DEVBOX_PORTAL_PORT:-3443}"
+# How a box's Portal is reached. "local" keeps it on the box's loopback at
+# http://localhost:LOCAL_PORT, the same address on every box and the one
+# development origin the sign-in providers accept without registering each
+# box; `devbox open` forwards it to this machine. "tailscale" publishes
+# https://<name>.<tailnet>:PORTAL_PORT, which has to be registered per box.
+EXPOSE="${DEVBOX_EXPOSE:-local}"
+LOCAL_PORT="${DEVBOX_LOCAL_PORT:-8078}"
 BOX_TYPE="${DEVBOX_TYPE:-large}"
 # A box stops IDLE_SECONDS after its last activity: the idle timer on the box
 # pushes boat's stop time out while one of IDLE_SIGNALS is present. BOX_TTL is
@@ -72,7 +80,7 @@ die() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
 usage() {
-  sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # Every apt install goes through here so the index refreshes once per run.
@@ -792,15 +800,28 @@ revoke_box_key() { # revoke_box_key <name>
   done
 }
 
-box_url() { echo "https://$1.$TS_DOMAIN:$PORTAL_PORT"; }
+tailnet_url() { echo "https://$1.$TS_DOMAIN:$PORTAL_PORT"; }
+# box_url <name>: where a box made now serves its Portal, as seen on the box.
+box_url() {
+  case "$EXPOSE" in
+    local) echo "http://localhost:$LOCAL_PORT" ;;
+    tailscale) tailnet_url "$1" ;;
+    *) die "DEVBOX_EXPOSE must be local or tailscale, not '$EXPOSE'" ;;
+  esac
+}
+
+# ssh_opts: sets SSH_OPTS for a tailnet connection to a box.
+ssh_opts() {
+  SSH_OPTS=(-o ConnectTimeout=15 -o BatchMode=yes -o StrictHostKeyChecking=accept-new)
+  [ ! -f "$SSH_KEY" ] || SSH_OPTS+=(-i "$SSH_KEY")
+}
 
 # ssh_box <name> <command>: through the tailnet, in a login shell.
 ssh_box() {
   local name="$1"
   shift
-  local opts=(-o ConnectTimeout=15 -o BatchMode=yes -o StrictHostKeyChecking=accept-new)
-  [ -f "$SSH_KEY" ] && opts+=(-i "$SSH_KEY")
-  ssh "${opts[@]}" "user@$name.$TS_DOMAIN" "bash -lc $(printf '%q' "$*")"
+  ssh_opts
+  ssh "${SSH_OPTS[@]}" "user@$name.$TS_DOMAIN" "bash -lc $(printf '%q' "$*")"
 }
 
 wait_ssh() { # wait_ssh <name> [seconds]
@@ -992,6 +1013,12 @@ cmd_new() {
   existing=$(box_for_feature "$feature")
   [ -z "$existing" ] || [ -z "$(box_id "$existing")" ] || die "feature '$feature' already has box $existing; run: devbox resume $feature"
   name=$feature
+  local portal expose_flags
+  portal=$(box_url "$name")
+  case "$EXPOSE" in
+    local) expose_flags="--expose local --port portal_edge=$LOCAL_PORT" ;;
+    *) expose_flags="--expose tailscale --port https=$PORTAL_PORT" ;;
+  esac
   existing=$(box_id "$name")
   [ -z "$existing" ] || die "box '$name' already exists ($existing, $(box_state "$existing")); run: devbox resume $name"
 
@@ -1052,10 +1079,10 @@ for repo in "\$box_backend" "\$box_frontend"; do
 done
 cd "\$box_backend"
 python3 "\$box_backend/.agents/skills/aomi-workflow/scripts/install"
-aomi-dev plan --mode full --app portal --backend-target local --database shared --expose tailscale --llm env --port https=$PORTAL_PORT vm
+aomi-dev plan --mode full --app portal --backend-target local --database shared $expose_flags --llm env vm
 devbox prime vm
 aomi-dev up vm --no-verify
-devbox warm "$(box_url "$name")"
+devbox warm "$portal"
 aomi-dev verify vm
 echo "=== new setup done \$(date -u +%FT%TZ)"
 EOF
@@ -1085,7 +1112,10 @@ EOF
   link_box "$name" || warn "T3 link skipped; link $name by hand with t3 environment link"
   echo
   log "$name ready"
-  echo "    Portal:  $(box_url "$name")"
+  case "$EXPOSE" in
+    local) echo "    Portal:  devbox open $name, then $portal" ;;
+    *) echo "    Portal:  $portal" ;;
+  esac
   echo "    SSH:     ssh user@$name.$TS_DOMAIN"
   echo "    Branch:  $BRANCH_PREFIX/$feature"
   echo "    Log:     ~/.devbox-new/setup.log on the box"
@@ -1136,8 +1166,45 @@ EOF
   ssh_box "$name" 'sudo install -m0755 /dev/stdin /usr/local/bin/devbox' <"$self"
   ssh_box "$name" 'devbox idle --install' >/dev/null || warn "could not install the idle timer on $name"
   log "restarting the stack and warming the Portal"
-  ssh_box "$name" "set -e; [ ! -f \"\$HOME/.config/devbox/env\" ] || . \"\$HOME/.config/devbox/env\"; set -a; . \"\${DEVBOX_OP_TOKEN_FILE:-\$HOME/.config/devbox/op.env}\"; set +a; devbox prime vm && aomi-dev up vm --no-build --no-verify && devbox warm '$(box_url "$name")' && aomi-dev verify vm"
-  log "$name ready: $(box_url "$name")"
+  ssh_box "$name" "set -e; [ ! -f \"\$HOME/.config/devbox/env\" ] || . \"\$HOME/.config/devbox/env\"; set -a; . \"\${DEVBOX_OP_TOKEN_FILE:-\$HOME/.config/devbox/op.env}\"; set +a; devbox prime vm && aomi-dev up vm --no-build --no-verify && url=\$(aomi-dev status vm --json 2>/dev/null | jq -r '.origins.portal // empty' 2>/dev/null || true) && devbox warm \"\${url:-$(tailnet_url "$name")}\" && aomi-dev verify vm"
+  log "$name ready: devbox open $name"
+}
+
+# ---------------------------------------------------------------------- open
+
+# box_portal <name>: the Portal address in the box's saved plan.
+box_portal() {
+  ssh_box "$1" 'cd "${DEVBOX_PRODUCT_MONO_DIR:-$HOME/code/product-mono}" && aomi-dev status vm --json 2>/dev/null | jq -r ".origins.portal // empty"'
+}
+
+# A box that keeps its Portal on loopback is reached through an SSH forward
+# of that one port, so the browser on this machine sees the same
+# http://localhost address whichever box is open. One box at a time.
+cmd_open() {
+  local arg="${1:-}"
+  case "$arg" in "" | -h | --help) echo "usage: devbox open <feature|name|id>"; return 0 ;; esac
+  local id name url port
+  read -r id name <<EOF
+$(resolve_box "$arg")
+EOF
+  [ -n "$id" ] || exit 1
+  url=$(box_portal "$name") || die "cannot reach $name over SSH; if it is stopped, run: devbox resume $name"
+  [ -n "$url" ] || die "$name has no saved Portal plan"
+  case "$url" in
+    http://localhost:*)
+      port=${url##*:}
+      port=${port%%/*}
+      ;;
+    *)
+      log "$name publishes its Portal on the tailnet; nothing to forward"
+      echo "    Portal:  $url"
+      return 0
+      ;;
+  esac
+  log "$name Portal: $url (Ctrl-C closes it)"
+  ssh_opts
+  ssh -N -o ExitOnForwardFailure=yes "${SSH_OPTS[@]}" -L "127.0.0.1:$port:127.0.0.1:$port" "user@$name.$TS_DOMAIN" ||
+    die "the forward to $name ended; if port $port is in use here, close the other box or local stack first"
 }
 
 # ---------------------------------------------------------------------- done
@@ -1655,6 +1722,7 @@ case "${1:-}" in
   new) shift; cmd_new "$@" ;;
   stop) shift; cmd_stop "$@" ;;
   resume) shift; cmd_resume "$@" ;;
+  open) shift; cmd_open "$@" ;;
   done) shift; cmd_done "$@" ;;
   idle) shift; cmd_idle "$@" ;;
   join) shift; cmd_join "$@" ;;
