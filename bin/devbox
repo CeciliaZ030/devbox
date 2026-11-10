@@ -690,6 +690,39 @@ wait_ssh() { # wait_ssh <name> [seconds]
   done
 }
 
+# Boat can report a cloned box ready while its disk is still hydrating.
+# Gate expensive work from the controller; the credential-free child cannot
+# inspect the fleet API itself.
+wait_hydrated() { # wait_hydrated <id> [seconds]
+  local id="$1" budget="${2:-1800}" start info state progress previous=""
+  start=$(date +%s)
+  while :; do
+    info=$(boat_json info "$id") || die "cannot inspect hydration on $id"
+    state=$(printf '%s' "$info" | jq -r '.sandbox.state // .state // "unknown"')
+    case "$state" in failed | error | stopped | stopping | deleted) die "hydration on $id stopped in state $state" ;; esac
+    if printf '%s' "$info" | jq -e '.sandbox.hydrated == true or .hydrated == true' >/dev/null; then return 0; fi
+    progress=$(printf '%s' "$info" | jq -r '(.sandbox // .).hydration | "\(.phase // "pending") (\(.percent // 0)%)"')
+    case "$progress" in failed* | error*) die "hydration failed on $id: $progress" ;; esac
+    if [ "$progress" != "$previous" ]; then log "$id hydration: $progress"; previous=$progress; fi
+    [ $(($(date +%s) - start)) -lt "$budget" ] || die "hydration on $id did not finish within ${budget}s"
+    sleep 10
+  done
+}
+
+wait_stopped() { # wait_stopped <id> [seconds]
+  local id="$1" budget="${2:-900}" start state
+  start=$(date +%s)
+  while :; do
+    state=$(boat_json info "$id" | jq -r '.sandbox.state // .state // "unknown"') || die "cannot inspect stop state on $id"
+    case "$state" in
+      stopped) return 0 ;;
+      failed | error | deleted) die "stop on $id ended in state $state" ;;
+    esac
+    [ $(($(date +%s) - start)) -lt "$budget" ] || die "$id still $state after ${budget}s waiting for stop"
+    sleep 10
+  done
+}
+
 # wait_setup <id> [seconds]: boat runs --setup-file in the background.
 wait_setup() {
   local id="$1" budget="${2:-3600}" start status
@@ -864,6 +897,12 @@ echo "=== new setup \$(date -u +%FT%TZ)"
 export PATH="\$HOME/.local/bin:\$HOME/.cargo/bin:\$PATH"
 # Use this controller's join fixes even when the warm image is older.
 sudo install -m0755 "\$HOME/.devbox-new/devbox" /usr/local/bin/devbox
+# The controller releases this gate only after Boat's disk hydration is done.
+hydration_start=\$(date +%s)
+until [ -f "\$HOME/.devbox-new/hydrated" ]; do
+  [ \$((\$(date +%s) - hydration_start)) -lt 2100 ] || { echo "hydration release did not arrive" >&2; exit 1; }
+  sleep 5
+done
 devbox join
 unset GITHUB_TOKEN
 export GH_CONFIG_DIR="\$HOME/.config/gh-devbox"
@@ -900,6 +939,9 @@ EOF
   [ -n "$id" ] || id=$(printf '%s' "$out" | grep -oE 'bx_[a-z0-9]+' | head -1)
   [ -n "$id" ] || die "boat new printed no id: $out"
   record_slot "$name" "$feature"
+  wait_hydrated "$id"
+  out=$(boat_json exec "$id" 'touch /home/user/.devbox-new/hydrated') || die "cannot release hydrated setup on $id"
+  printf '%s' "$out" | jq -e '.success == true and .exitCode == 0' >/dev/null || die "hydration release command failed on $id"
   log "$name is $id; waiting for setup (join, branches, full stack, warm)"
   if ! wait_setup "$id" 3600; then
     boat ssh "$id" 'tail -40 ~/.devbox-new/setup.log' 2>/dev/null || true
@@ -937,6 +979,8 @@ EOF
   log "stopping $name ($id); the snapshot keeps its disk 14 days"
   ssh_box "$name" 'aomi-dev down vm' >/dev/null 2>&1 || true
   boat stop "$id" --yes
+  wait_stopped "$id"
+  log "$name stopped"
 }
 
 cmd_resume() {
@@ -948,6 +992,7 @@ $(resolve_box "$arg")
 EOF
   log "resuming $name ($id)"
   boat resume "$id" >/dev/null
+  wait_hydrated "$id"
   log "waiting for $name.$TS_DOMAIN over SSH"
   wait_ssh "$name" 900
   log "restarting the stack and warming the Portal"

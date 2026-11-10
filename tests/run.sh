@@ -203,12 +203,34 @@ case "$cmd" in
     echo '{"sandbox":{"id":"bx_new00001","name":"x"}}'
     ;;
   info)
-    if [ "${FAKE_SETUP_FAIL:-0}" = 1 ]; then
-      echo '{"sandbox":{"setupStatus":"failed","setupError":"test bootstrap failure"}}'
-    else
-      n=$(( $(grep -c '^--json --no-update info' "$BOAT_LOG") ))
-      if [ "$n" -ge 2 ]; then echo '{"sandbox":{"setupStatus":"completed"}}'; else echo '{"sandbox":{"setupStatus":"running"}}'; fi
+    n=$(( $(grep -c '^--json --no-update info' "$BOAT_LOG") ))
+    if grep -q '^stop ' "$BOAT_LOG"; then
+      if [ "${FAKE_STOP_ERROR:-0}" = 1 ]; then echo '{"sandbox":{"state":"error"}}'
+      elif [ "$n" -ge 2 ]; then echo '{"sandbox":{"state":"stopped"}}'
+      else echo '{"sandbox":{"state":"stopping"}}'; fi
+      exit 0
     fi
+    if [ "${FAKE_HYDRATION_ERROR:-0}" = 1 ]; then
+      echo '{"sandbox":{"state":"error","hydrated":false,"hydration":{"phase":"failed","percent":27}}}'
+      exit 0
+    fi
+    if [ "${FAKE_SETUP_FAIL:-0}" = 1 ]; then
+      echo true >"${BOAT_LOG}.hydrated"
+      echo '{"sandbox":{"state":"idle","hydrated":true,"setupStatus":"failed","setupError":"test bootstrap failure"}}'
+    else
+      if [ "$n" -ge 2 ]; then
+        echo true >"${BOAT_LOG}.hydrated"
+        echo '{"sandbox":{"state":"idle","hydrated":true,"hydration":null,"setupStatus":"completed"}}'
+      else
+        echo false >"${BOAT_LOG}.hydrated"
+        echo '{"sandbox":{"state":"idle","hydrated":false,"hydration":{"phase":"hydrating","percent":27,"entriesDone":267077,"entriesTotal":959051},"setupStatus":"running"}}'
+      fi
+    fi
+    ;;
+  exec)
+    [ "$(cat "${BOAT_LOG}.hydrated")" = true ] || { echo 'release before hydration' >&2; exit 22; }
+    if [ "${FAKE_RELEASE_FAIL:-0}" = 1 ]; then echo '{"success":false,"exitCode":1}'
+    else echo '{"success":true,"exitCode":0}'; fi
     ;;
   stop|resume|snapshot) echo ok ;;
   ssh) echo "ssh: $*" ;;
@@ -247,6 +269,9 @@ EOF
 cat >"$TMP/pool/bin/ssh" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"${SSH_LOG:?}"
+if grep -q '^resume ' "$BOAT_LOG"; then
+  [ "$(cat "${BOAT_LOG}.hydrated")" = true ] || exit 23
+fi
 if [ "${EXEC_REMOTE:-0}" = 1 ]; then
   command="${@: -1}"
   # Isolate login-shell host configuration while executing the generated command.
@@ -280,6 +305,7 @@ pool() { # pool <out> <args...>
   local out="$1"
   shift
   : >"$BOAT_LOG"; : >"$SSH_LOG"; : >"$T3_LOG"
+  rm -f "${BOAT_LOG}.hydrated"
   HOME="$TMP/pool/home" PATH="$TMP/pool/bin:$PATH" DEVBOX_CONFIG=/nonexistent DEVBOX_OP_TOKEN_FILE="$TMP/pool/home/.config/devbox/op.env" \
     "$REPO/bin/devbox" "$@" >"$out" 2>&1 || echo "exit $?" >>"$out"
 }
@@ -293,20 +319,31 @@ expect_not "list hides other sandboxes" "scratch" "$TMP/list.out"
 pool "$TMP/stop.out" stop old-feature
 expect "feature lookup includes stopped boxes explicitly" '^--json --no-update list --all$' "$BOAT_LOG"
 expect "stop resolves a feature to its box id" "^stop bx_slot10000 --yes" "$BOAT_LOG"
+expect "stop waits for asynchronous stopped state" '^--json --no-update info bx_slot10000$' "$BOAT_LOG"
+expect "stop reports completed state only after polling" 'devbox-1 stopped' "$TMP/stop.out"
+if [ "$(grep -c '^--json --no-update info bx_slot10000$' "$BOAT_LOG")" -ge 2 ]; then pass "stop waits beyond stopping response"; else fail "stop waits beyond stopping response"; fi
 expect "stop brings the stack down first" "aomi-dev.*down.*vm" "$SSH_LOG"
 pool "$TMP/stop-devbox.out" stop devbox
 expect "stop refuses the original VM" "'devbox' is the original VM" "$TMP/stop-devbox.out"
 pool "$TMP/stop-none.out" stop nothing-here
 expect "stop fails on an unknown feature" "no box for 'nothing-here'" "$TMP/stop-none.out"
+FAKE_STOP_ERROR=1 pool "$TMP/stop-error.out" stop old-feature
+expect "stop fails on terminal Boat error" '^exit 1' "$TMP/stop-error.out"
+expect_not "failed stop never announces stopped" 'devbox-1 stopped' "$TMP/stop-error.out"
 
 pool "$TMP/resume.out" resume old-feature
 expect "resume can find a retained stopped feature" '^--json --no-update list --all$' "$BOAT_LOG"
 expect "resume calls boat" "^resume bx_slot10000" "$BOAT_LOG"
+expect "resume waits for parent-observed hydration" 'hydration: hydrating (27%)' "$TMP/resume.out"
+if [ "$(grep -c '^--json --no-update info bx_slot10000$' "$BOAT_LOG")" -ge 2 ]; then pass "resume polls until hydrated"; else fail "resume polls until hydrated"; fi
 expect "resume starts without verification then warms and verifies" "aomi-dev.*up.*vm.*--no-build.*--no-verify.*devbox.*warm.*https://devbox-1.ratfish-drum.ts.net:3443.*aomi-dev.*verify.*vm" "$SSH_LOG"
 pool "$TMP/resume-id.out" resume bx_slot10000
 expect "id lookup includes stopped boxes explicitly" '^--json --no-update list --all$' "$BOAT_LOG"
 expect "resuming a stopped box id resolves its tailnet name" 'user@devbox-1.ratfish-drum.ts.net' "$SSH_LOG"
 expect "resuming a stopped box id reaches Boat" '^resume bx_slot10000$' "$BOAT_LOG"
+FAKE_HYDRATION_ERROR=1 pool "$TMP/resume-hydration-error.out" resume old-feature
+expect "resume rejects hydration failure" '^exit 1' "$TMP/resume-hydration-error.out"
+expect_not "resume never connects to an unhydrated failed box" 'user@' "$SSH_LOG"
 
 pool "$TMP/new.out" new para-key
 expect "free-slot lookup retains stopped boxes explicitly" '^--json --no-update list --all$' "$BOAT_LOG"
@@ -317,6 +354,8 @@ expect "new injects the controller tool into an older image" "--file .devbox-new
 if cmp -s "$REPO/bin/devbox" "${BOAT_LOG}.devbox"; then pass "injected tool matches the running controller"; else fail "injected tool matches the running controller"; fi
 expect_not "no token value on boat argv" "tskey-auth-FAKE1234\|ops_HOSTTOKEN0002\|gho_FAKEGH0001" "$BOAT_LOG"
 expect "new waits for setup" "^--json --no-update info bx_new00001" "$BOAT_LOG"
+expect "new reports hydration progress" 'hydration: hydrating (27%)' "$TMP/new.out"
+expect "new releases child only after successful hydration" '^--json --no-update exec bx_new00001 touch /home/user/.devbox-new/hydrated$' "$BOAT_LOG"
 expect "new links the box through T3 LAN listener" "^environment link http://devbox-2.ratfish-drum.ts.net:3773 --pairing-code PAIRCODE1234 --access full-access" "$T3_LOG"
 expect "new records the slot" "^devbox-2 para-key$" "$TMP/pool/home/.config/devbox/slots"
 expect "new prints the Portal URL" "Portal:  https://devbox-2.ratfish-drum.ts.net:3443" "$TMP/new.out"
@@ -373,9 +412,21 @@ cat >"$TMP/remote/bin/python3" <<'EOF'
 printf 'aomi-install: %s\n' "$1" >>"$REMOTE_LOG"
 [ "${FAIL_REMOTE_AOMI_INSTALL:-0}" = 0 ] || exit 103
 EOF
+cat >"$TMP/remote/bin/sleep" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = 5 ] && [ "${RELEASE_HYDRATION_MARKER:-0}" = 1 ]; then
+  grep -q '^sudo: install ' "$REMOTE_LOG" || exit 108
+  ! grep -q '^join$\|^-C .* fetch\| plan ' "$REMOTE_LOG" || exit 109
+  printf 'parent-released-hydration\n' >>"$REMOTE_LOG"
+  touch "$HOME/.devbox-new/hydrated"
+  exit 0
+fi
+exec /bin/sleep "$@"
+EOF
 chmod +x "$TMP/remote/bin/"*
 mkdir -p "$TMP/remote/.devbox-new"
 cp "${BOAT_LOG}.devbox" "$TMP/remote/.devbox-new/devbox"
+touch "$TMP/remote/.devbox-new/hydrated"
 HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" bash "$TMP/new-setup.sh" || fail "generated setup executes on the remote host"
 expect "generated setup installs the uploaded tool before joining" "^sudo: install -m0755 $TMP/remote/.devbox-new/devbox /usr/local/bin/devbox$" "$TMP/remote.log"
 expect "generated setup checks out remote backend path" "^-C $TMP/remote/repos/backend fetch" "$TMP/remote.log"
@@ -383,6 +434,10 @@ expect "generated setup refreshes aomi-dev before planning" "^aomi-install: $TMP
 expect "generated setup defers verification until after browser warm" "^$TMP/remote/repos/backend up vm --no-verify$" "$TMP/remote.log"
 expect "generated setup verifies the warmed stack" '^verify-complete$' "$TMP/remote.log"
 expect_not "generated setup does not use caller home" "$TMP/pool/home" "$TMP/new-setup.sh"
+: >"$TMP/remote.log"
+rm "$TMP/remote/.devbox-new/hydrated"
+HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" RELEASE_HYDRATION_MARKER=1 bash "$TMP/new-setup.sh" || fail "child setup resumes after parent hydration release"
+expect "child performs no heavy join or checkout before parent release" '^parent-released-hydration$' "$TMP/remote.log"
 : >"$TMP/remote.log"
 if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_INSTALL=1 bash "$TMP/new-setup.sh"; then
   fail "failed tool installation blocks join"
@@ -454,6 +509,13 @@ expect_not "capacity error does not claim stop frees a slot" "stop one" "$TMP/ne
 FAKE_SETUP_FAIL=1 pool "$TMP/new-failed.out" new failed-setup
 expect "nested setup failure is reported" "test bootstrap failure" "$TMP/new-failed.out"
 expect "nested setup failure exits non-zero" "^exit 1" "$TMP/new-failed.out"
+FAKE_HYDRATION_ERROR=1 pool "$TMP/new-hydration-error.out" new failed-hydration
+expect "new rejects hydration failure" '^exit 1' "$TMP/new-hydration-error.out"
+expect_not "new never releases a box whose hydration failed" '^--json --no-update exec ' "$BOAT_LOG"
+FAKE_RELEASE_FAIL=1 pool "$TMP/new-release-error.out" new failed-release
+expect "new validates marker command exit status" 'hydration release command failed' "$TMP/new-release-error.out"
+expect "failed marker release blocks readiness" '^exit 1' "$TMP/new-release-error.out"
+expect_not "failed marker release never announces ready" 'ready for' "$TMP/new-release-error.out"
 
 # A separate token ref for the box, read through op.
 DEVBOX_OP_TOKEN_REF="op://Employee/box token/credential" pool "$TMP/new-ref.out" new other-thing
