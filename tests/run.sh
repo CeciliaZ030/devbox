@@ -336,6 +336,7 @@ printf 'sudo: %s\n' "$*" >>"$REMOTE_LOG"
 EOF
 cat >"$TMP/remote/bin/aomi-dev" <<'EOF'
 #!/usr/bin/env bash
+[ "$1" != plan ] || grep -q '^aomi-install:' "$REMOTE_LOG" || exit 101
 printf '%s %s\n' "$PWD" "$*" >>"$REMOTE_LOG"
 if [ "$1" = up ]; then
   sleep 0.1
@@ -343,12 +344,20 @@ if [ "$1" = up ]; then
   [ "${FAIL_REMOTE_UP:-0}" = 0 ] || exit 95
 fi
 EOF
+cat >"$TMP/remote/bin/python3" <<'EOF'
+#!/usr/bin/env bash
+# Only emulate this known installer; never execute an arbitrary Python path.
+[ "$#" = 1 ] && [ "$1" = "$HOME/repos/backend/.agents/skills/aomi-workflow/scripts/install" ] || exit 102
+printf 'aomi-install: %s\n' "$1" >>"$REMOTE_LOG"
+[ "${FAIL_REMOTE_AOMI_INSTALL:-0}" = 0 ] || exit 103
+EOF
 chmod +x "$TMP/remote/bin/"*
 mkdir -p "$TMP/remote/.devbox-new"
 cp "${BOAT_LOG}.devbox" "$TMP/remote/.devbox-new/devbox"
 HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" bash "$TMP/new-setup.sh" || fail "generated setup executes on the remote host"
 expect "generated setup installs the uploaded tool before joining" "^sudo: install -m0755 $TMP/remote/.devbox-new/devbox /usr/local/bin/devbox$" "$TMP/remote.log"
 expect "generated setup checks out remote backend path" "^-C $TMP/remote/repos/backend fetch" "$TMP/remote.log"
+expect "generated setup refreshes aomi-dev before planning" "^aomi-install: $TMP/remote/repos/backend/.agents/skills/aomi-workflow/scripts/install$" "$TMP/remote.log"
 expect "generated setup starts stack in remote checkout" "^$TMP/remote/repos/backend up vm" "$TMP/remote.log"
 expect_not "generated setup does not use caller home" "$TMP/pool/home" "$TMP/new-setup.sh"
 : >"$TMP/remote.log"
@@ -356,6 +365,11 @@ if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" 
   fail "failed tool installation blocks join"
 else pass "failed tool installation blocks join"; fi
 expect_not "join never runs with a stale tool after install failure" '^join$' "$TMP/remote.log"
+: >"$TMP/remote.log"
+if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_AOMI_INSTALL=1 bash "$TMP/new-setup.sh"; then
+  fail "failed aomi-dev refresh blocks startup"
+else pass "failed aomi-dev refresh blocks startup"; fi
+expect_not "plan never runs with stale aomi-dev after refresh failure" ' plan ' "$TMP/remote.log"
 : >"$TMP/remote.log"; : >"$TMP/remote/.devbox-new/setup.log"
 if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_WARM=1 bash "$TMP/new-setup.sh"; then
   fail "new setup propagates browser warm failure"

@@ -878,6 +878,7 @@ for repo in "\$box_backend" "\$box_frontend"; do
   git -C "\$repo" checkout -q -B "$BRANCH_PREFIX/$feature" origin/main
 done
 cd "\$box_backend"
+python3 "\$box_backend/.agents/skills/aomi-workflow/scripts/install"
 aomi-dev plan --mode full --app portal --backend-target local --database shared --expose tailscale --llm env --port https=$PORTAL_PORT vm
 aomi-dev up vm
 devbox warm "$(box_url "$name")"
