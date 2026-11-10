@@ -7,10 +7,11 @@
 #   devbox op <args>        run on the VM; the 1Password CLI with the VM token
 #   devbox skills [-n]      Mac: push every agent skill to the VM; VM: relink
 #   devbox warm [url]       run on the VM; loads the Portal until Vite is warm
+#   devbox prime [workspace] warm the saved Vite frontend alone before startup
 #   devbox list             boxes in the pool: state, size, hours and cost
 #   devbox golden [--warm]  build the credential-free snapshot new boxes start from
 #   devbox new <feature>    a box from the golden snapshot with the full stack
-#   devbox stop <feature>   snapshot a box and free its slot
+#   devbox stop <feature>   snapshot a box, retaining its feature slot
 #   devbox resume <feature> bring a stopped box back, restart the stack, warm it
 #
 # Optional settings live in ~/.config/devbox/env (plain KEY=value shell).
@@ -63,7 +64,7 @@ die() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
 usage() {
-  sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # Every apt install goes through here so the index refreshes once per run.
@@ -477,11 +478,16 @@ cmd_doctor_golden() {
   export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
   log "golden: nothing signed in"
   check "no 1Password token file" test ! -e "$OP_TOKEN_FILE"
-  check "no gh login" sh -c "! env -u GITHUB_TOKEN GH_CONFIG_DIR='$HOME/.config/gh-devbox' gh auth status 2>/dev/null"
+  check "no devbox gh login" sh -c "! env -u GITHUB_TOKEN -u GH_TOKEN GH_CONFIG_DIR='$HOME/.config/gh-devbox' gh auth status 2>/dev/null"
+  check "no default gh login" sh -c "! env -u GITHUB_TOKEN -u GH_TOKEN GH_CONFIG_DIR='$HOME/.config/gh' gh auth status 2>/dev/null"
   check "tailscale logged out" sh -c "[ \"\$(tailscale status --json 2>/dev/null | jq -r .BackendState)\" != Running ]"
   check "no tailscale state" test ! -s /var/lib/tailscale/tailscaled.state
   check "no T3 service" sh -c "! systemctl --user list-units --all --no-legend 't3*' 2>/dev/null | grep -q ' active '"
   check "no git credentials file" test ! -e "$HOME/.git-credentials"
+  check "no saved SSH host identity" test ! -e "$HOME/.local/state/devbox/ssh-host-keys"
+  check "no joined SSH identity marker" test ! -e "$HOME/.config/devbox/ssh-identity-ready"
+  check "no Codex auth file" test ! -e "${CODEX_HOME:-$HOME/.codex}/auth.json"
+  check "no default Codex auth file" test ! -e "$HOME/.codex/auth.json"
   log "golden: tools present"
   check "aomi-dev on PATH" aomi-dev --help
   check "product-mono checkout" test -d "$PRODUCT_MONO_DIR/.git"
@@ -490,7 +496,7 @@ cmd_doctor_golden() {
   log "golden: secret scan of \$HOME"
   local hits
   hits=$(grep -rIl --exclude-dir=node_modules --exclude-dir=target --exclude-dir=.git --exclude-dir=.cargo --exclude-dir=.rustup --exclude-dir=.t3 \
-    -E 'OP_SERVICE_ACCOUNT_TOKEN=ops_|gh[pousr]_[A-Za-z0-9]{20,}|tskey-(auth|client)-' "$HOME" 2>/dev/null | head -5 || true)
+    -E '(^|[^[:alnum:]_])ops_[A-Za-z0-9_-]{100,}|gh[pousr]_[A-Za-z0-9]{20,}|tskey-(auth|client)-[A-Za-z0-9_-]{40,}' "$HOME" 2>/dev/null | head -5 || true)
   if [ -z "$hits" ]; then printf '  ok    no token-shaped strings\n'; else
     printf '  FAIL  token-shaped strings in:\n'
     printf '%s\n' "$hits" | sed 's/^/        /'
@@ -505,12 +511,18 @@ cmd_doctor_golden() {
 cmd_scrub() {
   export PATH="$HOME/.local/bin:$PATH"
   log "scrub: credentials off this box"
-  env -u GITHUB_TOKEN GH_CONFIG_DIR="$HOME/.config/gh-devbox" gh auth logout --hostname github.com >/dev/null 2>&1 || true
-  rm -rf "$HOME/.config/gh-devbox" "$HOME/.git-credentials" "$HOME/.devbox-golden" "$HOME/.devbox-new"
+  env -u GITHUB_TOKEN -u GH_TOKEN GH_CONFIG_DIR="$HOME/.config/gh-devbox" gh auth logout --hostname github.com >/dev/null 2>&1 || true
+  env -u GITHUB_TOKEN -u GH_TOKEN GH_CONFIG_DIR="$HOME/.config/gh" gh auth logout --hostname github.com >/dev/null 2>&1 || true
+  rm -rf "$HOME/.config/gh-devbox" "$HOME/.config/gh" "$HOME/.git-credentials" "$HOME/.devbox-golden" "$HOME/.devbox-new"
   rm -f "$OP_TOKEN_FILE"
+  rm -f "${CODEX_HOME:-$HOME/.codex}/auth.json" "$HOME/.codex/auth.json"
   if tailscale status >/dev/null 2>&1; then sudo tailscale logout || true; fi
   sudo systemctl stop tailscaled 2>/dev/null || true
   sudo rm -f /var/lib/tailscale/tailscaled.state
+  # The boot unit persists private host keys for resume, but golden children
+  # must each receive a new identity instead of restoring the builder's keys.
+  sudo rm -rf "$HOME/.local/state/devbox/ssh-host-keys"
+  rm -f "$HOME/.config/devbox/ssh-identity-ready"
   systemctl --user stop t3code.service 2>/dev/null || true
   rm -rf "$HOME/.t3/userdata/secrets" "$HOME/.t3/userdata/server-owner.sqlite"*
   rm -f "$HOME/.bash_history" "$HOME/.python_history" "$HOME/.lesshst"
@@ -542,13 +554,63 @@ cmd_join() {
   mkdir -p "$HOME/.config/gh-devbox"
   env -u GITHUB_TOKEN GH_CONFIG_DIR="$HOME/.config/gh-devbox" gh auth login --hostname github.com --git-protocol https --with-token <"$dir/gh-token"
 
+  local ssh_marker="$HOME/.config/devbox/ssh-identity-ready"
+  if [ ! -f "$ssh_marker" ]; then
+    log "join: fresh SSH host identity"
+    sudo rm -rf "$HOME/.local/state/devbox/ssh-host-keys"
+    sudo rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub
+    sudo ssh-keygen -A
+    sudo systemctl restart ssh || sudo systemctl restart sshd
+    sudo systemctl restart devbox-boot.service
+    (umask 077 && printf '%s\n' "$name" >"$ssh_marker")
+  else
+    sudo systemctl start devbox-boot.service
+  fi
+
   log "join: Tailscale as $name"
   sudo systemctl start tailscaled
   sudo tailscale up --auth-key "file:$dir/ts-authkey" --hostname="$name" --operator="$(id -un)" --accept-dns
   sudo tailscale set --hostname="$name" --operator="$(id -un)"
-  sudo systemctl start devbox-boot.service
+
+  log "join: Codex agent authentication"
+  have codex || die "codex is not installed; install Codex CLI before joining"
+  local codex_home="${CODEX_HOME:-$HOME/.codex}"
+  mkdir -p "$codex_home"
+  chmod 700 "$codex_home"
+  if env -u OPENAI_API_KEY -u CODEX_API_KEY CODEX_HOME="$codex_home" codex login status >/dev/null 2>&1; then
+    skip "Codex already signed in"
+  else
+    # Provider auth is installed only after cloning the credential-free golden.
+    # Feed the key over stdin; neither argv nor setup logs contain its value.
+    cmd_op read 'op://Aomi Dev/OpenAI/credential' 2>/dev/null |
+      env -u OPENAI_API_KEY -u CODEX_API_KEY CODEX_HOME="$codex_home" codex login --with-api-key >/dev/null 2>&1 ||
+      die "Codex sign-in failed; check the Aomi Dev OpenAI credential and op access"
+    env -u OPENAI_API_KEY -u CODEX_API_KEY CODEX_HOME="$codex_home" codex login status >/dev/null 2>&1 ||
+      die "Codex sign-in did not persist; check its credential store"
+  fi
+  [ ! -f "$codex_home/auth.json" ] || chmod 600 "$codex_home/auth.json"
 
   log "join: T3 with tailnet access"
+  # Peer registration is disabled by default, independently of LAN binding.
+  # Enable it in T3's supported settings file before the service starts.
+  python3 - "${T3CODE_HOME:-$HOME/.t3}/userdata/settings.json" <<'PY'
+import json, os, pathlib, sys, tempfile
+path = pathlib.Path(sys.argv[1])
+settings = json.loads(path.read_text()) if path.exists() else {}
+if not isinstance(settings, dict):
+    raise ValueError("T3 settings must be a JSON object")
+if settings.get("linkedEnvironmentsEnabled") is not True:
+    settings["linkedEnvironmentsEnabled"] = True
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, temporary = tempfile.mkstemp(prefix=".settings-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as output:
+            output.write(json.dumps(settings, indent=2) + "\n")
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+PY
   t3 up --lan --no-connect --yes >/dev/null 2>&1 || t3 up --lan --yes
 
   rm -f "$dir/op.env" "$dir/gh-token" "$dir/ts-authkey"
@@ -561,7 +623,7 @@ boat_json() { boat --json --no-update "$@" 2>&1; }
 
 # box_id <name>: the sandbox id for a name, or empty.
 box_id() {
-  boat_json list 2>/dev/null | jq -r --arg n "$1" '.sandboxes[] | select(.name == $n) | .id' | head -1
+  boat_json list --all 2>/dev/null | jq -r --arg n "$1" '.sandboxes[] | select(.name == $n) | .id' | head -1
 }
 
 # box_name <feature|name|id>: a feature name maps through the slot file.
@@ -587,7 +649,7 @@ resolve_box() {
   case "$arg" in
     bx_*)
       id=$arg
-      name=$(boat_json list 2>/dev/null | jq -r --arg i "$id" '.sandboxes[] | select(.id == $i) | .name')
+      name=$(boat_json list --all 2>/dev/null | jq -r --arg i "$id" '.sandboxes[] | select(.id == $i) | .name')
       ;;
     *)
       name=$(box_for_feature "$arg")
@@ -602,9 +664,9 @@ resolve_box() {
 
 free_slot() {
   local used n
-  used=$(boat_json list 2>/dev/null | jq -r '.sandboxes[] | select(.state != "deleted") | .name')
+  used=$(boat_json list --all 2>/dev/null | jq -r '.sandboxes[] | select(.state != "deleted") | .name')
   for n in $(seq 1 "$POOL_SIZE"); do
-    printf '%s\n' "$used" | grep -qx "devbox-$n" || { echo "devbox-$n"; return 0; }
+    grep -qx "devbox-$n" <<<"$used" || { echo "devbox-$n"; return 0; }
   done
   return 1
 }
@@ -629,16 +691,49 @@ wait_ssh() { # wait_ssh <name> [seconds]
   done
 }
 
+# Boat can report a cloned box ready while its disk is still hydrating.
+# Gate expensive work from the controller; the credential-free child cannot
+# inspect the fleet API itself.
+wait_hydrated() { # wait_hydrated <id> [seconds]
+  local id="$1" budget="${2:-1800}" start info state progress previous=""
+  start=$(date +%s)
+  while :; do
+    info=$(boat_json info "$id") || die "cannot inspect hydration on $id"
+    state=$(printf '%s' "$info" | jq -r '.sandbox.state // .state // "unknown"')
+    case "$state" in failed | error | stopped | stopping | deleted) die "hydration on $id stopped in state $state" ;; esac
+    if printf '%s' "$info" | jq -e '.sandbox.hydrated == true or .hydrated == true' >/dev/null; then return 0; fi
+    progress=$(printf '%s' "$info" | jq -r '(.sandbox // .).hydration | "\(.phase // "pending") (\(.percent // 0)%)"')
+    case "$progress" in failed* | error*) die "hydration failed on $id: $progress" ;; esac
+    if [ "$progress" != "$previous" ]; then log "$id hydration: $progress"; previous=$progress; fi
+    [ $(($(date +%s) - start)) -lt "$budget" ] || die "hydration on $id did not finish within ${budget}s"
+    sleep 10
+  done
+}
+
+wait_stopped() { # wait_stopped <id> [seconds]
+  local id="$1" budget="${2:-900}" start state
+  start=$(date +%s)
+  while :; do
+    state=$(boat_json info "$id" | jq -r '.sandbox.state // .state // "unknown"') || die "cannot inspect stop state on $id"
+    case "$state" in
+      stopped) return 0 ;;
+      failed | error | deleted) die "stop on $id ended in state $state" ;;
+    esac
+    [ $(($(date +%s) - start)) -lt "$budget" ] || die "$id still $state after ${budget}s waiting for stop"
+    sleep 10
+  done
+}
+
 # wait_setup <id> [seconds]: boat runs --setup-file in the background.
 wait_setup() {
   local id="$1" budget="${2:-3600}" start status
   start=$(date +%s)
   while :; do
-    status=$(boat_json info "$id" 2>/dev/null | jq -r '.setupStatus // "pending"')
+    status=$(boat_json info "$id" 2>/dev/null | jq -r '.sandbox.setupStatus // .setupStatus // "pending"')
     case "$status" in
       completed | succeeded | done | ok) return 0 ;;
       failed | error)
-        boat_json info "$id" | jq -r '.setupError // empty' >&2
+        boat_json info "$id" | jq -r '.sandbox.setupError // .setupError // empty' >&2
         return 1
         ;;
     esac
@@ -651,7 +746,7 @@ wait_setup() {
 
 cmd_list() {
   local boxes
-  boxes=$(boat_json list 2>/dev/null) || die "boat list failed; run boat login"
+  boxes=$(boat_json list --all 2>/dev/null) || die "boat list failed; run boat login"
   printf '%-10s %-13s %-9s %-8s %7s %7s  %s\n' NAME ID STATE TYPE HOURS COST FEATURE
   local id name state type usage secs dollars feature
   while IFS=$'\t' read -r id name state type; do
@@ -688,9 +783,10 @@ cmd_golden() {
   local token
   token=$(env -u GITHUB_TOKEN GH_CONFIG_DIR="${GH_CONFIG_DIR:-$HOME/.config/gh-devbox}" gh auth token 2>/dev/null || gh auth token 2>/dev/null || true)
   [ -n "$token" ] || die "gh has no token; run gh auth login"
-  local tmp
+  local tmp cleanup
   tmp=$(mktemp -d)
-  trap 'rm -rf "$tmp"' RETURN
+  printf -v cleanup 'rm -rf -- %q; trap - RETURN EXIT' "$tmp"
+  trap "$cleanup" RETURN EXIT
   (umask 077 && printf '%s\n' "$token" >"$tmp/gh-token")
   unset token
   cat >"$tmp/setup.sh" <<'EOF'
@@ -714,9 +810,14 @@ DEVBOX_GH_TOKEN_FILE="$HOME/.devbox-golden/gh-token" "$HOME/code/devbox/bin/devb
 if [ -f "$HOME/.devbox-golden/warm" ]; then
   export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
   cd "$HOME/code/product-mono"
-  aomi-dev plan --mode full --app portal --backend-target local --database shared --expose local --llm env vm
-  aomi-dev prepare vm || true
-  aomi-dev down vm || true
+  # Build without starting services or resolving runtime op:// references.
+  mv .env.dev "$HOME/.devbox-golden/env.dev"
+  trap 'mv "$HOME/.devbox-golden/env.dev" "$HOME/code/product-mono/.env.dev"' EXIT
+  aomi-dev cargo build -p backend -p api-server -p manager -p payment -p commit-service --bins
+  aomi-dev exec --repo frontend -- pnpm install --frozen-lockfile
+  aomi-dev exec --repo frontend -- pnpm --filter portal build
+  mv "$HOME/.devbox-golden/env.dev" .env.dev
+  trap - EXIT
 fi
 "$HOME/code/devbox/bin/devbox" scrub
 echo "=== golden setup done $(date -u +%FT%TZ)"
@@ -730,7 +831,7 @@ EOF
     --file ".devbox-golden/ref=$tmp/ref" \
     $([ "$warm" -eq 1 ] && printf -- '--file .devbox-golden/warm=%s' "$tmp/warm") \
     --setup-file "$tmp/setup.sh") || die "boat new failed: $(printf '%s' "$out" | jq -r '.error // .' 2>/dev/null || printf '%s' "$out")"
-  id=$(printf '%s' "$out" | jq -r '.id // .sandboxId // empty' 2>/dev/null | head -1)
+  id=$(printf '%s' "$out" | jq -r '.sandbox.id // .id // .sandboxId // empty' 2>/dev/null | head -1)
   [ -n "$id" ] || id=$(printf '%s' "$out" | grep -oE 'bx_[a-z0-9]+' | head -1)
   [ -n "$id" ] || die "boat new printed no id: $out"
   log "build box $id; waiting for setup (this installs toolchains and clones both repositories)"
@@ -762,13 +863,14 @@ cmd_new() {
   have boat || die "boat is not installed"
   [ -z "$(box_for_feature "$feature")" ] || die "feature '$feature' already has box $(box_for_feature "$feature"); resume it"
   local name
-  name=$(free_slot) || die "all $POOL_SIZE slots are taken; stop one (devbox list)"
+  name=$(free_slot) || die "all $POOL_SIZE retained feature slots are taken; stopping a box preserves its slot (devbox list)"
 
   # Credentials: into 0600 files in a private temp dir, handed to boat with
   # --file so they never appear on argv or in boat's stored environment.
-  local tmp
+  local tmp cleanup
   tmp=$(mktemp -d)
-  trap 'rm -rf "$tmp"' RETURN
+  printf -v cleanup 'rm -rf -- %q; trap - RETURN EXIT' "$tmp"
+  trap "$cleanup" RETURN EXIT
   log "$name for '$feature': reading credentials"
   if [ -n "$OP_TOKEN_REF" ]; then
     (umask 077 && printf 'OP_SERVICE_ACCOUNT_TOKEN=%s\n' "$(op read "$OP_TOKEN_REF")" >"$tmp/op.env")
@@ -779,7 +881,7 @@ cmd_new() {
   fi
   grep -q '^OP_SERVICE_ACCOUNT_TOKEN=.' "$tmp/op.env" || die "empty 1Password token"
   local ts_read="op read"
-  [ -s "$OP_TOKEN_FILE" ] && ! [ "$(uname -s)" = Darwin ] && ts_read="cmd_op read"
+  [ -s "$OP_TOKEN_FILE" ] && ts_read="cmd_op read"
   (umask 077 && $ts_read "$TS_AUTHKEY_REF" >"$tmp/ts-authkey") || die "cannot read the Tailscale auth key at $TS_AUTHKEY_REF"
   grep -q '^tskey-' "$tmp/ts-authkey" || die "the value at $TS_AUTHKEY_REF is not a Tailscale auth key"
   (umask 077 && env -u GITHUB_TOKEN GH_CONFIG_DIR="${GH_CONFIG_DIR:-$HOME/.config/gh-devbox}" gh auth token >"$tmp/gh-token" 2>/dev/null) ||
@@ -796,35 +898,54 @@ cd "\$HOME"
 exec >>"\$HOME/.devbox-new/setup.log" 2>&1
 echo "=== new setup \$(date -u +%FT%TZ)"
 export PATH="\$HOME/.local/bin:\$HOME/.cargo/bin:\$PATH"
+# Use this controller's join fixes even when the warm image is older.
+sudo install -m0755 "\$HOME/.devbox-new/devbox" /usr/local/bin/devbox
+# The controller releases this gate only after Boat's disk hydration is done.
+hydration_start=\$(date +%s)
+until [ -f "\$HOME/.devbox-new/hydrated" ]; do
+  [ \$((\$(date +%s) - hydration_start)) -lt 2100 ] || { echo "hydration release did not arrive" >&2; exit 1; }
+  sleep 5
+done
 devbox join
 unset GITHUB_TOKEN
 export GH_CONFIG_DIR="\$HOME/.config/gh-devbox"
-set -a; . "$OP_TOKEN_FILE"; set +a
-for repo in "$PRODUCT_MONO_DIR" "$FRONTEND_DIR"; do
+# Resolve paths on the box, not on the Mac or VM that created it.
+[ ! -f "\$HOME/.config/devbox/env" ] || . "\$HOME/.config/devbox/env"
+box_code_dir="\${DEVBOX_CODE_DIR:-\$HOME/code}"
+box_backend="\${DEVBOX_PRODUCT_MONO_DIR:-\$box_code_dir/product-mono}"
+box_frontend="\${DEVBOX_FRONTEND_DIR:-\$box_code_dir/aomi}"
+set -a; . "\${DEVBOX_OP_TOKEN_FILE:-\$HOME/.config/devbox/op.env}"; set +a
+for repo in "\$box_backend" "\$box_frontend"; do
   git -C "\$repo" fetch -q origin main
   git -C "\$repo" checkout -q -B "$BRANCH_PREFIX/$feature" origin/main
 done
-cd "$PRODUCT_MONO_DIR"
+cd "\$box_backend"
+python3 "\$box_backend/.agents/skills/aomi-workflow/scripts/install"
 aomi-dev plan --mode full --app portal --backend-target local --database shared --expose tailscale --llm env --port https=$PORTAL_PORT vm
-aomi-dev up vm &
-up=\$!
-devbox warm "$(box_url "$name")" || true
-wait "\$up"
+devbox prime vm
+aomi-dev up vm --no-verify
+devbox warm "$(box_url "$name")"
+aomi-dev verify vm
 echo "=== new setup done \$(date -u +%FT%TZ)"
 EOF
   log "creating $name from snapshot '$GOLDEN' ($BOX_TYPE, ttl ${BOX_TTL}s)"
-  local out id
+  local out id self
+  self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
   out=$(boat_json new --from "$GOLDEN" --no-env --type "$BOX_TYPE" --ttl "$BOX_TTL" --name "$name" \
+    --file ".devbox-new/devbox=$self" \
     --file ".devbox-new/op.env=$tmp/op.env" \
     --file ".devbox-new/ts-authkey=$tmp/ts-authkey" \
     --file ".devbox-new/gh-token=$tmp/gh-token" \
     --file ".devbox-new/name=$tmp/name" \
     --file ".devbox-new/feature=$tmp/feature" \
     --setup-file "$tmp/setup.sh") || die "boat new failed: $(printf '%s' "$out" | jq -r '.error // .' 2>/dev/null || printf '%s' "$out")"
-  id=$(printf '%s' "$out" | jq -r '.id // .sandboxId // empty' 2>/dev/null | head -1)
+  id=$(printf '%s' "$out" | jq -r '.sandbox.id // .id // .sandboxId // empty' 2>/dev/null | head -1)
   [ -n "$id" ] || id=$(printf '%s' "$out" | grep -oE 'bx_[a-z0-9]+' | head -1)
   [ -n "$id" ] || die "boat new printed no id: $out"
   record_slot "$name" "$feature"
+  wait_hydrated "$id"
+  out=$(boat_json exec "$id" 'touch /home/user/.devbox-new/hydrated') || die "cannot release hydrated setup on $id"
+  printf '%s' "$out" | jq -e '.success == true and .exitCode == 0' >/dev/null || die "hydration release command failed on $id"
   log "$name is $id; waiting for setup (join, branches, full stack, warm)"
   if ! wait_setup "$id" 3600; then
     boat ssh "$id" 'tail -40 ~/.devbox-new/setup.log' 2>/dev/null || true
@@ -846,7 +967,7 @@ link_box() {
   local name="$1" code
   code=$(ssh_box "$name" 't3 auth pairing create --ttl 5m --json' 2>/dev/null | jq -r '.credential // .token // empty' | head -1)
   [ -n "$code" ] || return 1
-  t3 environment link "https://$name.$TS_DOMAIN" --pairing-code "$code" --access full-access >/dev/null 2>&1 || return 1
+  t3 environment link "http://$name.$TS_DOMAIN:3773" --pairing-code "$code" --access full-access >/dev/null 2>&1 || return 1
   log "T3: $name linked as an environment"
 }
 
@@ -862,6 +983,8 @@ EOF
   log "stopping $name ($id); the snapshot keeps its disk 14 days"
   ssh_box "$name" 'aomi-dev down vm' >/dev/null 2>&1 || true
   boat stop "$id" --yes
+  wait_stopped "$id"
+  log "$name stopped"
 }
 
 cmd_resume() {
@@ -873,10 +996,15 @@ $(resolve_box "$arg")
 EOF
   log "resuming $name ($id)"
   boat resume "$id" >/dev/null
+  wait_hydrated "$id"
   log "waiting for $name.$TS_DOMAIN over SSH"
   wait_ssh "$name" 900
+  local self
+  self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  log "refreshing the installed devbox controller on $name"
+  ssh_box "$name" 'sudo install -m0755 /dev/stdin /usr/local/bin/devbox' <"$self"
   log "restarting the stack and warming the Portal"
-  ssh_box "$name" "aomi-dev up vm --no-build & up=\$!; devbox warm '$(box_url "$name")'; wait \$up"
+  ssh_box "$name" "set -e; [ ! -f \"\$HOME/.config/devbox/env\" ] || . \"\$HOME/.config/devbox/env\"; set -a; . \"\${DEVBOX_OP_TOKEN_FILE:-\$HOME/.config/devbox/op.env}\"; set +a; devbox prime vm && aomi-dev up vm --no-build --no-verify && devbox warm '$(box_url "$name")' && aomi-dev verify vm"
   log "$name ready: $(box_url "$name")"
 }
 
@@ -885,6 +1013,134 @@ EOF
 cmd_op() {
   have op || die "op is not installed; run devbox bootstrap"
   (set -a; . "$OP_TOKEN_FILE"; set +a; op "$@")
+}
+
+# --------------------------------------------------------------------- prime
+
+cmd_prime() {
+  local workspace="${1:-vm}" tmp cleanup
+  case "$workspace" in -h | --help) echo "usage: devbox prime [workspace=vm]"; return 0 ;; esac
+  have aomi-dev || die "aomi-dev is not installed"
+  tmp=$(mktemp -d)
+  printf -v cleanup 'rm -rf -- %q; trap - RETURN EXIT' "$tmp"
+  trap "$cleanup" RETURN EXIT
+  aomi-dev context "$workspace" >"$tmp/context.json"
+  cat >"$tmp/prime.py" <<'PY'
+import json, os, pathlib, re, signal, socket, subprocess, sys, tempfile, time
+import urllib.error, urllib.request
+
+
+class PrimeFailure(Exception):
+    pass
+
+
+def stop(process):
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait(timeout=5)
+    # A server can exit before a descendant; always terminate its whole group.
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def main():
+    context = json.loads(pathlib.Path(sys.argv[1]).read_text())
+    plan_path = context.get("plan_path")
+    if not plan_path:
+        raise PrimeFailure("aomi-dev context has no plan_path; reinstall aomi-dev from the backend checkout")
+    plan = json.loads(pathlib.Path(plan_path).read_text())
+    frontend = next((service for service in plan["services"] if service["name"] == "frontend"), None)
+    if frontend is None or not frontend["command"] or pathlib.Path(frontend["command"][0]).name != "vite":
+        print("prime: skipped (saved frontend is not Vite)", flush=True)
+        return
+    command = list(frontend["command"])
+    if not all(isinstance(arg, str) for arg in command):
+        raise PrimeFailure("saved frontend command is invalid")
+    budget = float(sys.argv[2])
+    if budget <= 0:
+        raise PrimeFailure("DEVBOX_WARM_BUDGET must be positive")
+    deadline = time.monotonic() + budget
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise PrimeFailure("Vite priming budget exhausted")
+        return seconds
+
+    helpers = pathlib.Path(context["implementation"]).parent
+    root = pathlib.Path(context["repositories"]["frontend"])
+    with tempfile.TemporaryFile() as output:
+        # These are aomi-dev's canonical, fingerprinted preparation helpers.
+        # This entire command already owns an aomi-dev frontend resource grant.
+        preparation = [
+            [sys.executable, str(helpers / "pnpm-install"), "--require", command[0]],
+            [sys.executable, str(helpers / "frontend-packages"), "--app", plan["app"], "--cwd", str(root)],
+        ]
+        for prepare in preparation:
+            process = subprocess.Popen(prepare, cwd=root, stdout=output, stderr=output, start_new_session=True)
+            try:
+                if process.wait(timeout=remaining()) != 0:
+                    raise PrimeFailure("frontend preparation failed; run the canonical frontend dependency/package helpers to inspect it")
+            finally:
+                stop(process)
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        for flag, value in (("--host", "127.0.0.1"), ("--port", str(port))):
+            if flag not in command or command.index(flag) + 1 >= len(command):
+                raise PrimeFailure("saved Vite command lacks an explicit host/port")
+            command[command.index(flag) + 1] = value
+        if "--strictPort" not in command:
+            command.append("--strictPort")
+        process = subprocess.Popen(command, cwd=frontend["cwd"], stdout=output, stderr=output, start_new_session=True)
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            for path in ("/@vite/client", "/"):
+                while True:
+                    if process.poll() is not None:
+                        raise PrimeFailure("saved Vite frontend exited during priming")
+                    try:
+                        with opener.open(f"http://127.0.0.1:{port}{path}", timeout=min(60, remaining())) as response:
+                            body = response.read(8 * 1024 * 1024)
+                            ready = response.status == 200 and bool(body)
+                            if path == "/":
+                                ready = ready and bool(re.search(rb"<script\b[^>]*\bsrc\s*=", body, re.I))
+                            if ready:
+                                break
+                    except (OSError, urllib.error.URLError):
+                        pass
+                    time.sleep(min(0.2, remaining()))
+            print("prime: saved Vite frontend ready; generated caches preserved", flush=True)
+        finally:
+            stop(process)
+
+
+def interrupted(signum, frame):
+    raise KeyboardInterrupt
+
+
+signal.signal(signal.SIGTERM, interrupted)
+try:
+    main()
+except PrimeFailure as error:
+    print(f"prime: {error}", file=sys.stderr)
+    raise SystemExit(1)
+except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired, KeyboardInterrupt):
+    print("prime: could not complete saved frontend priming", file=sys.stderr)
+    raise SystemExit(1)
+PY
+  aomi-dev exec --repo frontend "$workspace" -- python3 "$tmp/prime.py" "$tmp/context.json" "${DEVBOX_WARM_BUDGET:-900}"
 }
 
 # ---------------------------------------------------------------------- warm
@@ -1195,6 +1451,7 @@ case "${1:-}" in
   op) shift; cmd_op "$@" ;;
   skills) shift; cmd_skills "$@" ;;
   warm) shift; cmd_warm "$@" ;;
+  prime) shift; cmd_prime "$@" ;;
   list) shift; cmd_list "$@" ;;
   golden) shift; cmd_golden "$@" ;;
   new) shift; cmd_new "$@" ;;

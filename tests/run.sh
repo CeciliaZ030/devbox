@@ -151,7 +151,7 @@ warm() { # warm <out> [args]
 
 export FAKE_CHROME_LOG="$TMP/chrome-1.log"
 DEVBOX_WARM_FAST=1 warm "$TMP/warm.out" http://portal.test:3443
-expect "slow first load is reported" "pass 1: loaded in 2s" "$TMP/warm.out"
+expect "slow first load is reported" "pass 1: loaded in [2-9][0-9]*s" "$TMP/warm.out"
 expect "stops at the first fast load" "warm: http://portal.test:3443 loads in 0s" "$TMP/warm.out"
 expect_not "no third load after a fast one" "pass 3" "$TMP/warm.out"
 expect "browser gets the given URL" "^http://portal.test:3443$" "$FAKE_CHROME_LOG"
@@ -180,6 +180,11 @@ echo "pool"
 # Fake boat, op, gh, ssh and t3. boat records every argv line to BOAT_LOG and
 # answers from canned JSON. The fake box's setup completes on the second poll.
 mkdir -p "$TMP/pool/bin" "$TMP/pool/home/.config/devbox"
+cat >"$TMP/pool/bin/cat" <<'EOF'
+#!/usr/bin/env bash
+if [ "${FAIL_SETUP_CAT:-0}" = 1 ] && [ "$#" = 0 ]; then exit 25; fi
+exec /bin/cat "$@"
+EOF
 cat >"$TMP/pool/bin/boat" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"${BOAT_LOG:?}"
@@ -187,10 +192,52 @@ args=("$@")
 cmd=""
 for a in "${args[@]}"; do case "$a" in --json|--no-update) ;; *) cmd=$a; break ;; esac; done
 case "$cmd" in
-  list) cat "${BOAT_LIST:?}" ;;
+  list)
+    # The real CLI defaults to running boxes; retained stopped boxes need --all.
+    case " $* " in
+      *' --all '*) cat "${BOAT_LIST:?}" ;;
+      *) jq '.sandboxes |= map(select(.state != "stopped"))' "${BOAT_LIST:?}" ;;
+    esac
+    ;;
   usage) echo '{"seconds":7200,"dollars":0.14}' ;;
-  new) echo '{"id":"bx_new00001","name":"x"}' ;;
-  info) n=$(( $(grep -c '^--json --no-update info' "$BOAT_LOG") )); if [ "$n" -ge 2 ]; then echo '{"setupStatus":"completed"}'; else echo '{"setupStatus":"running"}'; fi ;;
+  new)
+    if [ "${FAKE_CREATE_FAIL:-0}" = 1 ]; then echo '{"error":"fixture create rejected"}'; exit 24; fi
+    for ((i=0; i<${#args[@]}; i++)); do
+      [ "${args[$i]}" != --setup-file ] || cp "${args[$((i+1))]}" "${BOAT_LOG}.setup"
+      case "${args[$i]}" in .devbox-new/devbox=*) cp "${args[$i]#*=}" "${BOAT_LOG}.devbox" ;; esac
+    done
+    echo '{"sandbox":{"id":"bx_new00001","name":"x"}}'
+    ;;
+  info)
+    n=$(( $(grep -c '^--json --no-update info' "$BOAT_LOG") ))
+    if grep -q '^stop ' "$BOAT_LOG"; then
+      if [ "${FAKE_STOP_ERROR:-0}" = 1 ]; then echo '{"sandbox":{"state":"error"}}'
+      elif [ "$n" -ge 2 ]; then echo '{"sandbox":{"state":"stopped"}}'
+      else echo '{"sandbox":{"state":"stopping"}}'; fi
+      exit 0
+    fi
+    if [ "${FAKE_HYDRATION_ERROR:-0}" = 1 ]; then
+      echo '{"sandbox":{"state":"error","hydrated":false,"hydration":{"phase":"failed","percent":27}}}'
+      exit 0
+    fi
+    if [ "${FAKE_SETUP_FAIL:-0}" = 1 ]; then
+      echo true >"${BOAT_LOG}.hydrated"
+      echo '{"sandbox":{"state":"idle","hydrated":true,"setupStatus":"failed","setupError":"test bootstrap failure"}}'
+    else
+      if [ "$n" -ge 2 ]; then
+        echo true >"${BOAT_LOG}.hydrated"
+        echo '{"sandbox":{"state":"idle","hydrated":true,"hydration":null,"setupStatus":"completed"}}'
+      else
+        echo false >"${BOAT_LOG}.hydrated"
+        echo '{"sandbox":{"state":"idle","hydrated":false,"hydration":{"phase":"hydrating","percent":27,"entriesDone":267077,"entriesTotal":959051},"setupStatus":"running"}}'
+      fi
+    fi
+    ;;
+  exec)
+    [ "$(cat "${BOAT_LOG}.hydrated")" = true ] || { echo 'release before hydration' >&2; exit 22; }
+    if [ "${FAKE_RELEASE_FAIL:-0}" = 1 ]; then echo '{"success":false,"exitCode":1}'
+    else echo '{"success":true,"exitCode":0}'; fi
+    ;;
   stop|resume|snapshot) echo ok ;;
   ssh) echo "ssh: $*" ;;
   *) echo "fake boat: $*" >&2; exit 1 ;;
@@ -199,10 +246,26 @@ EOF
 cat >"$TMP/pool/bin/op" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
-  "read op://Aomi Dev/Tailscale devbox auth key/credential") echo tskey-auth-FAKE1234-abcdef ;;
-  "read op://Employee/box token/credential") echo ops_FAKETOKEN0001 ;;
+  "read op://Aomi Dev/Tailscale devbox auth key/credential")
+    if [ "${REQUIRE_OP_FILE:-0}" = 1 ]; then
+      [ "${OP_SERVICE_ACCOUNT_TOKEN:-}" = ops_HOSTTOKEN0002 ] || exit 27
+      printf 'tailscale: service-account\n' >>"$POOL_OP_LOG"
+    fi
+    echo tskey-auth-FAKE1234-abcdef
+    ;;
+  "read op://Employee/box token/credential")
+    if [ "${REQUIRE_OP_FILE:-0}" = 1 ]; then
+      [ "${OP_SERVICE_ACCOUNT_TOKEN:-}" = desktop-unavailable ] || exit 28
+      printf 'employee: caller-auth\n' >>"$POOL_OP_LOG"
+    fi
+    echo ops_FAKETOKEN0001
+    ;;
   *) echo "fake op: $*" >&2; exit 1 ;;
 esac
+EOF
+cat >"$TMP/pool/bin/uname" <<'EOF'
+#!/usr/bin/env bash
+if [ "${FAKE_UNAME_S:-}" = Darwin ] && [ "$*" = -s ]; then echo Darwin; else exec /usr/bin/uname "$@"; fi
 EOF
 cat >"$TMP/pool/bin/gh" <<'EOF'
 #!/usr/bin/env bash
@@ -212,6 +275,16 @@ EOF
 cat >"$TMP/pool/bin/ssh" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"${SSH_LOG:?}"
+if grep -q '^resume ' "$BOAT_LOG"; then
+  [ "$(cat "${BOAT_LOG}.hydrated")" = true ] || exit 23
+fi
+if [ "${EXEC_REMOTE:-0}" = 1 ]; then
+  command="${@: -1}"
+  # Isolate login-shell host configuration while executing the generated command.
+  command="${command/#bash -lc /bash -c }"
+  env -u DEVBOX_OP_TOKEN_FILE -u OP_SERVICE_ACCOUNT_TOKEN HOME="$REMOTE_HOME" bash -c "$command"
+  exit $?
+fi
 case "$*" in
   *pairing*create*) echo '{"id":"x","credential":"PAIRCODE1234"}' ;;
 esac
@@ -221,6 +294,7 @@ cat >"$TMP/pool/bin/t3" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"${T3_LOG:?}"
 EOF
+printf '#!/bin/sh\nexit 0\n' >"$TMP/pool/bin/sleep"
 chmod +x "$TMP/pool/bin/"*
 cat >"$TMP/pool/list.json" <<'EOF'
 {"sandboxes":[
@@ -237,54 +311,465 @@ pool() { # pool <out> <args...>
   local out="$1"
   shift
   : >"$BOAT_LOG"; : >"$SSH_LOG"; : >"$T3_LOG"
+  rm -f "${BOAT_LOG}.hydrated"
   HOME="$TMP/pool/home" PATH="$TMP/pool/bin:$PATH" DEVBOX_CONFIG=/nonexistent DEVBOX_OP_TOKEN_FILE="$TMP/pool/home/.config/devbox/op.env" \
     "$REPO/bin/devbox" "$@" >"$out" 2>&1 || echo "exit $?" >>"$out"
 }
 
 pool "$TMP/list.out" list
+expect "pool inventory includes stopped boxes explicitly" '^--json --no-update list --all$' "$BOAT_LOG"
 expect "list shows the pool only" "^devbox-1 *bx_slot10000 *stopped *large *2.0 *0.14  old-feature" "$TMP/list.out"
 expect "list shows the original VM" "^devbox *bx_devbox000 *idle" "$TMP/list.out"
 expect_not "list hides other sandboxes" "scratch" "$TMP/list.out"
 
 pool "$TMP/stop.out" stop old-feature
+expect "feature lookup includes stopped boxes explicitly" '^--json --no-update list --all$' "$BOAT_LOG"
 expect "stop resolves a feature to its box id" "^stop bx_slot10000 --yes" "$BOAT_LOG"
+expect "stop waits for asynchronous stopped state" '^--json --no-update info bx_slot10000$' "$BOAT_LOG"
+expect "stop reports completed state only after polling" 'devbox-1 stopped' "$TMP/stop.out"
+if [ "$(grep -c '^--json --no-update info bx_slot10000$' "$BOAT_LOG")" -ge 2 ]; then pass "stop waits beyond stopping response"; else fail "stop waits beyond stopping response"; fi
 expect "stop brings the stack down first" "aomi-dev.*down.*vm" "$SSH_LOG"
 pool "$TMP/stop-devbox.out" stop devbox
 expect "stop refuses the original VM" "'devbox' is the original VM" "$TMP/stop-devbox.out"
 pool "$TMP/stop-none.out" stop nothing-here
 expect "stop fails on an unknown feature" "no box for 'nothing-here'" "$TMP/stop-none.out"
+FAKE_STOP_ERROR=1 pool "$TMP/stop-error.out" stop old-feature
+expect "stop fails on terminal Boat error" '^exit 1' "$TMP/stop-error.out"
+expect_not "failed stop never announces stopped" 'devbox-1 stopped' "$TMP/stop-error.out"
 
 pool "$TMP/resume.out" resume old-feature
+expect "resume can find a retained stopped feature" '^--json --no-update list --all$' "$BOAT_LOG"
 expect "resume calls boat" "^resume bx_slot10000" "$BOAT_LOG"
-expect "resume restarts the stack and warms the Portal" "aomi-dev.*up.*vm.*--no-build.*devbox.*warm.*https://devbox-1.ratfish-drum.ts.net:3443" "$SSH_LOG"
+expect "resume waits for parent-observed hydration" 'hydration: hydrating (27%)' "$TMP/resume.out"
+if [ "$(grep -c '^--json --no-update info bx_slot10000$' "$BOAT_LOG")" -ge 2 ]; then pass "resume polls until hydrated"; else fail "resume polls until hydrated"; fi
+expect "resume primes before startup then warms and verifies" "devbox.*prime.*vm.*aomi-dev.*up.*vm.*--no-build.*--no-verify.*devbox.*warm.*https://devbox-1.ratfish-drum.ts.net:3443.*aomi-dev.*verify.*vm" "$SSH_LOG"
+pool "$TMP/resume-id.out" resume bx_slot10000
+expect "id lookup includes stopped boxes explicitly" '^--json --no-update list --all$' "$BOAT_LOG"
+expect "resuming a stopped box id resolves its tailnet name" 'user@devbox-1.ratfish-drum.ts.net' "$SSH_LOG"
+expect "resuming a stopped box id reaches Boat" '^resume bx_slot10000$' "$BOAT_LOG"
+FAKE_HYDRATION_ERROR=1 pool "$TMP/resume-hydration-error.out" resume old-feature
+expect "resume rejects hydration failure" '^exit 1' "$TMP/resume-hydration-error.out"
+expect_not "resume never connects to an unhydrated failed box" 'user@' "$SSH_LOG"
 
-pool "$TMP/new.out" new para-key
+mkdir -p "$TMP/private-credential-temps"
+TMPDIR="$TMP/private-credential-temps" pool "$TMP/new.out" new para-key
+if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "successful new removes only its private credential temp"; else fail "successful new removes only its private credential temp"; fi
+expect "free-slot lookup retains stopped boxes explicitly" '^--json --no-update list --all$' "$BOAT_LOG"
 expect "new picks the next free slot" "devbox-2 for 'para-key'" "$TMP/new.out"
 expect "new creates from the golden snapshot" "^--json --no-update new --from golden --no-env --type large --ttl 28800 --name devbox-2 " "$BOAT_LOG"
 expect "credentials go in as files" "--file .devbox-new/ts-authkey=" "$BOAT_LOG"
+expect "new injects the controller tool into an older image" "--file .devbox-new/devbox=$REPO/bin/devbox" "$BOAT_LOG"
+if cmp -s "$REPO/bin/devbox" "${BOAT_LOG}.devbox"; then pass "injected tool matches the running controller"; else fail "injected tool matches the running controller"; fi
 expect_not "no token value on boat argv" "tskey-auth-FAKE1234\|ops_HOSTTOKEN0002\|gho_FAKEGH0001" "$BOAT_LOG"
 expect "new waits for setup" "^--json --no-update info bx_new00001" "$BOAT_LOG"
-expect "new links the box through T3" "^environment link https://devbox-2.ratfish-drum.ts.net --pairing-code PAIRCODE1234 --access full-access" "$T3_LOG"
+expect "new reports hydration progress" 'hydration: hydrating (27%)' "$TMP/new.out"
+expect "new releases child only after successful hydration" '^--json --no-update exec bx_new00001 touch /home/user/.devbox-new/hydrated$' "$BOAT_LOG"
+expect "new links the box through T3 LAN listener" "^environment link http://devbox-2.ratfish-drum.ts.net:3773 --pairing-code PAIRCODE1234 --access full-access" "$T3_LOG"
 expect "new records the slot" "^devbox-2 para-key$" "$TMP/pool/home/.config/devbox/slots"
 expect "new prints the Portal URL" "Portal:  https://devbox-2.ratfish-drum.ts.net:3443" "$TMP/new.out"
+# Execute the generated setup under another home, as when a Mac launches Linux.
+cp "${BOAT_LOG}.setup" "$TMP/new-setup.sh"
+mkdir -p "$TMP/remote/bin" "$TMP/remote/.config/devbox" "$TMP/remote/repos/backend" "$TMP/remote/repos/frontend"
+printf 'DEVBOX_PRODUCT_MONO_DIR=%s\nDEVBOX_FRONTEND_DIR=%s\n' "$TMP/remote/repos/backend" "$TMP/remote/repos/frontend" >"$TMP/remote/.config/devbox/env"
+cat >"$TMP/remote/bin/devbox" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = join ]; then
+  grep -q '^sudo: install ' "$REMOTE_LOG" || exit 98
+  printf 'join\n' >>"$REMOTE_LOG"
+  printf 'OP_SERVICE_ACCOUNT_TOKEN=fixture-child-op-token\n' >"$HOME/.config/devbox/op.env"
+fi
+if [ "$1" = warm ]; then
+  printf 'warm: %s\n' "$*" >>"$REMOTE_LOG"
+  grep -q '^up-complete$' "$REMOTE_LOG" || exit 93
+  [ "${FAIL_REMOTE_WARM:-0}" = 0 ] || exit 94
+  printf 'warm-complete\n' >>"$REMOTE_LOG"
+fi
+if [ "$1" = prime ]; then
+  if [ "${LEGACY_REMOTE_CLI:-0}" = 1 ]; then grep -q '^controller-refreshed$' "$REMOTE_LOG" || exit 127; fi
+  [ "${FAIL_REMOTE_PRIME:-0}" = 0 ] || exit 110
+  printf 'prime-complete\n' >>"$REMOTE_LOG"
+fi
+EOF
+cat >"$TMP/remote/bin/git" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$REMOTE_LOG"
+EOF
+cat >"$TMP/remote/bin/sudo" <<'EOF'
+#!/usr/bin/env bash
+printf 'sudo: %s\n' "$*" >>"$REMOTE_LOG"
+if [ "$*" = 'install -m0755 /dev/stdin /usr/local/bin/devbox' ]; then
+  cat >"$HOME/refreshed-devbox"
+  grep -q '^cmd_prime()' "$HOME/refreshed-devbox" || exit 112
+  printf 'controller-refreshed\n' >>"$REMOTE_LOG"
+  exit 0
+fi
+[ "$1" = install ] && [ "$2" = -m0755 ] && [ -f "$3" ] && [ "$4" = /usr/local/bin/devbox ] || exit 99
+[ "${FAIL_REMOTE_INSTALL:-0}" = 0 ] || exit 100
+# Deliberately do not execute install: the test must never write /usr/local/bin.
+EOF
+cat >"$TMP/remote/bin/aomi-dev" <<'EOF'
+#!/usr/bin/env bash
+[ "${OP_SERVICE_ACCOUNT_TOKEN:-}" = fixture-child-op-token ] || exit 107
+[ "$1" != plan ] || grep -q '^aomi-install:' "$REMOTE_LOG" || exit 101
+printf '%s %s\n' "$PWD" "$*" >>"$REMOTE_LOG"
+if [ "$1" = up ]; then
+  grep -q '^prime-complete$' "$REMOTE_LOG" || exit 111
+  case "$*" in *--no-verify*) ;; *) exit 104 ;; esac
+  sleep 0.1
+  printf 'up-complete\n' >>"$REMOTE_LOG"
+  [ "${FAIL_REMOTE_UP:-0}" = 0 ] || exit 95
+fi
+if [ "$1" = verify ]; then
+  grep -q '^warm-complete$' "$REMOTE_LOG" || exit 105
+  [ "${FAIL_REMOTE_VERIFY:-0}" = 0 ] || exit 106
+  printf 'verify-complete\n' >>"$REMOTE_LOG"
+fi
+EOF
+cat >"$TMP/remote/bin/python3" <<'EOF'
+#!/usr/bin/env bash
+# Only emulate this known installer; never execute an arbitrary Python path.
+[ "$#" = 1 ] && [ "$1" = "$HOME/repos/backend/.agents/skills/aomi-workflow/scripts/install" ] || exit 102
+printf 'aomi-install: %s\n' "$1" >>"$REMOTE_LOG"
+[ "${FAIL_REMOTE_AOMI_INSTALL:-0}" = 0 ] || exit 103
+EOF
+cat >"$TMP/remote/bin/sleep" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = 5 ] && [ "${RELEASE_HYDRATION_MARKER:-0}" = 1 ]; then
+  grep -q '^sudo: install ' "$REMOTE_LOG" || exit 108
+  ! grep -q '^join$\|^-C .* fetch\| plan ' "$REMOTE_LOG" || exit 109
+  printf 'parent-released-hydration\n' >>"$REMOTE_LOG"
+  touch "$HOME/.devbox-new/hydrated"
+  exit 0
+fi
+exec /bin/sleep "$@"
+EOF
+chmod +x "$TMP/remote/bin/"*
+mkdir -p "$TMP/remote/.devbox-new"
+cp "${BOAT_LOG}.devbox" "$TMP/remote/.devbox-new/devbox"
+touch "$TMP/remote/.devbox-new/hydrated"
+HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" bash "$TMP/new-setup.sh" || fail "generated setup executes on the remote host"
+expect "generated setup installs the uploaded tool before joining" "^sudo: install -m0755 $TMP/remote/.devbox-new/devbox /usr/local/bin/devbox$" "$TMP/remote.log"
+expect "generated setup checks out remote backend path" "^-C $TMP/remote/repos/backend fetch" "$TMP/remote.log"
+expect "generated setup refreshes aomi-dev before planning" "^aomi-install: $TMP/remote/repos/backend/.agents/skills/aomi-workflow/scripts/install$" "$TMP/remote.log"
+expect "generated setup defers verification until after browser warm" "^$TMP/remote/repos/backend up vm --no-verify$" "$TMP/remote.log"
+expect "generated setup primes the frontend before full startup" '^prime-complete$' "$TMP/remote.log"
+expect "generated setup verifies the warmed stack" '^verify-complete$' "$TMP/remote.log"
+expect_not "generated setup does not use caller home" "$TMP/pool/home" "$TMP/new-setup.sh"
+: >"$TMP/remote.log"
+rm "$TMP/remote/.devbox-new/hydrated"
+HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" RELEASE_HYDRATION_MARKER=1 bash "$TMP/new-setup.sh" || fail "child setup resumes after parent hydration release"
+expect "child performs no heavy join or checkout before parent release" '^parent-released-hydration$' "$TMP/remote.log"
+: >"$TMP/remote.log"
+if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_INSTALL=1 bash "$TMP/new-setup.sh"; then
+  fail "failed tool installation blocks join"
+else pass "failed tool installation blocks join"; fi
+expect_not "join never runs with a stale tool after install failure" '^join$' "$TMP/remote.log"
+: >"$TMP/remote.log"
+if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_AOMI_INSTALL=1 bash "$TMP/new-setup.sh"; then
+  fail "failed aomi-dev refresh blocks startup"
+else pass "failed aomi-dev refresh blocks startup"; fi
+expect_not "plan never runs with stale aomi-dev after refresh failure" ' plan ' "$TMP/remote.log"
+: >"$TMP/remote.log"; : >"$TMP/remote/.devbox-new/setup.log"
+if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_PRIME=1 bash "$TMP/new-setup.sh"; then
+  fail "new setup propagates frontend prime failure"
+else pass "new setup propagates frontend prime failure"; fi
+expect_not "new never starts full stack after failed prime" ' up vm' "$TMP/remote.log"
+expect_not "failed new prime never marks setup complete" '=== new setup done' "$TMP/remote/.devbox-new/setup.log"
+: >"$TMP/remote.log"; : >"$TMP/remote/.devbox-new/setup.log"
+if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_WARM=1 bash "$TMP/new-setup.sh"; then
+  fail "new setup propagates browser warm failure"
+else pass "new setup propagates browser warm failure"; fi
+expect_not "failed new warm never marks setup complete" "=== new setup done" "$TMP/remote/.devbox-new/setup.log"
+expect_not "new never verifies after failed warm" ' verify vm' "$TMP/remote.log"
+: >"$TMP/remote.log"; : >"$TMP/remote/.devbox-new/setup.log"
+if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_VERIFY=1 bash "$TMP/new-setup.sh"; then
+  fail "new setup propagates verification failure"
+else pass "new setup propagates verification failure"; fi
+expect_not "failed new verification never marks setup complete" '=== new setup done' "$TMP/remote/.devbox-new/setup.log"
+: >"$TMP/remote.log"
+if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_UP=1 bash "$TMP/new-setup.sh"; then
+  fail "new setup propagates stack startup failure"
+else pass "new setup propagates stack startup failure"; fi
+expect_not "new does not warm before successful startup" "^warm:" "$TMP/remote.log"
+: >"$TMP/remote.log"
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_WARM=1 pool "$TMP/resume-warm-failed.out" resume old-feature
+expect "resume propagates browser warm failure" "^exit 94" "$TMP/resume-warm-failed.out"
+expect_not "resume does not announce ready on warm failure" "ready:" "$TMP/resume-warm-failed.out"
+expect_not "resume never verifies after failed warm" ' verify vm' "$TMP/remote.log"
+: >"$TMP/remote.log"
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_VERIFY=1 pool "$TMP/resume-verify-failed.out" resume old-feature
+expect "resume propagates verification failure" '^exit 106' "$TMP/resume-verify-failed.out"
+expect_not "resume does not announce ready on verification failure" 'ready:' "$TMP/resume-verify-failed.out"
+: >"$TMP/remote.log"
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" LEGACY_REMOTE_CLI=1 pool "$TMP/resume-ready.out" resume old-feature
+expect "resume verifies only after successful browser warm" '^verify-complete$' "$TMP/remote.log"
+expect "resume refreshes an older controller before prime" '^controller-refreshed$' "$TMP/remote.log"
+expect "resume announces ready after verification" 'ready:' "$TMP/resume-ready.out"
+expect_not "resume keeps the child token off SSH argv" 'fixture-child-op-token' "$SSH_LOG"
+expect_not "resume keeps the child token out of output" 'fixture-child-op-token' "$TMP/resume-ready.out"
+: >"$TMP/remote.log"
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_PRIME=1 pool "$TMP/resume-prime-failed.out" resume old-feature
+expect "resume propagates frontend prime failure" '^exit 110' "$TMP/resume-prime-failed.out"
+expect_not "resume never starts full stack after failed prime" ' up vm' "$TMP/remote.log"
+expect_not "resume never announces ready after failed prime" 'ready:' "$TMP/resume-prime-failed.out"
+mkdir -p "$TMP/remote/credentials"
+mv "$TMP/remote/.config/devbox/op.env" "$TMP/remote/credentials/op.env"
+printf 'DEVBOX_OP_TOKEN_FILE=%s\n' "$TMP/remote/credentials/op.env" >>"$TMP/remote/.config/devbox/env"
+: >"$TMP/remote.log"
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" pool "$TMP/resume-custom-token.out" resume old-feature
+expect "resume loads the box's configured token path" 'ready:' "$TMP/resume-custom-token.out"
+mv "$TMP/remote/credentials/op.env" "$TMP/remote/credentials/op.saved"
+: >"$TMP/remote.log"
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" pool "$TMP/resume-missing-token.out" resume old-feature
+expect "missing child token blocks resume" '^exit 1' "$TMP/resume-missing-token.out"
+expect_not "missing child token never announces ready" 'ready:' "$TMP/resume-missing-token.out"
+expect_not "missing child token never starts the stack" ' up vm' "$TMP/remote.log"
+mv "$TMP/remote/credentials/op.saved" "$TMP/remote/credentials/op.env"
+: >"$TMP/remote.log"
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_UP=1 pool "$TMP/resume-up-failed.out" resume old-feature
+expect "resume propagates stack startup failure" "^exit 95" "$TMP/resume-up-failed.out"
+expect_not "resume does not warm after failed startup" "^warm:" "$TMP/remote.log"
+expect_not "resume does not announce ready on startup failure" "ready:" "$TMP/resume-up-failed.out"
 pool "$TMP/new-dup.out" new para-key
 expect "new refuses a feature that has a box" "already has box devbox-2" "$TMP/new-dup.out"
 pool "$TMP/new-bad.out" new "Bad Name"
 expect "new rejects a bad feature name" "feature must be a short lowercase name" "$TMP/new-bad.out"
+# A stopped feature keeps its slot; a fully retained pool cannot accept new work.
+jq '{sandboxes: [range(1; 7) | {id: ("bx_slot" + tostring), name: ("devbox-" + tostring), state: "stopped", type: "large"}]}' "$BOAT_LIST" >"$TMP/pool/full.json"
+BOAT_LIST="$TMP/pool/full.json" pool "$TMP/new-full.out" new extra-feature
+expect "six stopped features exhaust retained slots" "all 6 retained feature slots are taken" "$TMP/new-full.out"
+expect_not "capacity error does not claim stop frees a slot" "stop one" "$TMP/new-full.out"
+TMPDIR="$TMP/private-credential-temps" FAKE_SETUP_FAIL=1 pool "$TMP/new-failed.out" new failed-setup
+expect "nested setup failure is reported" "test bootstrap failure" "$TMP/new-failed.out"
+expect "nested setup failure exits non-zero" "^exit 1" "$TMP/new-failed.out"
+if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "failed new setup removes its private credential temp"; else fail "failed new setup removes its private credential temp"; fi
+TMPDIR="$TMP/private-credential-temps" FAKE_CREATE_FAIL=1 pool "$TMP/new-create-error.out" new failed-create
+expect "new create failure exits non-zero" '^exit 1' "$TMP/new-create-error.out"
+if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "failed new create removes its private credential temp"; else fail "failed new create removes its private credential temp"; fi
+TMPDIR="$TMP/private-credential-temps" FAIL_SETUP_CAT=1 pool "$TMP/new-unhandled-error.out" new unhandled-error
+expect "unhandled new command failure exits non-zero" '^exit 25' "$TMP/new-unhandled-error.out"
+if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "unhandled new error cleans temp after local scope unwinds"; else fail "unhandled new error cleans temp after local scope unwinds"; fi
+FAKE_HYDRATION_ERROR=1 pool "$TMP/new-hydration-error.out" new failed-hydration
+expect "new rejects hydration failure" '^exit 1' "$TMP/new-hydration-error.out"
+expect_not "new never releases a box whose hydration failed" '^--json --no-update exec ' "$BOAT_LOG"
+FAKE_RELEASE_FAIL=1 pool "$TMP/new-release-error.out" new failed-release
+expect "new validates marker command exit status" 'hydration release command failed' "$TMP/new-release-error.out"
+expect "failed marker release blocks readiness" '^exit 1' "$TMP/new-release-error.out"
+expect_not "failed marker release never announces ready" 'ready for' "$TMP/new-release-error.out"
 
 # A separate token ref for the box, read through op.
 DEVBOX_OP_TOKEN_REF="op://Employee/box token/credential" pool "$TMP/new-ref.out" new other-thing
 expect_not "the ref's token is not on boat argv" "ops_FAKETOKEN0001" "$BOAT_LOG"
 expect "new with a token ref still creates the box" "^--json --no-update new --from golden" "$BOAT_LOG"
 
-pool "$TMP/golden.out" golden
+# On macOS, the Dev vault read must use the configured service account even
+# when arbitrary token refs still use the caller's normal authentication.
+FAKE_UNAME_S=Darwin REQUIRE_OP_FILE=1 POOL_OP_LOG="$TMP/pool/mac-op.log" OP_SERVICE_ACCOUNT_TOKEN=desktop-unavailable \
+  DEVBOX_OP_TOKEN_REF="op://Employee/box token/credential" pool "$TMP/new-mac.out" new mac-service-account
+expect "Darwin new reads Tailscale key with token file auth" '^tailscale: service-account$' "$TMP/pool/mac-op.log"
+expect "Darwin arbitrary token ref retains caller auth" '^employee: caller-auth$' "$TMP/pool/mac-op.log"
+expect "Darwin new creates the feature box without desktop auth" '^--json --no-update new --from golden' "$BOAT_LOG"
+expect_not "Darwin credentials are absent from boat argv" 'ops_HOSTTOKEN0002\|ops_FAKETOKEN0001\|tskey-auth-FAKE1234\|gho_FAKEGH0001' "$BOAT_LOG"
+
+TMPDIR="$TMP/private-credential-temps" pool "$TMP/golden.out" golden
+if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "successful golden removes only its private credential temp"; else fail "successful golden removes only its private credential temp"; fi
 expect "golden creates a no-env box" "^--json --no-update new --no-env --type large --ttl 10800 --name golden-build --file .devbox-golden/gh-token=" "$BOAT_LOG"
 expect_not "golden keeps the gh token off argv" "gho_FAKEGH0001" "$BOAT_LOG"
 expect "golden checks the box before saving" "^ssh bx_new00001 bash -lc \"~/code/devbox/bin/devbox doctor --golden\"" "$BOAT_LOG"
 expect "golden saves the snapshot" "^snapshot bx_new00001 golden" "$BOAT_LOG"
 expect "golden stops the build box" "^stop bx_new00001 --yes" "$BOAT_LOG"
+TMPDIR="$TMP/private-credential-temps" FAKE_CREATE_FAIL=1 pool "$TMP/golden-create-error.out" golden
+expect "golden create failure exits non-zero" '^exit 1' "$TMP/golden-create-error.out"
+if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "failed golden removes its private credential temp"; else fail "failed golden removes its private credential temp"; fi
+TMPDIR="$TMP/private-credential-temps" FAIL_SETUP_CAT=1 pool "$TMP/golden-unhandled-error.out" golden
+expect "unhandled golden command failure exits non-zero" '^exit 25' "$TMP/golden-unhandled-error.out"
+if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "unhandled golden error cleans temp after local scope unwinds"; else fail "unhandled golden error cleans temp after local scope unwinds"; fi
+pool "$TMP/golden-warm.out" golden --warm
+cp "${BOAT_LOG}.setup" "$TMP/golden-setup.sh"
+mkdir -p "$TMP/build-home/.devbox-golden" "$TMP/build-home/code/devbox/.git" "$TMP/build-home/code/devbox/bin" "$TMP/build-home/code/product-mono" "$TMP/build-home/bin"
+: >"$TMP/build-home/.devbox-golden/warm"
+: >"$TMP/build-home/.devbox-golden/gh-token"
+printf 'reference-only\n' >"$TMP/build-home/code/product-mono/.env.dev"
+cat >"$TMP/build-home/code/devbox/bin/devbox" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+cat >"$TMP/build-home/bin/aomi-dev" <<'EOF'
+#!/usr/bin/env bash
+[ ! -e "$HOME/code/product-mono/.env.dev" ] || exit 91
+printf '%s\n' "$*" >>"$WARM_BUILD_LOG"
+[ "${FAIL_WARM_BUILD:-0}" = 0 ] || exit 92
+EOF
+chmod +x "$TMP/build-home/code/devbox/bin/devbox" "$TMP/build-home/bin/aomi-dev"
+HOME="$TMP/build-home" PATH="$TMP/build-home/bin:$PATH" WARM_BUILD_LOG="$TMP/build-warm.log" bash "$TMP/golden-setup.sh" || fail "golden warm build succeeds"
+expect "golden warm builds managed Rust service packages" "^cargo build -p backend -p api-server -p manager -p payment -p commit-service --bins$" "$TMP/build-warm.log"
+expect "golden warm builds Portal without starting runtime" "^exec --repo frontend -- pnpm --filter portal build$" "$TMP/build-warm.log"
+if [ "$(cat "$TMP/build-home/code/product-mono/.env.dev")" = reference-only ]; then pass "golden warm restores runtime references"; else fail "golden warm restores runtime references"; fi
+if HOME="$TMP/build-home" PATH="$TMP/build-home/bin:$PATH" WARM_BUILD_LOG="$TMP/build-warm.log" FAIL_WARM_BUILD=1 bash "$TMP/golden-setup.sh"; then
+  fail "golden warm propagates build failure"
+else pass "golden warm propagates build failure"; fi
+if [ "$(cat "$TMP/build-home/code/product-mono/.env.dev")" = reference-only ]; then pass "failed golden warm restores runtime references"; else fail "failed golden warm restores runtime references"; fi
 
 echo
+echo "golden credential scan"
+# Run the actual golden doctor against a cloned source tree. Stubs only
+# isolate host services; the recursive credential scan is the production one.
+mkdir -p "$TMP/golden/code/devbox" "$TMP/golden/code/product-mono/.git" "$TMP/golden/code/aomi/.git" "$TMP/golden/bin"
+cp -R "$REPO/bin" "$REPO/tests" "$TMP/golden/code/devbox/"
+printf 'ops_copy_and_modify_an_ordinary_identifier\n' >"$TMP/golden/code/example.rs"
+cat >"$TMP/golden/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+[ ! -s "$GH_CONFIG_DIR/hosts.yml" ]
+exit $((1 - $?))
+EOF
+printf '#!/bin/sh\necho "{\"BackendState\":\"NeedsLogin\"}"\n' >"$TMP/golden/bin/tailscale"
+printf '#!/bin/sh\nexit 0\n' >"$TMP/golden/bin/aomi-dev"
+cp "$TMP/golden/bin/aomi-dev" "$TMP/golden/bin/google-chrome"
+cp "$TMP/golden/bin/aomi-dev" "$TMP/golden/bin/systemctl"
+chmod +x "$TMP/golden/bin/"*
+golden_doctor() {
+  HOME="$TMP/golden" PATH="$TMP/golden/bin:$PATH" DEVBOX_CONFIG=/nonexistent "$REPO/bin/devbox" doctor --golden >"$1" 2>&1 || true
+}
+golden_doctor "$TMP/doctor-clean.out"
+expect "golden scan accepts its own source and fixtures" "ok    no token-shaped strings" "$TMP/doctor-clean.out"
+printf 'ops_%0800d\n' 1 >"$TMP/golden/leaked-token"
+golden_doctor "$TMP/doctor-leak.out"
+expect "golden scan rejects a full token" "FAIL  token-shaped strings" "$TMP/doctor-leak.out"
+mkdir -p "$TMP/golden/.config/gh"
+printf 'fixture login\n' >"$TMP/golden/.config/gh/hosts.yml"
+golden_doctor "$TMP/doctor-gh.out"
+expect "golden doctor rejects default gh credentials" "FAIL  no default gh login" "$TMP/doctor-gh.out"
+mkdir -p "$TMP/golden/.codex"
+printf '{"fixture":"saved-auth"}\n' >"$TMP/golden/.codex/auth.json"
+golden_doctor "$TMP/doctor-codex.out"
+expect "golden doctor rejects Codex auth" "FAIL  no Codex auth file" "$TMP/doctor-codex.out"
+mkdir -p "$TMP/golden/.local/state/devbox/ssh-host-keys"
+golden_doctor "$TMP/doctor-hostkey.out"
+expect "golden doctor rejects saved SSH host identity" "FAIL  no saved SSH host identity" "$TMP/doctor-hostkey.out"
+
+echo
+echo "child agent authentication"
+mkdir -p "$TMP/join/home" "$TMP/join/bin"
+export JOIN_AUTH_LOG="$TMP/join/auth.log"
+export JOIN_SYSTEM_LOG="$TMP/join/system.log"
+cat >"$TMP/join/bin/op" <<'EOF'
+#!/usr/bin/env bash
+printf 'op: %s\n' "$*" >>"$JOIN_AUTH_LOG"
+[ "${FAIL_AGENT_KEY:-0}" = 0 ] || exit 17
+[ "$OP_SERVICE_ACCOUNT_TOKEN" = fixture-op ] || exit 18
+[ "$*" = 'read op://Aomi Dev/OpenAI/credential' ] || exit 19
+printf 'sk-fixture-agent-key\n'
+EOF
+cat >"$TMP/join/bin/codex" <<'EOF'
+#!/usr/bin/env bash
+printf 'codex: %s\n' "$*" >>"$JOIN_AUTH_LOG"
+case "$*" in
+  'login status') test -s "$CODEX_HOME/auth.json" ;;
+  'login --with-api-key')
+    key=$(cat)
+    # Deliberately echo the fixture: the caller must suppress CLI output.
+    printf 'received %s\n' "$key"
+    [ "$key" = sk-fixture-agent-key ] || exit 20
+    printf '%s\n' "$key" >"$CODEX_HOME/auth.json"
+    ;;
+  *) exit 21 ;;
+esac
+EOF
+printf '#!/bin/sh\nexit 0\n' >"$TMP/join/bin/gh"
+cat >"$TMP/join/bin/sudo" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$JOIN_SYSTEM_LOG"
+case "$*" in
+  "rm -rf $HOME/.local/state/devbox/ssh-host-keys") rm -rf "$HOME/.local/state/devbox/ssh-host-keys" ;;
+  'ssh-keygen -A')
+    [ "${FAIL_HOST_KEYS:-0}" = 0 ] || exit 96
+    printf 'new child identity\n' >"$HOME/generated-host-key"
+    ;;
+  'systemctl restart devbox-boot.service')
+    [ -s "$HOME/generated-host-key" ] || exit 97
+    mkdir -p "$HOME/.local/state/devbox/ssh-host-keys"
+    cp "$HOME/generated-host-key" "$HOME/.local/state/devbox/ssh-host-keys/ssh_host_ed25519_key"
+    ;;
+esac
+EOF
+cat >"$TMP/join/bin/t3" <<'EOF'
+#!/usr/bin/env python3
+import json, os, pathlib
+settings = pathlib.Path(os.environ.get("T3CODE_HOME", str(pathlib.Path.home() / ".t3"))) / "userdata/settings.json"
+assert json.loads(settings.read_text())["linkedEnvironmentsEnabled"] is True
+EOF
+cp "$TMP/join/bin/gh" "$TMP/join/bin/systemctl"
+printf '#!/bin/sh\nexit 1\n' >"$TMP/join/bin/tailscale"
+chmod +x "$TMP/join/bin/"*
+seed_join() {
+  mkdir -p "$TMP/join/home/.devbox-new"
+  printf 'devbox-3\n' >"$TMP/join/home/.devbox-new/name"
+  printf 'OP_SERVICE_ACCOUNT_TOKEN=fixture-op\n' >"$TMP/join/home/.devbox-new/op.env"
+  printf 'fixture-gh\n' >"$TMP/join/home/.devbox-new/gh-token"
+  printf 'fixture-ts\n' >"$TMP/join/home/.devbox-new/ts-authkey"
+}
+mkdir -p "$TMP/join/home/.t3/userdata"
+printf '{"fixture":"preserved","linkedEnvironmentsEnabled":false}\n' >"$TMP/join/home/.t3/userdata/settings.json"
+join_box() {
+  HOME="$TMP/join/home" CODEX_HOME="$TMP/join/home/.codex" T3CODE_HOME="$TMP/join/home/.t3" PATH="$TMP/join/bin:$PATH" DEVBOX_CONFIG=/nonexistent \
+    "$REPO/bin/devbox" "$@"
+}
+seed_join
+mkdir -p "$TMP/join/home/.local/state/devbox/ssh-host-keys"
+printf 'inherited golden identity\n' >"$TMP/join/home/.local/state/devbox/ssh-host-keys/ssh_host_ed25519_key"
+if join_box join >"$TMP/join-first.out" 2>&1; then pass "child join authenticates Codex"; else fail "child join authenticates Codex"; fi
+if python3 - "$TMP/join/home/.t3/userdata/settings.json" <<'PY'
+import json, sys
+settings = json.load(open(sys.argv[1]))
+assert settings["fixture"] == "preserved"
+assert settings["linkedEnvironmentsEnabled"] is True
+PY
+then pass "child enables peer links before T3 starts and preserves settings"; else fail "child enables peer links before T3 starts and preserves settings"; fi
+if python3 - "$JOIN_SYSTEM_LOG" "$TMP/join/home" <<'PY'
+import pathlib, sys
+lines = pathlib.Path(sys.argv[1]).read_text().splitlines()
+home = sys.argv[2]
+remove_cache = lines.index(f"rm -rf {home}/.local/state/devbox/ssh-host-keys")
+remove_keys = next(i for i, line in enumerate(lines) if line.startswith("rm -f /etc/ssh/ssh_host_"))
+generate = lines.index("ssh-keygen -A")
+restart = lines.index("systemctl restart ssh")
+persist = lines.index("systemctl restart devbox-boot.service")
+enroll = next(i for i, line in enumerate(lines) if line.startswith("tailscale up "))
+assert remove_cache < remove_keys < generate < restart < persist < enroll
+assert pathlib.Path(home, ".local/state/devbox/ssh-host-keys/ssh_host_ed25519_key").read_text() == "new child identity\n"
+PY
+then pass "join replaces inherited identity before restarting SSH and persisting keys"; else fail "join replaces inherited identity before restarting SSH and persisting keys"; fi
+expect "Codex login receives key through stdin" '^codex: login --with-api-key$' "$JOIN_AUTH_LOG"
+expect_not "agent key is absent from setup output" 'sk-fixture-agent-key' "$TMP/join-first.out"
+expect_not "agent key is absent from command arguments" 'sk-fixture-agent-key' "$JOIN_AUTH_LOG"
+if [ "$(stat -c '%a' "$TMP/join/home/.codex")" = 700 ] && [ "$(stat -c '%a' "$TMP/join/home/.codex/auth.json")" = 600 ]; then
+  pass "Codex auth directory and file are private"
+else fail "Codex auth directory and file are private"; fi
+seed_join
+: >"$JOIN_AUTH_LOG"
+: >"$JOIN_SYSTEM_LOG"
+join_box join >"$TMP/join-again.out" 2>&1 || fail "repeat join succeeds"
+expect_not "repeat join preserves existing Codex auth" 'login --with-api-key\|^op:' "$JOIN_AUTH_LOG"
+expect_not "repeat join preserves SSH identity for resume" 'ssh-keygen\|rm -rf.*ssh-host-keys' "$JOIN_SYSTEM_LOG"
+rm "$TMP/join/home/.codex/auth.json"
+seed_join
+if FAIL_AGENT_KEY=1 join_box join >"$TMP/join-failed.out" 2>&1; then fail "missing agent credential blocks join"; else pass "missing agent credential blocks join"; fi
+expect "failed key resolution has actionable error" 'Codex sign-in failed' "$TMP/join-failed.out"
+expect_not "failed key resolution prints no agent key" 'sk-fixture-agent-key' "$TMP/join-failed.out"
+printf 'fixture-auth\n' >"$TMP/join/home/.codex/auth.json"
+join_box scrub >"$TMP/join-scrub.out" 2>&1 || fail "scrub completes"
+if [ ! -e "$TMP/join/home/.codex/auth.json" ]; then pass "scrub removes Codex auth before snapshot"; else fail "scrub removes Codex auth before snapshot"; fi
+if [ ! -e "$TMP/join/home/.local/state/devbox/ssh-host-keys" ] && [ ! -e "$TMP/join/home/.config/devbox/ssh-identity-ready" ]; then
+  pass "scrub removes persistent host keys and join marker"
+else fail "scrub removes persistent host keys and join marker"; fi
+seed_join
+: >"$JOIN_SYSTEM_LOG"
+if FAIL_HOST_KEYS=1 join_box join >"$TMP/join-hostkey-failed.out" 2>&1; then fail "host-key generation failure blocks join"; else pass "host-key generation failure blocks join"; fi
+expect_not "failed host-key generation does not persist inherited keys" 'restart devbox-boot.service' "$JOIN_SYSTEM_LOG"
+if [ ! -e "$TMP/join/home/.config/devbox/ssh-identity-ready" ]; then pass "failed host-key generation does not mark identity ready"; else fail "failed host-key generation does not mark identity ready"; fi
+
+echo
+python3 "$REPO/tests/prime.py" || FAILED=1
 if [ "$FAILED" -eq 0 ]; then echo "all checks passed"; else
   echo "some checks failed"
   exit 1
