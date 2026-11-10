@@ -8,11 +8,13 @@
 #   devbox skills [-n]      Mac: push every agent skill to the VM; VM: relink
 #   devbox warm [url]       run on the VM; loads the Portal until Vite is warm
 #   devbox prime [workspace] warm the saved Vite frontend alone before startup
-#   devbox list             boxes in the pool: state, size, hours and cost
+#   devbox list             every box: state, size, hours and cost
 #   devbox golden [--warm]  build the credential-free snapshot new boxes start from
-#   devbox new <feature>    a box from the golden snapshot with the full stack
-#   devbox stop <feature>   snapshot a box, retaining its feature slot
+#   devbox new <feature>    a box named after the feature, with the full stack
+#   devbox stop <feature>   snapshot a box; boat keeps its disk 14 days
 #   devbox resume <feature> bring a stopped box back, restart the stack, warm it
+#   devbox done <feature>   push the box's work, then delete the box
+#   devbox idle [--install] run on the VM; keeps the box on while it is in use
 #
 # Optional settings live in ~/.config/devbox/env (plain KEY=value shell).
 # Works with bash 3.2 so handoff runs on a stock Mac.
@@ -31,14 +33,17 @@ OP_TOKEN_FILE="${DEVBOX_OP_TOKEN_FILE:-$HOME/.config/devbox/op.env}"
 OP_VAULT="${DEVBOX_OP_VAULT:-Aomi Dev}"
 SSH_TARGET="${DEVBOX_SSH_TARGET:-user@devbox.ratfish-drum.ts.net}"
 SSH_KEY="${DEVBOX_SSH_KEY:-$HOME/.ssh/ascii_box_ed25519}"
-# The pool: boxes are named devbox-1 .. devbox-<POOL_SIZE> so their origins
-# can be registered once with the sign-in providers. The original "devbox" is
-# slot 0 and is never created, stopped or resumed by these commands.
-POOL_SIZE="${DEVBOX_POOL:-6}"
+# A box is named after the feature it was made for. The original "devbox" is
+# never created, stopped, resumed or deleted by these commands.
 TS_DOMAIN="${DEVBOX_TS_DOMAIN:-ratfish-drum.ts.net}"
 PORTAL_PORT="${DEVBOX_PORTAL_PORT:-3443}"
 BOX_TYPE="${DEVBOX_TYPE:-large}"
-BOX_TTL="${DEVBOX_TTL:-28800}"
+# A box stops IDLE_SECONDS after its last activity: the idle timer on the box
+# pushes boat's stop time out while one of IDLE_SIGNALS is present. BOX_TTL is
+# the lifetime a new box starts with, before its timer has run.
+IDLE_SECONDS="${DEVBOX_IDLE_SECONDS:-7200}"
+IDLE_SIGNALS="${DEVBOX_IDLE_SIGNALS:-t3 agent ssh}"
+BOX_TTL="${DEVBOX_TTL:-$IDLE_SECONDS}"
 GOLDEN="${DEVBOX_GOLDEN:-golden}"
 # The devbox branch the golden build box clones and runs bootstrap from.
 GOLDEN_REF="${DEVBOX_GOLDEN_REF:-main}"
@@ -56,6 +61,9 @@ PG_PORT=54322 # aomi-dev's shared database port (aomi_dev/database.py)
 AOMI_DEV_HOST="$HOME/.cache/aomi-dev"
 AOMI_DEV_HOST_KEEP="$HOME/.local/state/aomi-dev"
 BOOT_UNIT=/etc/systemd/system/devbox-boot.service
+IDLE_UNIT=/etc/systemd/system/devbox-idle.service
+IDLE_TIMER=/etc/systemd/system/devbox-idle.timer
+T3_PORT=3773
 
 log() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 skip() { printf '    skip: %s\n' "$*"; }
@@ -64,7 +72,7 @@ die() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
 usage() {
-  sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # Every apt install goes through here so the index refreshes once per run.
@@ -140,6 +148,7 @@ WantedBy=multi-user.target"
     skip "boot unit up to date"
   fi
   sudo systemctl enable --quiet devbox-boot.service
+  install_idle_timer
 
   log "gh CLI"
   if have gh; then skip "gh $(gh --version | head -1 | awk '{print $3}')"; else
@@ -401,6 +410,99 @@ cmd_boot() {
   fi
 }
 
+# ---------------------------------------------------------------------- idle
+
+# boat stops a box when its lifetime runs out, and the lifetime counts from
+# the last start, not from the last activity. The timer runs `devbox idle`
+# every five minutes: while the box is in use it sets the remaining lifetime
+# back to IDLE_SECONDS, and when nothing is happening it does nothing, so the
+# box stops IDLE_SECONDS after it was last used and never in the middle of work.
+install_idle_timer() {
+  local service timer
+  service="[Unit]
+Description=devbox: keep this box on while it is in use
+
+[Service]
+Type=oneshot
+User=$(id -un)
+ExecStart=/usr/local/bin/devbox idle"
+  timer="[Unit]
+Description=devbox: check for activity every five minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target"
+  if [ "$(cat "$IDLE_UNIT" 2>/dev/null)" != "$service" ] || [ "$(cat "$IDLE_TIMER" 2>/dev/null)" != "$timer" ]; then
+    printf '%s\n' "$service" | sudo tee "$IDLE_UNIT" >/dev/null
+    printf '%s\n' "$timer" | sudo tee "$IDLE_TIMER" >/dev/null
+    sudo systemctl daemon-reload
+  else
+    skip "idle timer up to date"
+  fi
+  sudo systemctl enable --quiet --now devbox-idle.timer
+}
+
+# idle_signals: one word per kind of activity seen right now, or nothing.
+#   t3     a T3 client holds a connection to this box's T3 server
+#   agent  a T3 agent turn wrote an event in the last ten minutes
+#   ssh    an SSH session for this user is open
+idle_signals() {
+  local signal found=""
+  for signal in $IDLE_SIGNALS; do
+    case "$signal" in
+      t3)
+        [ -z "$(ss -Htn state established "( sport = :$T3_PORT )" 2>/dev/null)" ] || found="$found t3"
+        ;;
+      agent)
+        [ -z "$(find "${T3CODE_HOME:-$HOME/.t3}/userdata/logs/provider" -name '*.log' -mmin -10 2>/dev/null | head -1)" ] || found="$found agent"
+        ;;
+      ssh)
+        ! pgrep -u "$(id -u)" -x sshd >/dev/null 2>&1 || found="$found ssh"
+        ;;
+      *) die "unknown idle signal '$signal' (DEVBOX_IDLE_SIGNALS takes: t3 agent ssh)" ;;
+    esac
+  done
+  printf '%s' "${found# }"
+}
+
+cmd_idle() {
+  local dry=0
+  case "${1:-}" in
+    --install)
+      install_idle_timer
+      return 0
+      ;;
+    -n | --dry-run) dry=1 ;;
+    "") ;;
+    *)
+      echo "usage: devbox idle [--install | --dry-run]"
+      echo "settings: DEVBOX_IDLE_SECONDS ($IDLE_SECONDS), DEVBOX_IDLE_SIGNALS ($IDLE_SIGNALS), DEVBOX_BOX_ID"
+      case "$1" in -h | --help) return 0 ;; *) return 1 ;; esac
+      ;;
+  esac
+  [ "$(uname -s)" = Linux ] || die "idle runs on the Linux VM only"
+  export PATH="$HOME/.ascii/bin:$HOME/.local/bin:$PATH"
+  local seen
+  seen=$(idle_signals)
+  if [ -z "$seen" ]; then
+    log "idle: no activity; boat stops this box when its time runs out"
+    return 0
+  fi
+  if [ "$dry" -eq 1 ]; then
+    log "in use ($seen); dry run, stop time unchanged"
+    return 0
+  fi
+  have boat || die "boat is not installed"
+  local id="${DEVBOX_BOX_ID:-${BOAT_ID:-}}" out
+  [ -n "$id" ] || die "no box id; set DEVBOX_BOX_ID in $CONFIG_FILE"
+  out=$(boat_json extend "$id" --ttl "$IDLE_SECONDS") ||
+    die "in use ($seen) but boat extend failed: $(printf '%s' "$out" | jq -r '.error // .' 2>/dev/null || printf '%s' "$out")"
+  log "in use ($seen); this box now stops ${IDLE_SECONDS}s after its last activity"
+}
+
 # -------------------------------------------------------------------- doctor
 
 cmd_doctor() {
@@ -423,6 +525,8 @@ cmd_doctor() {
 
   log "tools"
   check "devbox-boot.service enabled" systemctl is-enabled devbox-boot.service
+  check "devbox-idle.timer active" systemctl is-active devbox-idle.timer
+  check "boat can extend this box (idle timer)" sh -c "PATH=\"\$HOME/.ascii/bin:\$PATH\" boat --no-update --json info '${DEVBOX_BOX_ID:-${BOAT_ID:-self}}' | jq -e '(.sandbox // .).id'"
   check "gh can read product-mono" env -u GITHUB_TOKEN GH_CONFIG_DIR="$HOME/.config/gh-devbox" gh api repos/aomi-labs/product-mono
   check "git fetches product-mono" git -C "$PRODUCT_MONO_DIR" ls-remote -q origin HEAD
   check "rustup toolchain from rust-toolchain.toml" sh -c "cd '$PRODUCT_MONO_DIR' && rustup show active-toolchain"
@@ -626,21 +730,17 @@ box_id() {
   boat_json list --all 2>/dev/null | jq -r --arg n "$1" '.sandboxes[] | select(.name == $n) | .id' | head -1
 }
 
-# box_name <feature|name|id>: a feature name maps through the slot file.
-slot_file() { echo "$HOME/.config/devbox/slots"; }
-# slots: "<name> <feature>" lines.
+# Boxes made before feature names were called devbox-1 .. devbox-6, and this
+# file on the host that made them maps each to its feature: "<name> <feature>"
+# lines. It is only read now, so those boxes still answer to their feature.
+legacy_slots() { echo "$HOME/.config/devbox/slots"; }
 box_for_feature() {
-  [ -f "$(slot_file)" ] || return 0
-  awk -v f="$1" '$2 == f {print $1}' "$(slot_file)" | head -1
+  [ -f "$(legacy_slots)" ] || return 0
+  awk -v f="$1" '$2 == f {print $1}' "$(legacy_slots)" | head -1
 }
 feature_for_box() {
-  [ -f "$(slot_file)" ] || return 0
-  awk -v b="$1" '$1 == b {print $2}' "$(slot_file)" | head -1
-}
-record_slot() { # record_slot <name> <feature>
-  mkdir -p "$HOME/.config/devbox"
-  { [ -f "$(slot_file)" ] && awk -v b="$1" '$1 != b' "$(slot_file)"; printf '%s %s\n' "$1" "$2"; } >"$(slot_file).tmp"
-  mv "$(slot_file).tmp" "$(slot_file)"
+  [ -f "$(legacy_slots)" ] || return 0
+  awk -v b="$1" '$1 == b {print $2}' "$(legacy_slots)" | head -1
 }
 
 # resolve_box <feature|name|id> -> "<id> <name>"
@@ -652,23 +752,44 @@ resolve_box() {
       name=$(boat_json list --all 2>/dev/null | jq -r --arg i "$id" '.sandboxes[] | select(.id == $i) | .name')
       ;;
     *)
-      name=$(box_for_feature "$arg")
-      [ -n "$name" ] || name=$arg
+      name=$arg
       id=$(box_id "$name")
+      if [ -z "$id" ]; then
+        name=$(box_for_feature "$arg")
+        [ -z "$name" ] || id=$(box_id "$name")
+      fi
       ;;
   esac
   [ -n "$id" ] || die "no box for '$arg' (try devbox list)"
-  [ "$name" != devbox ] || die "'devbox' is the original VM; these commands manage devbox-1 to devbox-$POOL_SIZE"
+  [ "$name" != devbox ] || die "'devbox' is the original VM; these commands leave it alone"
   printf '%s %s\n' "$id" "$name"
 }
 
-free_slot() {
-  local used n
-  used=$(boat_json list --all 2>/dev/null | jq -r '.sandboxes[] | select(.state != "deleted") | .name')
-  for n in $(seq 1 "$POOL_SIZE"); do
-    grep -qx "devbox-$n" <<<"$used" || { echo "devbox-$n"; return 0; }
+# box_state <id>
+box_state() {
+  boat_json info "$1" 2>/dev/null | jq -r '.sandbox.state // .state // "unknown"'
+}
+
+# grant_box_key <id> <name>: boxes are created with no Boat login, so the idle
+# timer could not extend its own box. This makes a key that can read and
+# update that one box and nothing else, and signs the box's boat CLI in with
+# it. The secret travels on stdin over SSH, never on argv.
+box_key_name() { echo "devbox-$1"; }
+grant_box_key() {
+  local id="$1" name="$2" out secret
+  out=$(boat_json api-key create "$(box_key_name "$name")" --sandbox "$id" --actions sandbox.read,sandbox.update --ttl never) || return 1
+  secret=$(printf '%s' "$out" | jq -r '.secret // empty' 2>/dev/null)
+  unset out
+  [ -n "$secret" ] || return 1
+  printf '%s\n' "$secret" | ssh_box "$name" "export PATH=\"\$HOME/.ascii/bin:\$PATH\"; boat --no-update login --key-stdin >/dev/null && mkdir -p \"\$HOME/.config/devbox\" && { grep -v '^DEVBOX_BOX_ID=' \"\$HOME/.config/devbox/env\" 2>/dev/null; echo 'DEVBOX_BOX_ID=$id'; } >\"\$HOME/.config/devbox/env.tmp\" && mv \"\$HOME/.config/devbox/env.tmp\" \"\$HOME/.config/devbox/env\"" || return 1
+  unset secret
+  log "$name can extend its own lifetime (key $(box_key_name "$name"), this box only)"
+}
+revoke_box_key() { # revoke_box_key <name>
+  local key
+  for key in $(boat_json api-key list 2>/dev/null | jq -r --arg n "$(box_key_name "$1")" '.apiKeys[]? | select(.name == $n) | .id'); do
+    boat_json api-key revoke "$key" >/dev/null || warn "could not revoke boat key $key"
   done
-  return 1
 }
 
 box_url() { echo "https://$1.$TS_DOMAIN:$PORTAL_PORT"; }
@@ -747,15 +868,17 @@ wait_setup() {
 cmd_list() {
   local boxes
   boxes=$(boat_json list --all 2>/dev/null) || die "boat list failed; run boat login"
-  printf '%-10s %-13s %-9s %-8s %7s %7s  %s\n' NAME ID STATE TYPE HOURS COST FEATURE
+  printf '%-24s %-13s %-9s %-8s %7s %7s  %s\n' NAME ID STATE TYPE HOURS COST FEATURE
   local id name state type usage secs dollars feature
   while IFS=$'\t' read -r id name state type; do
-    case "$name" in devbox | devbox-*) ;; *) continue ;; esac
+    [ -n "$id" ] || continue
     usage=$(boat_json usage "$id" 2>/dev/null || echo '{}')
     secs=$(printf '%s' "$usage" | jq -r '.seconds // 0')
     dollars=$(printf '%s' "$usage" | jq -r '.dollars // 0')
+    # A box is named after its feature. FEATURE is only filled for an older
+    # devbox-N box, from the slot file on the host that made it.
     feature=$(feature_for_box "$name")
-    printf '%-10s %-13s %-9s %-8s %7.1f %7.2f  %s\n' "$name" "$id" "$state" "$type" \
+    printf '%-24s %-13s %-9s %-8s %7.1f %7.2f  %s\n' "$name" "$id" "$state" "$type" \
       "$(awk -v s="$secs" 'BEGIN{print s/3600}')" "$dollars" "${feature:--}"
   done <<EOF
 $(printf '%s' "$boxes" | jq -r '.sandboxes[] | [.id, (.name // ""), .state, .type] | @tsv')
@@ -855,15 +978,22 @@ cmd_new() {
   case "$feature" in
     "" | -h | --help)
       echo "usage: devbox new <feature>"
-      echo "settings: DEVBOX_OP_TOKEN_REF, DEVBOX_TS_AUTHKEY_REF, DEVBOX_TYPE ($BOX_TYPE), DEVBOX_TTL ($BOX_TTL), DEVBOX_POOL ($POOL_SIZE)"
+      echo "settings: DEVBOX_OP_TOKEN_REF, DEVBOX_TS_AUTHKEY_REF, DEVBOX_TYPE ($BOX_TYPE), DEVBOX_TTL ($BOX_TTL), DEVBOX_IDLE_SECONDS ($IDLE_SECONDS)"
       return 0
       ;;
   esac
-  printf '%s' "$feature" | grep -Eq '^[a-z0-9][a-z0-9._-]{0,40}$' || die "feature must be a short lowercase name, like para-key"
+  # The feature is the box's name and its tailnet hostname, so it must be one DNS label.
+  printf '%s' "$feature" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$' || die "feature must be a short lowercase name of letters, digits and dashes, like para-key"
+  case "$feature" in devbox | "$GOLDEN-build") die "'$feature' is reserved; pick another feature name" ;; esac
   have boat || die "boat is not installed"
-  [ -z "$(box_for_feature "$feature")" ] || die "feature '$feature' already has box $(box_for_feature "$feature"); resume it"
-  local name
-  name=$(free_slot) || die "all $POOL_SIZE retained feature slots are taken; stopping a box preserves its slot (devbox list)"
+  # One box per feature, stopped boxes included: a second box with the same
+  # name would make resume and done ambiguous.
+  local name existing
+  existing=$(box_for_feature "$feature")
+  [ -z "$existing" ] || [ -z "$(box_id "$existing")" ] || die "feature '$feature' already has box $existing; run: devbox resume $feature"
+  name=$feature
+  existing=$(box_id "$name")
+  [ -z "$existing" ] || die "box '$name' already exists ($existing, $(box_state "$existing")); run: devbox resume $name"
 
   # Credentials: into 0600 files in a private temp dir, handed to boat with
   # --file so they never appear on argv or in boat's stored environment.
@@ -907,6 +1037,7 @@ until [ -f "\$HOME/.devbox-new/hydrated" ]; do
   sleep 5
 done
 devbox join
+devbox idle --install
 unset GITHUB_TOKEN
 export GH_CONFIG_DIR="\$HOME/.config/gh-devbox"
 # Resolve paths on the box, not on the Mac or VM that created it.
@@ -942,7 +1073,6 @@ EOF
   id=$(printf '%s' "$out" | jq -r '.sandbox.id // .id // .sandboxId // empty' 2>/dev/null | head -1)
   [ -n "$id" ] || id=$(printf '%s' "$out" | grep -oE 'bx_[a-z0-9]+' | head -1)
   [ -n "$id" ] || die "boat new printed no id: $out"
-  record_slot "$name" "$feature"
   wait_hydrated "$id"
   out=$(boat_json exec "$id" 'touch /home/user/.devbox-new/hydrated') || die "cannot release hydrated setup on $id"
   printf '%s' "$out" | jq -e '.success == true and .exitCode == 0' >/dev/null || die "hydration release command failed on $id"
@@ -951,9 +1081,10 @@ EOF
     boat ssh "$id" 'tail -40 ~/.devbox-new/setup.log' 2>/dev/null || true
     die "setup failed on $name ($id); it stays up for inspection"
   fi
+  grant_box_key "$id" "$name" || warn "$name has no boat key, so it stops ${BOX_TTL}s after each start even while in use"
   link_box "$name" || warn "T3 link skipped; link $name by hand with t3 environment link"
   echo
-  log "$name ready for '$feature'"
+  log "$name ready"
   echo "    Portal:  $(box_url "$name")"
   echo "    SSH:     ssh user@$name.$TS_DOMAIN"
   echo "    Branch:  $BRANCH_PREFIX/$feature"
@@ -1003,9 +1134,76 @@ EOF
   self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
   log "refreshing the installed devbox controller on $name"
   ssh_box "$name" 'sudo install -m0755 /dev/stdin /usr/local/bin/devbox' <"$self"
+  ssh_box "$name" 'devbox idle --install' >/dev/null || warn "could not install the idle timer on $name"
   log "restarting the stack and warming the Portal"
   ssh_box "$name" "set -e; [ ! -f \"\$HOME/.config/devbox/env\" ] || . \"\$HOME/.config/devbox/env\"; set -a; . \"\${DEVBOX_OP_TOKEN_FILE:-\$HOME/.config/devbox/op.env}\"; set +a; devbox prime vm && aomi-dev up vm --no-build --no-verify && devbox warm '$(box_url "$name")' && aomi-dev verify vm"
   log "$name ready: $(box_url "$name")"
+}
+
+# ---------------------------------------------------------------------- done
+
+# The work lives in git, so a finished box is deleted, not kept. done pushes
+# what is on the box, refuses when something could not be pushed, and only
+# then deletes the box and its disk for good.
+cmd_done() {
+  local arg="" yes=0 force=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -y | --yes) yes=1 ;;
+      --force) force=1 ;;
+      -h | --help)
+        echo "usage: devbox done <feature|name|id> [--yes] [--force]"
+        echo "Pushes the box's work with devbox handoff, then deletes the box and its disk."
+        echo "--yes skips the question. --force deletes without checking for unpushed work."
+        return 0
+        ;;
+      -*) die "unknown done option: $1" ;;
+      *) arg="$1" ;;
+    esac
+    shift
+  done
+  [ -n "$arg" ] || die "usage: devbox done <feature|name|id> [--yes] [--force]"
+  local id name state report
+  read -r id name <<EOF
+$(resolve_box "$arg")
+EOF
+  [ -n "$id" ] || exit 1
+  state=$(box_state "$id")
+  if [ "$force" -eq 1 ]; then
+    warn "--force: not checking $name for unpushed work"
+  else
+    case "$state" in
+      stopped | stopping) die "$name is $state, so its work cannot be checked; run devbox resume $name first, or pass --force to delete it unchecked" ;;
+    esac
+    log "pushing work on $name"
+    report=$(ssh_box "$name" 'devbox handoff' 2>&1) || die "devbox handoff failed on $name; nothing was deleted:
+$report"
+    if printf '%s\n' "$report" | grep -q '^ *REPORT '; then
+      printf '%s\n' "$report" | grep '^ *REPORT ' >&2
+      die "$name still holds work that is not pushed; nothing was deleted"
+    fi
+  fi
+  if [ "$yes" -ne 1 ]; then
+    [ -t 0 ] || die "deleting $name is permanent; rerun with --yes"
+    printf 'Delete %s (%s) and its disk for good? Type the box name to confirm: ' "$name" "$id"
+    local answer
+    IFS= read -r answer
+    [ "$answer" = "$name" ] || die "not deleted"
+  fi
+  # Free the tailnet name and the T3 link so the feature name can be used again.
+  case "$state" in
+    stopped | stopping) ;;
+    *) ssh_box "$name" 'sudo tailscale logout' >/dev/null 2>&1 || warn "could not sign $name out of Tailscale; remove it in the admin console" ;;
+  esac
+  if have t3; then
+    local env
+    for env in $(t3 environment list --json 2>/dev/null | jq -r --arg h "//$name.$TS_DOMAIN" '.[]? | select((.urls // []) | tostring | contains($h)) | .environmentId // empty' 2>/dev/null); do
+      t3 environment unlink "$env" >/dev/null 2>&1 || warn "could not unlink T3 environment $env"
+    done
+  fi
+  revoke_box_key "$name"
+  boat delete "$id" --yes >/dev/null || die "boat delete failed for $name ($id)"
+  log "$name deleted"
 }
 
 # ------------------------------------------------------------------------ op
@@ -1457,6 +1655,8 @@ case "${1:-}" in
   new) shift; cmd_new "$@" ;;
   stop) shift; cmd_stop "$@" ;;
   resume) shift; cmd_resume "$@" ;;
+  done) shift; cmd_done "$@" ;;
+  idle) shift; cmd_idle "$@" ;;
   join) shift; cmd_join "$@" ;;
   scrub) shift; cmd_scrub "$@" ;;
   boot) shift; cmd_boot "$@" ;;
