@@ -245,7 +245,7 @@ if [ "${EXEC_REMOTE:-0}" = 1 ]; then
   command="${@: -1}"
   # Isolate login-shell host configuration while executing the generated command.
   command="${command/#bash -lc /bash -c }"
-  HOME="$REMOTE_HOME" bash -c "$command"
+  env -u DEVBOX_OP_TOKEN_FILE -u OP_SERVICE_ACCOUNT_TOKEN HOME="$REMOTE_HOME" bash -c "$command"
   exit $?
 fi
 case "$*" in
@@ -315,7 +315,7 @@ cat >"$TMP/remote/bin/devbox" <<'EOF'
 if [ "$1" = join ]; then
   grep -q '^sudo: install ' "$REMOTE_LOG" || exit 98
   printf 'join\n' >>"$REMOTE_LOG"
-  printf 'OP_SERVICE_ACCOUNT_TOKEN=fixture\n' >"$HOME/.config/devbox/op.env"
+  printf 'OP_SERVICE_ACCOUNT_TOKEN=fixture-child-op-token\n' >"$HOME/.config/devbox/op.env"
 fi
 if [ "$1" = warm ]; then
   printf 'warm: %s\n' "$*" >>"$REMOTE_LOG"
@@ -337,6 +337,7 @@ printf 'sudo: %s\n' "$*" >>"$REMOTE_LOG"
 EOF
 cat >"$TMP/remote/bin/aomi-dev" <<'EOF'
 #!/usr/bin/env bash
+[ "${OP_SERVICE_ACCOUNT_TOKEN:-}" = fixture-child-op-token ] || exit 107
 [ "$1" != plan ] || grep -q '^aomi-install:' "$REMOTE_LOG" || exit 101
 printf '%s %s\n' "$PWD" "$*" >>"$REMOTE_LOG"
 if [ "$1" = up ]; then
@@ -407,6 +408,21 @@ expect_not "resume does not announce ready on verification failure" 'ready:' "$T
 PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" pool "$TMP/resume-ready.out" resume old-feature
 expect "resume verifies only after successful browser warm" '^verify-complete$' "$TMP/remote.log"
 expect "resume announces ready after verification" 'ready:' "$TMP/resume-ready.out"
+expect_not "resume keeps the child token off SSH argv" 'fixture-child-op-token' "$SSH_LOG"
+expect_not "resume keeps the child token out of output" 'fixture-child-op-token' "$TMP/resume-ready.out"
+mkdir -p "$TMP/remote/credentials"
+mv "$TMP/remote/.config/devbox/op.env" "$TMP/remote/credentials/op.env"
+printf 'DEVBOX_OP_TOKEN_FILE=%s\n' "$TMP/remote/credentials/op.env" >>"$TMP/remote/.config/devbox/env"
+: >"$TMP/remote.log"
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" pool "$TMP/resume-custom-token.out" resume old-feature
+expect "resume loads the box's configured token path" 'ready:' "$TMP/resume-custom-token.out"
+mv "$TMP/remote/credentials/op.env" "$TMP/remote/credentials/op.saved"
+: >"$TMP/remote.log"
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" pool "$TMP/resume-missing-token.out" resume old-feature
+expect "missing child token blocks resume" '^exit 1' "$TMP/resume-missing-token.out"
+expect_not "missing child token never announces ready" 'ready:' "$TMP/resume-missing-token.out"
+expect_not "missing child token never starts the stack" ' up vm' "$TMP/remote.log"
+mv "$TMP/remote/credentials/op.saved" "$TMP/remote/credentials/op.env"
 : >"$TMP/remote.log"
 PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_UP=1 pool "$TMP/resume-up-failed.out" resume old-feature
 expect "resume propagates stack startup failure" "^exit 95" "$TMP/resume-up-failed.out"

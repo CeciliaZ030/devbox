@@ -951,7 +951,7 @@ EOF
   log "waiting for $name.$TS_DOMAIN over SSH"
   wait_ssh "$name" 900
   log "restarting the stack and warming the Portal"
-  ssh_box "$name" "aomi-dev up vm --no-build --no-verify && devbox warm '$(box_url "$name")' && aomi-dev verify vm"
+  ssh_box "$name" "set -e; [ ! -f \"\$HOME/.config/devbox/env\" ] || . \"\$HOME/.config/devbox/env\"; set -a; . \"\${DEVBOX_OP_TOKEN_FILE:-\$HOME/.config/devbox/op.env}\"; set +a; aomi-dev up vm --no-build --no-verify && devbox warm '$(box_url "$name")' && aomi-dev verify vm"
   log "$name ready: $(box_url "$name")"
 }
 
