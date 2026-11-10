@@ -224,6 +224,13 @@ EOF
 cat >"$TMP/pool/bin/ssh" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"${SSH_LOG:?}"
+if [ "${EXEC_REMOTE:-0}" = 1 ]; then
+  command="${@: -1}"
+  # Isolate login-shell host configuration while executing the generated command.
+  command="${command/#bash -lc /bash -c }"
+  HOME="$REMOTE_HOME" bash -c "$command"
+  exit $?
+fi
 case "$*" in
   *pairing*create*) echo '{"id":"x","credential":"PAIRCODE1234"}' ;;
 esac
@@ -287,6 +294,11 @@ printf 'DEVBOX_PRODUCT_MONO_DIR=%s\nDEVBOX_FRONTEND_DIR=%s\n' "$TMP/remote/repos
 cat >"$TMP/remote/bin/devbox" <<'EOF'
 #!/usr/bin/env bash
 if [ "$1" = join ]; then printf 'OP_SERVICE_ACCOUNT_TOKEN=fixture\n' >"$HOME/.config/devbox/op.env"; fi
+if [ "$1" = warm ]; then
+  printf 'warm: %s\n' "$*" >>"$REMOTE_LOG"
+  grep -q '^up-complete$' "$REMOTE_LOG" || exit 93
+  [ "${FAIL_REMOTE_WARM:-0}" = 0 ] || exit 94
+fi
 EOF
 cat >"$TMP/remote/bin/git" <<'EOF'
 #!/usr/bin/env bash
@@ -295,6 +307,11 @@ EOF
 cat >"$TMP/remote/bin/aomi-dev" <<'EOF'
 #!/usr/bin/env bash
 printf '%s %s\n' "$PWD" "$*" >>"$REMOTE_LOG"
+if [ "$1" = up ]; then
+  sleep 0.1
+  printf 'up-complete\n' >>"$REMOTE_LOG"
+  [ "${FAIL_REMOTE_UP:-0}" = 0 ] || exit 95
+fi
 EOF
 chmod +x "$TMP/remote/bin/"*
 mkdir -p "$TMP/remote/.devbox-new"
@@ -302,10 +319,34 @@ HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" bas
 expect "generated setup checks out remote backend path" "^-C $TMP/remote/repos/backend fetch" "$TMP/remote.log"
 expect "generated setup starts stack in remote checkout" "^$TMP/remote/repos/backend up vm" "$TMP/remote.log"
 expect_not "generated setup does not use caller home" "$TMP/pool/home" "$TMP/new-setup.sh"
+: >"$TMP/remote.log"; : >"$TMP/remote/.devbox-new/setup.log"
+if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_WARM=1 bash "$TMP/new-setup.sh"; then
+  fail "new setup propagates browser warm failure"
+else pass "new setup propagates browser warm failure"; fi
+expect_not "failed new warm never marks setup complete" "=== new setup done" "$TMP/remote/.devbox-new/setup.log"
+: >"$TMP/remote.log"
+if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_UP=1 bash "$TMP/new-setup.sh"; then
+  fail "new setup propagates stack startup failure"
+else pass "new setup propagates stack startup failure"; fi
+expect_not "new does not warm before successful startup" "^warm:" "$TMP/remote.log"
+: >"$TMP/remote.log"
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_WARM=1 pool "$TMP/resume-warm-failed.out" resume old-feature
+expect "resume propagates browser warm failure" "^exit 94" "$TMP/resume-warm-failed.out"
+expect_not "resume does not announce ready on warm failure" "ready:" "$TMP/resume-warm-failed.out"
+: >"$TMP/remote.log"
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_UP=1 pool "$TMP/resume-up-failed.out" resume old-feature
+expect "resume propagates stack startup failure" "^exit 95" "$TMP/resume-up-failed.out"
+expect_not "resume does not warm after failed startup" "^warm:" "$TMP/remote.log"
+expect_not "resume does not announce ready on startup failure" "ready:" "$TMP/resume-up-failed.out"
 pool "$TMP/new-dup.out" new para-key
 expect "new refuses a feature that has a box" "already has box devbox-2" "$TMP/new-dup.out"
 pool "$TMP/new-bad.out" new "Bad Name"
 expect "new rejects a bad feature name" "feature must be a short lowercase name" "$TMP/new-bad.out"
+# A stopped feature keeps its slot; a fully retained pool cannot accept new work.
+jq '{sandboxes: [range(1; 7) | {id: ("bx_slot" + tostring), name: ("devbox-" + tostring), state: "stopped", type: "large"}]}' "$BOAT_LIST" >"$TMP/pool/full.json"
+BOAT_LIST="$TMP/pool/full.json" pool "$TMP/new-full.out" new extra-feature
+expect "six stopped features exhaust retained slots" "all 6 retained feature slots are taken" "$TMP/new-full.out"
+expect_not "capacity error does not claim stop frees a slot" "stop one" "$TMP/new-full.out"
 FAKE_SETUP_FAIL=1 pool "$TMP/new-failed.out" new failed-setup
 expect "nested setup failure is reported" "test bootstrap failure" "$TMP/new-failed.out"
 expect "nested setup failure exits non-zero" "^exit 1" "$TMP/new-failed.out"
@@ -339,7 +380,7 @@ printf '%s\n' "$*" >>"$WARM_BUILD_LOG"
 EOF
 chmod +x "$TMP/build-home/code/devbox/bin/devbox" "$TMP/build-home/bin/aomi-dev"
 HOME="$TMP/build-home" PATH="$TMP/build-home/bin:$PATH" WARM_BUILD_LOG="$TMP/build-warm.log" bash "$TMP/golden-setup.sh" || fail "golden warm build succeeds"
-expect "golden warm builds managed Rust service packages" "^cargo build -p api-server -p manager -p payment -p commit-service --bins$" "$TMP/build-warm.log"
+expect "golden warm builds managed Rust service packages" "^cargo build -p backend -p api-server -p manager -p payment -p commit-service --bins$" "$TMP/build-warm.log"
 expect "golden warm builds Portal without starting runtime" "^exec --repo frontend -- pnpm --filter portal build$" "$TMP/build-warm.log"
 if [ "$(cat "$TMP/build-home/code/product-mono/.env.dev")" = reference-only ]; then pass "golden warm restores runtime references"; else fail "golden warm restores runtime references"; fi
 if HOME="$TMP/build-home" PATH="$TMP/build-home/bin:$PATH" WARM_BUILD_LOG="$TMP/build-warm.log" FAIL_WARM_BUILD=1 bash "$TMP/golden-setup.sh"; then

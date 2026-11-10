@@ -10,7 +10,7 @@
 #   devbox list             boxes in the pool: state, size, hours and cost
 #   devbox golden [--warm]  build the credential-free snapshot new boxes start from
 #   devbox new <feature>    a box from the golden snapshot with the full stack
-#   devbox stop <feature>   snapshot a box and free its slot
+#   devbox stop <feature>   snapshot a box, retaining its feature slot
 #   devbox resume <feature> bring a stopped box back, restart the stack, warm it
 #
 # Optional settings live in ~/.config/devbox/env (plain KEY=value shell).
@@ -719,7 +719,7 @@ if [ -f "$HOME/.devbox-golden/warm" ]; then
   # Build without starting services or resolving runtime op:// references.
   mv .env.dev "$HOME/.devbox-golden/env.dev"
   trap 'mv "$HOME/.devbox-golden/env.dev" "$HOME/code/product-mono/.env.dev"' EXIT
-  aomi-dev cargo build -p api-server -p manager -p payment -p commit-service --bins
+  aomi-dev cargo build -p backend -p api-server -p manager -p payment -p commit-service --bins
   aomi-dev exec --repo frontend -- pnpm install --frozen-lockfile
   aomi-dev exec --repo frontend -- pnpm --filter portal build
   mv "$HOME/.devbox-golden/env.dev" .env.dev
@@ -769,7 +769,7 @@ cmd_new() {
   have boat || die "boat is not installed"
   [ -z "$(box_for_feature "$feature")" ] || die "feature '$feature' already has box $(box_for_feature "$feature"); resume it"
   local name
-  name=$(free_slot) || die "all $POOL_SIZE slots are taken; stop one (devbox list)"
+  name=$(free_slot) || die "all $POOL_SIZE retained feature slots are taken; stopping a box preserves its slot (devbox list)"
 
   # Credentials: into 0600 files in a private temp dir, handed to boat with
   # --file so they never appear on argv or in boat's stored environment.
@@ -818,10 +818,8 @@ for repo in "\$box_backend" "\$box_frontend"; do
 done
 cd "\$box_backend"
 aomi-dev plan --mode full --app portal --backend-target local --database shared --expose tailscale --llm env --port https=$PORTAL_PORT vm
-aomi-dev up vm &
-up=\$!
-devbox warm "$(box_url "$name")" || true
-wait "\$up"
+aomi-dev up vm
+devbox warm "$(box_url "$name")"
 echo "=== new setup done \$(date -u +%FT%TZ)"
 EOF
   log "creating $name from snapshot '$GOLDEN' ($BOX_TYPE, ttl ${BOX_TTL}s)"
@@ -888,7 +886,7 @@ EOF
   log "waiting for $name.$TS_DOMAIN over SSH"
   wait_ssh "$name" 900
   log "restarting the stack and warming the Portal"
-  ssh_box "$name" "aomi-dev up vm --no-build & up=\$!; devbox warm '$(box_url "$name")'; wait \$up"
+  ssh_box "$name" "aomi-dev up vm --no-build && devbox warm '$(box_url "$name")'"
   log "$name ready: $(box_url "$name")"
 }
 
