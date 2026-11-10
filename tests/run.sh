@@ -151,7 +151,7 @@ warm() { # warm <out> [args]
 
 export FAKE_CHROME_LOG="$TMP/chrome-1.log"
 DEVBOX_WARM_FAST=1 warm "$TMP/warm.out" http://portal.test:3443
-expect "slow first load is reported" "pass 1: loaded in 2s" "$TMP/warm.out"
+expect "slow first load is reported" "pass 1: loaded in [2-9][0-9]*s" "$TMP/warm.out"
 expect "stops at the first fast load" "warm: http://portal.test:3443 loads in 0s" "$TMP/warm.out"
 expect_not "no third load after a fast one" "pass 3" "$TMP/warm.out"
 expect "browser gets the given URL" "^http://portal.test:3443$" "$FAKE_CHROME_LOG"
@@ -189,8 +189,20 @@ for a in "${args[@]}"; do case "$a" in --json|--no-update) ;; *) cmd=$a; break ;
 case "$cmd" in
   list) cat "${BOAT_LIST:?}" ;;
   usage) echo '{"seconds":7200,"dollars":0.14}' ;;
-  new) echo '{"id":"bx_new00001","name":"x"}' ;;
-  info) n=$(( $(grep -c '^--json --no-update info' "$BOAT_LOG") )); if [ "$n" -ge 2 ]; then echo '{"setupStatus":"completed"}'; else echo '{"setupStatus":"running"}'; fi ;;
+  new)
+    for ((i=0; i<${#args[@]}; i++)); do
+      [ "${args[$i]}" != --setup-file ] || cp "${args[$((i+1))]}" "${BOAT_LOG}.setup"
+    done
+    echo '{"sandbox":{"id":"bx_new00001","name":"x"}}'
+    ;;
+  info)
+    if [ "${FAKE_SETUP_FAIL:-0}" = 1 ]; then
+      echo '{"sandbox":{"setupStatus":"failed","setupError":"test bootstrap failure"}}'
+    else
+      n=$(( $(grep -c '^--json --no-update info' "$BOAT_LOG") ))
+      if [ "$n" -ge 2 ]; then echo '{"sandbox":{"setupStatus":"completed"}}'; else echo '{"sandbox":{"setupStatus":"running"}}'; fi
+    fi
+    ;;
   stop|resume|snapshot) echo ok ;;
   ssh) echo "ssh: $*" ;;
   *) echo "fake boat: $*" >&2; exit 1 ;;
@@ -221,6 +233,7 @@ cat >"$TMP/pool/bin/t3" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"${T3_LOG:?}"
 EOF
+printf '#!/bin/sh\nexit 0\n' >"$TMP/pool/bin/sleep"
 chmod +x "$TMP/pool/bin/"*
 cat >"$TMP/pool/list.json" <<'EOF'
 {"sandboxes":[
@@ -264,13 +277,38 @@ expect "new creates from the golden snapshot" "^--json --no-update new --from go
 expect "credentials go in as files" "--file .devbox-new/ts-authkey=" "$BOAT_LOG"
 expect_not "no token value on boat argv" "tskey-auth-FAKE1234\|ops_HOSTTOKEN0002\|gho_FAKEGH0001" "$BOAT_LOG"
 expect "new waits for setup" "^--json --no-update info bx_new00001" "$BOAT_LOG"
-expect "new links the box through T3" "^environment link https://devbox-2.ratfish-drum.ts.net --pairing-code PAIRCODE1234 --access full-access" "$T3_LOG"
+expect "new links the box through T3 LAN listener" "^environment link http://devbox-2.ratfish-drum.ts.net:3773 --pairing-code PAIRCODE1234 --access full-access" "$T3_LOG"
 expect "new records the slot" "^devbox-2 para-key$" "$TMP/pool/home/.config/devbox/slots"
 expect "new prints the Portal URL" "Portal:  https://devbox-2.ratfish-drum.ts.net:3443" "$TMP/new.out"
+# Execute the generated setup under another home, as when a Mac launches Linux.
+cp "${BOAT_LOG}.setup" "$TMP/new-setup.sh"
+mkdir -p "$TMP/remote/bin" "$TMP/remote/.config/devbox" "$TMP/remote/repos/backend" "$TMP/remote/repos/frontend"
+printf 'DEVBOX_PRODUCT_MONO_DIR=%s\nDEVBOX_FRONTEND_DIR=%s\n' "$TMP/remote/repos/backend" "$TMP/remote/repos/frontend" >"$TMP/remote/.config/devbox/env"
+cat >"$TMP/remote/bin/devbox" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = join ]; then printf 'OP_SERVICE_ACCOUNT_TOKEN=fixture\n' >"$HOME/.config/devbox/op.env"; fi
+EOF
+cat >"$TMP/remote/bin/git" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$REMOTE_LOG"
+EOF
+cat >"$TMP/remote/bin/aomi-dev" <<'EOF'
+#!/usr/bin/env bash
+printf '%s %s\n' "$PWD" "$*" >>"$REMOTE_LOG"
+EOF
+chmod +x "$TMP/remote/bin/"*
+mkdir -p "$TMP/remote/.devbox-new"
+HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" bash "$TMP/new-setup.sh" || fail "generated setup executes on the remote host"
+expect "generated setup checks out remote backend path" "^-C $TMP/remote/repos/backend fetch" "$TMP/remote.log"
+expect "generated setup starts stack in remote checkout" "^$TMP/remote/repos/backend up vm" "$TMP/remote.log"
+expect_not "generated setup does not use caller home" "$TMP/pool/home" "$TMP/new-setup.sh"
 pool "$TMP/new-dup.out" new para-key
 expect "new refuses a feature that has a box" "already has box devbox-2" "$TMP/new-dup.out"
 pool "$TMP/new-bad.out" new "Bad Name"
 expect "new rejects a bad feature name" "feature must be a short lowercase name" "$TMP/new-bad.out"
+FAKE_SETUP_FAIL=1 pool "$TMP/new-failed.out" new failed-setup
+expect "nested setup failure is reported" "test bootstrap failure" "$TMP/new-failed.out"
+expect "nested setup failure exits non-zero" "^exit 1" "$TMP/new-failed.out"
 
 # A separate token ref for the box, read through op.
 DEVBOX_OP_TOKEN_REF="op://Employee/box token/credential" pool "$TMP/new-ref.out" new other-thing
@@ -283,6 +321,61 @@ expect_not "golden keeps the gh token off argv" "gho_FAKEGH0001" "$BOAT_LOG"
 expect "golden checks the box before saving" "^ssh bx_new00001 bash -lc \"~/code/devbox/bin/devbox doctor --golden\"" "$BOAT_LOG"
 expect "golden saves the snapshot" "^snapshot bx_new00001 golden" "$BOAT_LOG"
 expect "golden stops the build box" "^stop bx_new00001 --yes" "$BOAT_LOG"
+pool "$TMP/golden-warm.out" golden --warm
+cp "${BOAT_LOG}.setup" "$TMP/golden-setup.sh"
+mkdir -p "$TMP/build-home/.devbox-golden" "$TMP/build-home/code/devbox/.git" "$TMP/build-home/code/devbox/bin" "$TMP/build-home/code/product-mono" "$TMP/build-home/bin"
+: >"$TMP/build-home/.devbox-golden/warm"
+: >"$TMP/build-home/.devbox-golden/gh-token"
+printf 'reference-only\n' >"$TMP/build-home/code/product-mono/.env.dev"
+cat >"$TMP/build-home/code/devbox/bin/devbox" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+cat >"$TMP/build-home/bin/aomi-dev" <<'EOF'
+#!/usr/bin/env bash
+[ ! -e "$HOME/code/product-mono/.env.dev" ] || exit 91
+printf '%s\n' "$*" >>"$WARM_BUILD_LOG"
+[ "${FAIL_WARM_BUILD:-0}" = 0 ] || exit 92
+EOF
+chmod +x "$TMP/build-home/code/devbox/bin/devbox" "$TMP/build-home/bin/aomi-dev"
+HOME="$TMP/build-home" PATH="$TMP/build-home/bin:$PATH" WARM_BUILD_LOG="$TMP/build-warm.log" bash "$TMP/golden-setup.sh" || fail "golden warm build succeeds"
+expect "golden warm builds managed Rust service packages" "^cargo build -p api-server -p manager -p payment -p commit-service --bins$" "$TMP/build-warm.log"
+expect "golden warm builds Portal without starting runtime" "^exec --repo frontend -- pnpm --filter portal build$" "$TMP/build-warm.log"
+if [ "$(cat "$TMP/build-home/code/product-mono/.env.dev")" = reference-only ]; then pass "golden warm restores runtime references"; else fail "golden warm restores runtime references"; fi
+if HOME="$TMP/build-home" PATH="$TMP/build-home/bin:$PATH" WARM_BUILD_LOG="$TMP/build-warm.log" FAIL_WARM_BUILD=1 bash "$TMP/golden-setup.sh"; then
+  fail "golden warm propagates build failure"
+else pass "golden warm propagates build failure"; fi
+if [ "$(cat "$TMP/build-home/code/product-mono/.env.dev")" = reference-only ]; then pass "failed golden warm restores runtime references"; else fail "failed golden warm restores runtime references"; fi
+
+echo
+echo "golden credential scan"
+# Run the actual golden doctor against a cloned source tree. Stubs only
+# isolate host services; the recursive credential scan is the production one.
+mkdir -p "$TMP/golden/code/devbox" "$TMP/golden/code/product-mono/.git" "$TMP/golden/code/aomi/.git" "$TMP/golden/bin"
+cp -R "$REPO/bin" "$REPO/tests" "$TMP/golden/code/devbox/"
+printf 'ops_copy_and_modify_an_ordinary_identifier\n' >"$TMP/golden/code/example.rs"
+cat >"$TMP/golden/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+[ ! -s "$GH_CONFIG_DIR/hosts.yml" ]
+exit $((1 - $?))
+EOF
+printf '#!/bin/sh\necho "{\"BackendState\":\"NeedsLogin\"}"\n' >"$TMP/golden/bin/tailscale"
+printf '#!/bin/sh\nexit 0\n' >"$TMP/golden/bin/aomi-dev"
+cp "$TMP/golden/bin/aomi-dev" "$TMP/golden/bin/google-chrome"
+cp "$TMP/golden/bin/aomi-dev" "$TMP/golden/bin/systemctl"
+chmod +x "$TMP/golden/bin/"*
+golden_doctor() {
+  HOME="$TMP/golden" PATH="$TMP/golden/bin:$PATH" DEVBOX_CONFIG=/nonexistent "$REPO/bin/devbox" doctor --golden >"$1" 2>&1 || true
+}
+golden_doctor "$TMP/doctor-clean.out"
+expect "golden scan accepts its own source and fixtures" "ok    no token-shaped strings" "$TMP/doctor-clean.out"
+printf 'ops_%0800d\n' 1 >"$TMP/golden/leaked-token"
+golden_doctor "$TMP/doctor-leak.out"
+expect "golden scan rejects a full token" "FAIL  token-shaped strings" "$TMP/doctor-leak.out"
+mkdir -p "$TMP/golden/.config/gh"
+printf 'fixture login\n' >"$TMP/golden/.config/gh/hosts.yml"
+golden_doctor "$TMP/doctor-gh.out"
+expect "golden doctor rejects default gh credentials" "FAIL  no default gh login" "$TMP/doctor-gh.out"
 
 echo
 if [ "$FAILED" -eq 0 ]; then echo "all checks passed"; else

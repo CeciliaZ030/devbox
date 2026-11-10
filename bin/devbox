@@ -477,7 +477,8 @@ cmd_doctor_golden() {
   export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
   log "golden: nothing signed in"
   check "no 1Password token file" test ! -e "$OP_TOKEN_FILE"
-  check "no gh login" sh -c "! env -u GITHUB_TOKEN GH_CONFIG_DIR='$HOME/.config/gh-devbox' gh auth status 2>/dev/null"
+  check "no devbox gh login" sh -c "! env -u GITHUB_TOKEN -u GH_TOKEN GH_CONFIG_DIR='$HOME/.config/gh-devbox' gh auth status 2>/dev/null"
+  check "no default gh login" sh -c "! env -u GITHUB_TOKEN -u GH_TOKEN GH_CONFIG_DIR='$HOME/.config/gh' gh auth status 2>/dev/null"
   check "tailscale logged out" sh -c "[ \"\$(tailscale status --json 2>/dev/null | jq -r .BackendState)\" != Running ]"
   check "no tailscale state" test ! -s /var/lib/tailscale/tailscaled.state
   check "no T3 service" sh -c "! systemctl --user list-units --all --no-legend 't3*' 2>/dev/null | grep -q ' active '"
@@ -490,7 +491,7 @@ cmd_doctor_golden() {
   log "golden: secret scan of \$HOME"
   local hits
   hits=$(grep -rIl --exclude-dir=node_modules --exclude-dir=target --exclude-dir=.git --exclude-dir=.cargo --exclude-dir=.rustup --exclude-dir=.t3 \
-    -E 'OP_SERVICE_ACCOUNT_TOKEN=ops_|gh[pousr]_[A-Za-z0-9]{20,}|tskey-(auth|client)-' "$HOME" 2>/dev/null | head -5 || true)
+    -E '(^|[^[:alnum:]_])ops_[A-Za-z0-9_-]{100,}|gh[pousr]_[A-Za-z0-9]{20,}|tskey-(auth|client)-[A-Za-z0-9_-]{40,}' "$HOME" 2>/dev/null | head -5 || true)
   if [ -z "$hits" ]; then printf '  ok    no token-shaped strings\n'; else
     printf '  FAIL  token-shaped strings in:\n'
     printf '%s\n' "$hits" | sed 's/^/        /'
@@ -505,8 +506,9 @@ cmd_doctor_golden() {
 cmd_scrub() {
   export PATH="$HOME/.local/bin:$PATH"
   log "scrub: credentials off this box"
-  env -u GITHUB_TOKEN GH_CONFIG_DIR="$HOME/.config/gh-devbox" gh auth logout --hostname github.com >/dev/null 2>&1 || true
-  rm -rf "$HOME/.config/gh-devbox" "$HOME/.git-credentials" "$HOME/.devbox-golden" "$HOME/.devbox-new"
+  env -u GITHUB_TOKEN -u GH_TOKEN GH_CONFIG_DIR="$HOME/.config/gh-devbox" gh auth logout --hostname github.com >/dev/null 2>&1 || true
+  env -u GITHUB_TOKEN -u GH_TOKEN GH_CONFIG_DIR="$HOME/.config/gh" gh auth logout --hostname github.com >/dev/null 2>&1 || true
+  rm -rf "$HOME/.config/gh-devbox" "$HOME/.config/gh" "$HOME/.git-credentials" "$HOME/.devbox-golden" "$HOME/.devbox-new"
   rm -f "$OP_TOKEN_FILE"
   if tailscale status >/dev/null 2>&1; then sudo tailscale logout || true; fi
   sudo systemctl stop tailscaled 2>/dev/null || true
@@ -634,11 +636,11 @@ wait_setup() {
   local id="$1" budget="${2:-3600}" start status
   start=$(date +%s)
   while :; do
-    status=$(boat_json info "$id" 2>/dev/null | jq -r '.setupStatus // "pending"')
+    status=$(boat_json info "$id" 2>/dev/null | jq -r '.sandbox.setupStatus // .setupStatus // "pending"')
     case "$status" in
       completed | succeeded | done | ok) return 0 ;;
       failed | error)
-        boat_json info "$id" | jq -r '.setupError // empty' >&2
+        boat_json info "$id" | jq -r '.sandbox.setupError // .setupError // empty' >&2
         return 1
         ;;
     esac
@@ -714,9 +716,14 @@ DEVBOX_GH_TOKEN_FILE="$HOME/.devbox-golden/gh-token" "$HOME/code/devbox/bin/devb
 if [ -f "$HOME/.devbox-golden/warm" ]; then
   export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
   cd "$HOME/code/product-mono"
-  aomi-dev plan --mode full --app portal --backend-target local --database shared --expose local --llm env vm
-  aomi-dev prepare vm || true
-  aomi-dev down vm || true
+  # Build without starting services or resolving runtime op:// references.
+  mv .env.dev "$HOME/.devbox-golden/env.dev"
+  trap 'mv "$HOME/.devbox-golden/env.dev" "$HOME/code/product-mono/.env.dev"' EXIT
+  aomi-dev cargo build -p api-server -p manager -p payment -p commit-service --bins
+  aomi-dev exec --repo frontend -- pnpm install --frozen-lockfile
+  aomi-dev exec --repo frontend -- pnpm --filter portal build
+  mv "$HOME/.devbox-golden/env.dev" .env.dev
+  trap - EXIT
 fi
 "$HOME/code/devbox/bin/devbox" scrub
 echo "=== golden setup done $(date -u +%FT%TZ)"
@@ -730,7 +737,7 @@ EOF
     --file ".devbox-golden/ref=$tmp/ref" \
     $([ "$warm" -eq 1 ] && printf -- '--file .devbox-golden/warm=%s' "$tmp/warm") \
     --setup-file "$tmp/setup.sh") || die "boat new failed: $(printf '%s' "$out" | jq -r '.error // .' 2>/dev/null || printf '%s' "$out")"
-  id=$(printf '%s' "$out" | jq -r '.id // .sandboxId // empty' 2>/dev/null | head -1)
+  id=$(printf '%s' "$out" | jq -r '.sandbox.id // .id // .sandboxId // empty' 2>/dev/null | head -1)
   [ -n "$id" ] || id=$(printf '%s' "$out" | grep -oE 'bx_[a-z0-9]+' | head -1)
   [ -n "$id" ] || die "boat new printed no id: $out"
   log "build box $id; waiting for setup (this installs toolchains and clones both repositories)"
@@ -799,12 +806,17 @@ export PATH="\$HOME/.local/bin:\$HOME/.cargo/bin:\$PATH"
 devbox join
 unset GITHUB_TOKEN
 export GH_CONFIG_DIR="\$HOME/.config/gh-devbox"
-set -a; . "$OP_TOKEN_FILE"; set +a
-for repo in "$PRODUCT_MONO_DIR" "$FRONTEND_DIR"; do
+# Resolve paths on the box, not on the Mac or VM that created it.
+[ ! -f "\$HOME/.config/devbox/env" ] || . "\$HOME/.config/devbox/env"
+box_code_dir="\${DEVBOX_CODE_DIR:-\$HOME/code}"
+box_backend="\${DEVBOX_PRODUCT_MONO_DIR:-\$box_code_dir/product-mono}"
+box_frontend="\${DEVBOX_FRONTEND_DIR:-\$box_code_dir/aomi}"
+set -a; . "\${DEVBOX_OP_TOKEN_FILE:-\$HOME/.config/devbox/op.env}"; set +a
+for repo in "\$box_backend" "\$box_frontend"; do
   git -C "\$repo" fetch -q origin main
   git -C "\$repo" checkout -q -B "$BRANCH_PREFIX/$feature" origin/main
 done
-cd "$PRODUCT_MONO_DIR"
+cd "\$box_backend"
 aomi-dev plan --mode full --app portal --backend-target local --database shared --expose tailscale --llm env --port https=$PORTAL_PORT vm
 aomi-dev up vm &
 up=\$!
@@ -821,7 +833,7 @@ EOF
     --file ".devbox-new/name=$tmp/name" \
     --file ".devbox-new/feature=$tmp/feature" \
     --setup-file "$tmp/setup.sh") || die "boat new failed: $(printf '%s' "$out" | jq -r '.error // .' 2>/dev/null || printf '%s' "$out")"
-  id=$(printf '%s' "$out" | jq -r '.id // .sandboxId // empty' 2>/dev/null | head -1)
+  id=$(printf '%s' "$out" | jq -r '.sandbox.id // .id // .sandboxId // empty' 2>/dev/null | head -1)
   [ -n "$id" ] || id=$(printf '%s' "$out" | grep -oE 'bx_[a-z0-9]+' | head -1)
   [ -n "$id" ] || die "boat new printed no id: $out"
   record_slot "$name" "$feature"
@@ -846,7 +858,7 @@ link_box() {
   local name="$1" code
   code=$(ssh_box "$name" 't3 auth pairing create --ttl 5m --json' 2>/dev/null | jq -r '.credential // .token // empty' | head -1)
   [ -n "$code" ] || return 1
-  t3 environment link "https://$name.$TS_DOMAIN" --pairing-code "$code" --access full-access >/dev/null 2>&1 || return 1
+  t3 environment link "http://$name.$TS_DOMAIN:3773" --pairing-code "$code" --access full-access >/dev/null 2>&1 || return 1
   log "T3: $name linked as an environment"
 }
 
