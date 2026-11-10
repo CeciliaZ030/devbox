@@ -15,7 +15,7 @@ devbox turns a fresh boat.dev VM into Cecilia's Rust build host and hands work b
 | `devbox new <feature>` | Mac or VM | Picks a free slot `devbox-N`, creates it from `golden` with the credentials as 0600 files, and waits while the box joins the tailnet, checks out `cecilia/claude/<feature>` in both repos, starts the full stack on `:3443` and warms it. Then links the box as a T3 environment here. |
 | `devbox stop <feature>` | Mac or VM | Stops the stack and snapshots the box (14 days), retaining its feature slot for resume. |
 | `devbox resume <feature>` | Mac or VM | Resumes the box, restarts the stack without rebuilding, warms the Portal. |
-| `devbox join` | VM, setup | On a new box: installs the token file, signs in to GitHub and Tailscale as `devbox-N`, starts T3 with tailnet access, deletes the credential files. `devbox new` runs it. |
+| `devbox join` | VM, setup | On a new box: installs the token file, signs in to GitHub and Tailscale as `devbox-N`, authenticates Codex from Aomi Dev, starts T3 with tailnet access, deletes the input credential files. `devbox new` runs it. |
 | `devbox scrub` | VM | Removes every credential before a golden snapshot. `devbox golden` runs it. |
 | `devbox doctor --golden` | VM | Checks that nothing is signed in and no token-shaped string sits in `$HOME`. |
 | `devbox boot <user>` | VM, systemd | Restores what a boat resume drops. The `devbox-boot` unit runs it. |
