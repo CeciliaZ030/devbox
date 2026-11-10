@@ -180,6 +180,11 @@ echo "pool"
 # Fake boat, op, gh, ssh and t3. boat records every argv line to BOAT_LOG and
 # answers from canned JSON. The fake box's setup completes on the second poll.
 mkdir -p "$TMP/pool/bin" "$TMP/pool/home/.config/devbox"
+cat >"$TMP/pool/bin/cat" <<'EOF'
+#!/usr/bin/env bash
+if [ "${FAIL_SETUP_CAT:-0}" = 1 ] && [ "$#" = 0 ]; then exit 25; fi
+exec /bin/cat "$@"
+EOF
 cat >"$TMP/pool/bin/boat" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"${BOAT_LOG:?}"
@@ -541,6 +546,9 @@ if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credent
 TMPDIR="$TMP/private-credential-temps" FAKE_CREATE_FAIL=1 pool "$TMP/new-create-error.out" new failed-create
 expect "new create failure exits non-zero" '^exit 1' "$TMP/new-create-error.out"
 if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "failed new create removes its private credential temp"; else fail "failed new create removes its private credential temp"; fi
+TMPDIR="$TMP/private-credential-temps" FAIL_SETUP_CAT=1 pool "$TMP/new-unhandled-error.out" new unhandled-error
+expect "unhandled new command failure exits non-zero" '^exit 25' "$TMP/new-unhandled-error.out"
+if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "unhandled new error cleans temp after local scope unwinds"; else fail "unhandled new error cleans temp after local scope unwinds"; fi
 FAKE_HYDRATION_ERROR=1 pool "$TMP/new-hydration-error.out" new failed-hydration
 expect "new rejects hydration failure" '^exit 1' "$TMP/new-hydration-error.out"
 expect_not "new never releases a box whose hydration failed" '^--json --no-update exec ' "$BOAT_LOG"
@@ -573,6 +581,9 @@ expect "golden stops the build box" "^stop bx_new00001 --yes" "$BOAT_LOG"
 TMPDIR="$TMP/private-credential-temps" FAKE_CREATE_FAIL=1 pool "$TMP/golden-create-error.out" golden
 expect "golden create failure exits non-zero" '^exit 1' "$TMP/golden-create-error.out"
 if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "failed golden removes its private credential temp"; else fail "failed golden removes its private credential temp"; fi
+TMPDIR="$TMP/private-credential-temps" FAIL_SETUP_CAT=1 pool "$TMP/golden-unhandled-error.out" golden
+expect "unhandled golden command failure exits non-zero" '^exit 25' "$TMP/golden-unhandled-error.out"
+if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "unhandled golden error cleans temp after local scope unwinds"; else fail "unhandled golden error cleans temp after local scope unwinds"; fi
 pool "$TMP/golden-warm.out" golden --warm
 cp "${BOAT_LOG}.setup" "$TMP/golden-setup.sh"
 mkdir -p "$TMP/build-home/.devbox-golden" "$TMP/build-home/code/devbox/.git" "$TMP/build-home/code/devbox/bin" "$TMP/build-home/code/product-mono" "$TMP/build-home/bin"

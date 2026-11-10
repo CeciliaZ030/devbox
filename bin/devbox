@@ -783,9 +783,10 @@ cmd_golden() {
   local token
   token=$(env -u GITHUB_TOKEN GH_CONFIG_DIR="${GH_CONFIG_DIR:-$HOME/.config/gh-devbox}" gh auth token 2>/dev/null || gh auth token 2>/dev/null || true)
   [ -n "$token" ] || die "gh has no token; run gh auth login"
-  local tmp
+  local tmp cleanup
   tmp=$(mktemp -d)
-  trap 'rm -rf "$tmp"; trap - RETURN EXIT' RETURN EXIT
+  printf -v cleanup 'rm -rf -- %q; trap - RETURN EXIT' "$tmp"
+  trap "$cleanup" RETURN EXIT
   (umask 077 && printf '%s\n' "$token" >"$tmp/gh-token")
   unset token
   cat >"$tmp/setup.sh" <<'EOF'
@@ -866,9 +867,10 @@ cmd_new() {
 
   # Credentials: into 0600 files in a private temp dir, handed to boat with
   # --file so they never appear on argv or in boat's stored environment.
-  local tmp
+  local tmp cleanup
   tmp=$(mktemp -d)
-  trap 'rm -rf "$tmp"; trap - RETURN EXIT' RETURN EXIT
+  printf -v cleanup 'rm -rf -- %q; trap - RETURN EXIT' "$tmp"
+  trap "$cleanup" RETURN EXIT
   log "$name for '$feature': reading credentials"
   if [ -n "$OP_TOKEN_REF" ]; then
     (umask 077 && printf 'OP_SERVICE_ACCOUNT_TOKEN=%s\n' "$(op read "$OP_TOKEN_REF")" >"$tmp/op.env")
