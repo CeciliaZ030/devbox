@@ -310,6 +310,9 @@ case "$*" in
     cat >"${SSH_LOG}.stdin"
     [ "${FAKE_KEY_INSTALL_FAIL:-0}" = 0 ] || exit 30
     ;;
+  *aomi-dev*status*origins.portal*)
+    [ "${FAKE_PORTAL+set}" = set ] && printf '%s\n' "$FAKE_PORTAL" || echo 'http://localhost:8078'
+    ;;
   *devbox*handoff*)
     [ "${FAKE_HANDOFF_FAIL:-0}" = 0 ] || { echo 'handoff exploded'; exit 31; }
     printf '%s\n' "${FAKE_HANDOFF:-==> scanning /home/user/code}"
@@ -410,7 +413,16 @@ expect "new reports hydration progress" 'hydration: hydrating (27%)' "$TMP/new.o
 expect "new releases child only after successful hydration" '^--json --no-update exec bx_new00001 touch /home/user/.devbox-new/hydrated$' "$BOAT_LOG"
 expect "new links the box through T3 LAN listener" "^environment link http://para-key.ratfish-drum.ts.net:3773 --pairing-code PAIRCODE1234 --access full-access" "$T3_LOG"
 expect_not "new writes no slot" "para-key" "$TMP/pool/home/.config/devbox/slots"
-expect "new prints the Portal URL" "Portal:  https://para-key.ratfish-drum.ts.net:3443" "$TMP/new.out"
+expect "new points at devbox open and the fixed local address" "Portal:  devbox open para-key, then http://localhost:8078" "$TMP/new.out"
+expect "new keeps the Portal on the box's loopback at the fixed port" 'aomi-dev plan .*--expose local --port portal_edge=8078 --llm env vm$' "${BOAT_LOG}.setup"
+expect "new warms the fixed local address" '^devbox warm "http://localhost:8078"$' "${BOAT_LOG}.setup"
+DEVBOX_EXPOSE=tailscale pool "$TMP/new-tailnet.out" new tailnet-box
+expect "tailscale exposure still publishes the box address" "Portal:  https://tailnet-box.ratfish-drum.ts.net:3443" "$TMP/new-tailnet.out"
+expect "tailscale exposure plans the HTTPS port" 'aomi-dev plan .*--expose tailscale --port https=3443 --llm env vm$' "${BOAT_LOG}.setup"
+DEVBOX_EXPOSE=wide pool "$TMP/new-badexpose.out" new bad-expose
+expect "an unknown exposure is rejected" "DEVBOX_EXPOSE must be local or tailscale" "$TMP/new-badexpose.out"
+expect_not "an unknown exposure creates nothing" '^--json --no-update new ' "$BOAT_LOG"
+TMPDIR="$TMP/private-credential-temps" pool "$TMP/new.out" new para-key
 expect "generated setup installs the idle timer after joining" '^devbox idle --install$' "${BOAT_LOG}.setup"
 FAKE_KEY_FAIL=1 pool "$TMP/new-nokey.out" new no-key
 expect "a box without a key is still ready, with a warning" "no-key has no boat key" "$TMP/new-nokey.out"
@@ -612,6 +624,16 @@ FAKE_RELEASE_FAIL=1 pool "$TMP/new-release-error.out" new failed-release
 expect "new validates marker command exit status" 'hydration release command failed' "$TMP/new-release-error.out"
 expect "failed marker release blocks readiness" '^exit 1' "$TMP/new-release-error.out"
 expect_not "failed marker release never announces ready" 'ready for' "$TMP/new-release-error.out"
+
+# open: forward the fixed local Portal port, or just print a tailnet address.
+pool "$TMP/open.out" open scratch
+expect "open forwards the box's Portal port to this machine" '^-N -o ExitOnForwardFailure=yes .*-L 127.0.0.1:8078:127.0.0.1:8078 user@scratch.ratfish-drum.ts.net$' "$SSH_LOG"
+expect "open prints the fixed local address" 'scratch Portal: http://localhost:8078' "$TMP/open.out"
+FAKE_PORTAL=https://devbox-1.ratfish-drum.ts.net:3443 pool "$TMP/open-tailnet.out" open old-feature
+expect "open prints a tailnet Portal as is" 'Portal:  https://devbox-1.ratfish-drum.ts.net:3443' "$TMP/open-tailnet.out"
+expect_not "a tailnet Portal is not forwarded" '^-N ' "$SSH_LOG"
+FAKE_PORTAL= pool "$TMP/open-noplan.out" open scratch
+expect "open explains a box with no Portal plan" 'has no saved Portal plan' "$TMP/open-noplan.out"
 
 # done: push, check, ask, then delete.
 pool "$TMP/done.out" done scratch --yes
