@@ -433,6 +433,7 @@ expect "an unknown exposure is rejected" "DEVBOX_EXPOSE must be local or tailsca
 expect_not "an unknown exposure creates nothing" '^--json --no-update new ' "$BOAT_LOG"
 TMPDIR="$TMP/private-credential-temps" pool "$TMP/new.out" new para-key
 expect "generated setup installs the idle timer after joining" '^devbox idle --install$' "${BOAT_LOG}.setup"
+expect "generated setup repairs the golden devbox checkout's remote" 'remote set-url origin https://github.com/CeciliaZ030/devbox$' "${BOAT_LOG}.setup"
 FAKE_KEY_FAIL=1 pool "$TMP/new-nokey.out" new no-key
 expect "a box without a key is still ready, with a warning" "no-key has no boat key" "$TMP/new-nokey.out"
 expect "a box without a key still reports ready" "no-key ready" "$TMP/new-nokey.out"
@@ -654,6 +655,7 @@ expect "done revokes the box's key" '^--json --no-update api-key revoke key_scra
 expect_not "done leaves other keys alone" 'revoke key_phone001' "$BOAT_LOG"
 expect "done deletes the box" '^delete bx_other0000 --yes$' "$BOAT_LOG"
 expect "done reports the deletion" 'scratch deleted' "$TMP/done.out"
+expect "done says the tailnet name is still held" "Tailscale still lists 'scratch'" "$TMP/done.out"
 FAKE_HANDOFF='  REPORT  /home/user/code/aomi: detached HEAD, 0 changed, 1 unpushed' pool "$TMP/done-unpushed.out" done scratch --yes
 expect "done refuses while work is unpushed" 'still holds work that is not pushed' "$TMP/done-unpushed.out"
 expect "done shows what is unpushed" 'detached HEAD, 0 changed, 1 unpushed' "$TMP/done-unpushed.out"
@@ -926,6 +928,14 @@ seed_join
 if FAIL_HOST_KEYS=1 join_box join >"$TMP/join-hostkey-failed.out" 2>&1; then fail "host-key generation failure blocks join"; else pass "host-key generation failure blocks join"; fi
 expect_not "failed host-key generation does not persist inherited keys" 'restart devbox-boot.service' "$JOIN_SYSTEM_LOG"
 if [ ! -e "$TMP/join/home/.config/devbox/ssh-identity-ready" ]; then pass "failed host-key generation does not mark identity ready"; else fail "failed host-key generation does not mark identity ready"; fi
+seed_join
+cat >"$TMP/join/bin/tailscale" <<'EOF'
+#!/bin/sh
+[ "$1" = status ] && echo '{"Self":{"DNSName":"devbox-3-1.ratfish-drum.ts.net."}}'
+exit 0
+EOF
+if join_box join >"$TMP/join-name-taken.out" 2>&1; then fail "a taken tailnet name blocks join"; else pass "a taken tailnet name blocks join"; fi
+expect "a taken tailnet name says what to remove" "joined the tailnet as devbox-3-1.ratfish-drum.ts.net, not devbox-3.ratfish-drum.ts.net" "$TMP/join-name-taken.out"
 
 echo
 python3 "$REPO/tests/prime.py" || FAILED=1
