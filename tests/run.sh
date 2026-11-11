@@ -179,12 +179,8 @@ echo
 echo "pool"
 # Fake boat, op, gh, ssh and t3. boat records every argv line to BOAT_LOG and
 # answers from canned JSON. The fake box's setup completes on the second poll.
+# DEVBOX_POLL_SCALE=0 makes devbox's own waits between polls instant.
 mkdir -p "$TMP/pool/bin" "$TMP/pool/home/.config/devbox"
-cat >"$TMP/pool/bin/cat" <<'EOF'
-#!/usr/bin/env bash
-if [ "${FAIL_SETUP_CAT:-0}" = 1 ] && [ "$#" = 0 ]; then exit 25; fi
-exec /bin/cat "$@"
-EOF
 cat >"$TMP/pool/bin/boat" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"${BOAT_LOG:?}"
@@ -202,6 +198,8 @@ case "$cmd" in
   usage) echo '{"seconds":7200,"dollars":0.14}' ;;
   new)
     if [ "${FAKE_CREATE_FAIL:-0}" = 1 ]; then echo '{"error":"fixture create rejected"}'; exit 24; fi
+    # Interrupt devbox while it holds its credential temp dir, then linger.
+    if [ "${FAKE_CREATE_INTERRUPT:-0}" = 1 ]; then kill -TERM "$PPID"; exec /bin/sleep 5; fi
     for ((i=0; i<${#args[@]}; i++)); do
       [ "${args[$i]}" != --setup-file ] || cp "${args[$((i+1))]}" "${BOAT_LOG}.setup"
       case "${args[$i]}" in .devbox-new/devbox=*) cp "${args[$i]#*=}" "${BOAT_LOG}.devbox" ;; esac
@@ -339,7 +337,6 @@ cat >"$TMP/pool/bin/pgrep" <<'EOF'
 #!/usr/bin/env bash
 [ "${FAKE_SSH:-0}" = 1 ]
 EOF
-printf '#!/bin/sh\nexit 0\n' >"$TMP/pool/bin/sleep"
 chmod +x "$TMP/pool/bin/"*
 cat >"$TMP/pool/list.json" <<'EOF'
 {"sandboxes":[
@@ -358,7 +355,7 @@ pool() { # pool <out> <args...>
   : >"$BOAT_LOG"; : >"$SSH_LOG"; : >"$T3_LOG"
   rm -f "${BOAT_LOG}.hydrated"
   HOME="$TMP/pool/home" PATH="$TMP/pool/bin:$PATH" DEVBOX_CONFIG=/nonexistent DEVBOX_OP_TOKEN_FILE="$TMP/pool/home/.config/devbox/op.env" \
-    "$REPO/bin/devbox" "$@" >"$out" 2>&1 || echo "exit $?" >>"$out"
+    DEVBOX_POLL_SCALE=0 "$REPO/bin/devbox" "$@" >"$out" 2>&1 || echo "exit $?" >>"$out"
 }
 
 pool "$TMP/list.out" list
@@ -414,8 +411,11 @@ expect_not "the box key is absent from SSH argv" 'boat_FAKESECRET0001' "$SSH_LOG
 expect_not "the box key is absent from output" 'boat_FAKESECRET0001' "$TMP/new.out"
 expect "credentials go in as files" "--file .devbox-new/ts-authkey=" "$BOAT_LOG"
 expect "the creating host's public SSH key goes in as a file" "--file .devbox-new/controller.pub=" "$BOAT_LOG"
-expect "new injects the controller tool into an older image" "--file .devbox-new/devbox=$REPO/bin/devbox" "$BOAT_LOG"
-if cmp -s "$REPO/bin/devbox" "${BOAT_LOG}.devbox"; then pass "injected tool matches the running controller"; else fail "injected tool matches the running controller"; fi
+expect "new injects the controller tool into an older image" "--file .devbox-new/devbox=" "$BOAT_LOG"
+if [ "$(DEVBOX_CONFIG=/nonexistent "${BOAT_LOG}.devbox" --help 2>/dev/null | head -1)" = "$(DEVBOX_CONFIG=/nonexistent "$REPO/bin/devbox" --help | head -1)" ]; then
+  pass "injected tool is one file that runs by itself"
+else fail "injected tool is one file that runs by itself"; fi
+expect_not "injected tool does not import from the checkout" "$REPO/src" "${BOAT_LOG}.devbox"
 expect_not "no token value on boat argv" "tskey-auth-FAKE1234\|ops_HOSTTOKEN0002\|gho_FAKEGH0001" "$BOAT_LOG"
 expect "new waits for setup" "^--json --no-update info bx_new00001" "$BOAT_LOG"
 expect "new reports hydration progress" 'hydration: hydrating (27%)' "$TMP/new.out"
@@ -469,7 +469,7 @@ cat >"$TMP/remote/bin/sudo" <<'EOF'
 printf 'sudo: %s\n' "$*" >>"$REMOTE_LOG"
 if [ "$*" = 'install -m0755 /dev/stdin /usr/local/bin/devbox' ]; then
   cat >"$HOME/refreshed-devbox"
-  grep -q '^cmd_prime()' "$HOME/refreshed-devbox" || exit 112
+  grep -q 'devbox prime' "$HOME/refreshed-devbox" || exit 112
   printf 'controller-refreshed\n' >>"$REMOTE_LOG"
   exit 0
 fi
@@ -624,9 +624,9 @@ if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credent
 TMPDIR="$TMP/private-credential-temps" FAKE_CREATE_FAIL=1 pool "$TMP/new-create-error.out" new failed-create
 expect "new create failure exits non-zero" '^exit 1' "$TMP/new-create-error.out"
 if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "failed new create removes its private credential temp"; else fail "failed new create removes its private credential temp"; fi
-TMPDIR="$TMP/private-credential-temps" FAIL_SETUP_CAT=1 pool "$TMP/new-unhandled-error.out" new unhandled-error
-expect "unhandled new command failure exits non-zero" '^exit 25' "$TMP/new-unhandled-error.out"
-if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "unhandled new error cleans temp after local scope unwinds"; else fail "unhandled new error cleans temp after local scope unwinds"; fi
+TMPDIR="$TMP/private-credential-temps" FAKE_CREATE_INTERRUPT=1 pool "$TMP/new-interrupted.out" new interrupted
+expect "an interrupted new exits with the signal's status" '^exit 143' "$TMP/new-interrupted.out"
+if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "an interrupted new removes its private credential temp"; else fail "an interrupted new removes its private credential temp"; fi
 FAKE_HYDRATION_ERROR=1 pool "$TMP/new-hydration-error.out" new failed-hydration
 expect "new rejects hydration failure" '^exit 1' "$TMP/new-hydration-error.out"
 expect_not "new never releases a box whose hydration failed" '^--json --no-update exec ' "$BOAT_LOG"
@@ -735,9 +735,9 @@ expect "golden stops the build box" "^stop bx_new00001 --yes" "$BOAT_LOG"
 TMPDIR="$TMP/private-credential-temps" FAKE_CREATE_FAIL=1 pool "$TMP/golden-create-error.out" golden
 expect "golden create failure exits non-zero" '^exit 1' "$TMP/golden-create-error.out"
 if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "failed golden removes its private credential temp"; else fail "failed golden removes its private credential temp"; fi
-TMPDIR="$TMP/private-credential-temps" FAIL_SETUP_CAT=1 pool "$TMP/golden-unhandled-error.out" golden
-expect "unhandled golden command failure exits non-zero" '^exit 25' "$TMP/golden-unhandled-error.out"
-if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "unhandled golden error cleans temp after local scope unwinds"; else fail "unhandled golden error cleans temp after local scope unwinds"; fi
+TMPDIR="$TMP/private-credential-temps" FAKE_CREATE_INTERRUPT=1 pool "$TMP/golden-interrupted.out" golden
+expect "an interrupted golden exits with the signal's status" '^exit 143' "$TMP/golden-interrupted.out"
+if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "an interrupted golden removes its private credential temp"; else fail "an interrupted golden removes its private credential temp"; fi
 pool "$TMP/golden-warm.out" golden --warm
 cp "${BOAT_LOG}.setup" "$TMP/golden-setup.sh"
 mkdir -p "$TMP/build-home/.devbox-golden" "$TMP/build-home/code/devbox/.git" "$TMP/build-home/code/devbox/bin" "$TMP/build-home/code/product-mono" "$TMP/build-home/bin"
@@ -769,7 +769,7 @@ echo "golden credential scan"
 # Run the actual golden doctor against a cloned source tree. Stubs only
 # isolate host services; the recursive credential scan is the production one.
 mkdir -p "$TMP/golden/code/devbox" "$TMP/golden/code/product-mono/.git" "$TMP/golden/code/aomi/.git" "$TMP/golden/bin"
-cp -R "$REPO/bin" "$REPO/tests" "$TMP/golden/code/devbox/"
+cp -R "$REPO/bin" "$REPO/src" "$REPO/tests" "$TMP/golden/code/devbox/"
 printf 'ops_copy_and_modify_an_ordinary_identifier\n' >"$TMP/golden/code/example.rs"
 cat >"$TMP/golden/bin/gh" <<'EOF'
 #!/usr/bin/env bash

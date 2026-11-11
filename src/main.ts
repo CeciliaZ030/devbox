@@ -1,0 +1,96 @@
+import { boot } from "./commands/boot";
+import { bootstrap } from "./commands/bootstrap";
+import { doctor } from "./commands/doctor";
+import { golden } from "./commands/golden";
+import { handoff } from "./commands/handoff";
+import { idle } from "./commands/idle";
+import { join } from "./commands/join";
+import { done, open, resume, stop } from "./commands/lifecycle";
+import { list } from "./commands/list";
+import { create } from "./commands/new";
+import { op } from "./commands/op";
+import { prime } from "./commands/prime";
+import { scrub } from "./commands/scrub";
+import { skills } from "./commands/skills";
+import { warm } from "./commands/warm";
+import { loadConfig, type Config } from "./core/config";
+import { die, Exit, Fail } from "./core/errors";
+import { removeTemps } from "./core/files";
+import { fail, say } from "./core/out";
+import { killLive } from "./core/proc";
+
+const USAGE = `devbox: set up the boat.dev Rust build host and hand work between hosts.
+
+  devbox bootstrap        run on the VM; installs and configures everything
+  devbox doctor           run on the VM; checks what bootstrap set up
+  devbox handoff [-n]     run on any host; commits WIP and pushes worktrees
+  devbox op <args>        run on the VM; the 1Password CLI with the VM token
+  devbox skills [-n]      Mac: push every agent skill to the VM; VM: relink
+  devbox warm [url]       run on the VM; loads the Portal until Vite is warm
+  devbox prime [workspace] warm the saved Vite frontend alone before startup
+  devbox list             every box: state, size, hours and cost
+  devbox golden [--warm]  build the credential-free snapshot new boxes start from
+  devbox new <feature>    a box named after the feature, with the full stack
+  devbox stop <feature>   snapshot a box; boat keeps its disk 14 days
+  devbox resume <feature> bring a stopped box back, restart the stack, warm it
+  devbox open <feature>   bring a box's Portal to http://localhost here
+  devbox done <feature>   push the box's work, then delete the box
+  devbox idle [--install] run on the VM; keeps the box on while it is in use
+
+Optional settings live in ~/.config/devbox/env (plain KEY=value lines).
+Runs on Bun, on the Mac and on every box.`;
+
+type Command = (cfg: Config, args: string[]) => Promise<void> | void;
+
+/** Every command, the documented ones first, then the ones devbox runs on a box by itself. */
+const COMMANDS: Record<string, Command> = {
+  bootstrap,
+  doctor,
+  handoff,
+  op,
+  skills,
+  warm,
+  prime,
+  list: (cfg) => list(cfg),
+  golden,
+  new: create,
+  stop,
+  resume,
+  open,
+  done,
+  idle,
+  join: (cfg) => join(cfg),
+  scrub: (cfg) => scrub(cfg),
+  boot: (_cfg, args) => boot(args),
+};
+
+/** Run one devbox command and return the status to exit with. */
+export async function main(argv: string[]): Promise<number> {
+  const [name = "", ...args] = argv;
+  // A signal ends devbox at once, but never with a credential temp dir left behind.
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+    process.on(signal, () => {
+      killLive(signal);
+      removeTemps();
+      process.exit(signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : 129);
+    });
+  }
+  try {
+    if (["", "-h", "--help", "help"].includes(name)) {
+      say(USAGE);
+      return 0;
+    }
+    const command = (Object.hasOwn(COMMANDS, name) ? COMMANDS[name] : undefined) ?? die(`unknown command: ${name} (try devbox --help)`);
+    await command(loadConfig(), args);
+    return 0;
+  } catch (error) {
+    if (error instanceof Exit) return error.code;
+    if (error instanceof Fail) {
+      fail(error.message);
+      return error.code;
+    }
+    throw error;
+  } finally {
+    removeTemps();
+  }
+}

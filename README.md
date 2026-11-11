@@ -72,3 +72,14 @@ Agents push at the end of each turn on `cecilia/<provider>/<work>` branches. `de
 ## Settings
 
 Overrides go in `~/.config/devbox/env`: `DEVBOX_CODE_DIR`, `DEVBOX_PRODUCT_MONO_DIR`, `DEVBOX_PRODUCT_MONO_URL`, `DEVBOX_TS_HOSTNAME`, `DEVBOX_OP_TOKEN_FILE`, `DEVBOX_OP_VAULT`, `DEVBOX_ROOTS`, `DEVBOX_PORTAL_PORT`, `DEVBOX_WARM_BROWSER`, `DEVBOX_WARM_BUDGET`, `DEVBOX_WARM_FAST`, `DEVBOX_IDLE_SECONDS`, `DEVBOX_IDLE_SIGNALS`, `DEVBOX_BOX_ID`, `DEVBOX_EXPOSE`, `DEVBOX_LOCAL_PORT`, `DEVBOX_TS_DOMAIN`, `DEVBOX_TYPE`, `DEVBOX_TTL`, `DEVBOX_GOLDEN`, `DEVBOX_GOLDEN_REF`, `DEVBOX_OP_TOKEN_REF`, `DEVBOX_TS_AUTHKEY_REF`, `DEVBOX_BRANCH_PREFIX`, `DEVBOX_FRONTEND_URL`, `DEVBOX_FRONTEND_DIR`.
+
+`~/.config/devbox/env` is read, not executed: `KEY=value` lines, `export`, quotes, `$VAR`, and `. other-file` to include another file. Any other line is ignored with a warning.
+
+## Code
+
+devbox is TypeScript on [Bun](https://bun.sh) with no runtime dependencies. Every boat image ships Bun; on the Mac install it once (`curl -fsSL https://bun.sh/install | bash`).
+
+- **Run.** `bin/devbox` runs `src/` straight from a checkout; there is no build step for local use.
+- **One file on a box.** `devbox new`, `resume`, `skills` and `bootstrap` build a single-file copy of the tool and install that on the other host, so a box never needs this repository to run `devbox`. `bun run build` writes the same file to `dist/devbox`.
+- **Layout.** `src/main.ts` maps each command to a file in `src/commands/`. `src/boat.ts` is every call to the boat CLI, `src/box.ts` is finding and reaching a box, and `src/core/` holds settings, the process runner, temp dirs and output. The scripts that run on a box (`new-setup.sh`, `golden-setup.sh`, `prime.py`) are real files in `src/assets/` and are bundled as text.
+- **Checks.** `bun run typecheck`, `bun test tests/unit`, and `bash tests/run.sh` on Linux. `tests/run.sh` runs the real CLI against fake `boat`, `ssh`, `op`, `gh` and `t3` commands on `PATH`.
