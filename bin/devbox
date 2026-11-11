@@ -694,6 +694,12 @@ cmd_join() {
   sudo systemctl start tailscaled
   sudo tailscale up --auth-key "file:$dir/ts-authkey" --hostname="$name" --operator="$(id -un)" --accept-dns
   sudo tailscale set --hostname="$name" --operator="$(id -un)"
+  # Tailscale appends -1 when an old machine still holds the name, and every
+  # devbox command reaches the box as <name>.<tailnet>. Fail here, clearly.
+  local dns
+  dns=$(tailscale status --json 2>/dev/null | jq -r '.Self.DNSName // empty' 2>/dev/null | sed 's/\.$//' || true)
+  [ -z "$dns" ] || [ "$dns" = "$name.$TS_DOMAIN" ] ||
+    die "this box joined the tailnet as $dns, not $name.$TS_DOMAIN; remove the old '$name' machine in the Tailscale admin console, then run devbox join again"
 
   log "join: Codex agent authentication"
   have codex || die "codex is not installed; install Codex CLI before joining"
@@ -961,6 +967,8 @@ mkdir -p "$HOME/code"
 if [ ! -d "$HOME/code/devbox/.git" ]; then
   GIT_ASKPASS="$HOME/.devbox-golden/askpass" GIT_TERMINAL_PROMPT=0 git clone --branch "$(cat "$HOME/.devbox-golden/ref")" https://x-access-token@github.com/CeciliaZ030/devbox "$HOME/code/devbox"
 fi
+# Keep the lent token's user out of the saved remote; boxes sign in with gh.
+git -C "$HOME/code/devbox" remote set-url origin https://github.com/CeciliaZ030/devbox 2>/dev/null || true
 DEVBOX_GH_TOKEN_FILE="$HOME/.devbox-golden/gh-token" "$HOME/code/devbox/bin/devbox" bootstrap --golden
 if [ -f "$HOME/.devbox-golden/warm" ]; then
   export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
@@ -1080,6 +1088,13 @@ devbox join
 devbox idle --install
 unset GITHUB_TOKEN
 export GH_CONFIG_DIR="\$HOME/.config/gh-devbox"
+# The golden image's devbox checkout was cloned through a lent token: its URL
+# names a user with no password and it has no remote refs, so handoff would
+# count every commit as unpushed and devbox done would refuse to delete.
+if [ -d "\$HOME/code/devbox/.git" ]; then
+  git -C "\$HOME/code/devbox" remote set-url origin https://github.com/CeciliaZ030/devbox
+  git -C "\$HOME/code/devbox" fetch -q origin || true
+fi
 # Resolve paths on the box, not on the Mac or VM that created it.
 [ ! -f "\$HOME/.config/devbox/env" ] || . "\$HOME/.config/devbox/env"
 box_code_dir="\${DEVBOX_CODE_DIR:-\$HOME/code}"
@@ -1279,7 +1294,12 @@ $report"
   # Free the tailnet name and the T3 link so the feature name can be used again.
   case "$state" in
     stopped | stopping) ;;
-    *) ssh_box "$name" 'sudo tailscale logout' >/dev/null 2>&1 || warn "could not sign $name out of Tailscale; remove it in the admin console" ;;
+    *)
+      # The SSH session runs over the tailnet, so the logout is detached and
+      # delayed: it would otherwise cut its own connection before finishing.
+      ssh_box "$name" 'nohup sh -c "sleep 2; sudo tailscale logout" >/dev/null 2>&1 &' >/dev/null 2>&1 || true
+      sleep 5
+      ;;
   esac
   if have t3; then
     local env
@@ -1290,6 +1310,7 @@ $report"
   revoke_box_key "$name"
   boat delete "$id" --yes >/dev/null || die "boat delete failed for $name ($id)"
   log "$name deleted"
+  echo "    Tailscale still lists '$name' as an offline machine. Remove it in the admin console before making another box with this name."
 }
 
 # ------------------------------------------------------------------------ op
