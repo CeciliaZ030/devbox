@@ -6,6 +6,7 @@ import { prependPath, userName } from "../core/host";
 import { log, say } from "../core/out";
 import { have, probe, succeeds } from "../core/proc";
 import { hasTun } from "./boot";
+import { checkAgents } from "./auth";
 import { opWithToken } from "./op";
 
 /** One line per check. A check is a command that must succeed, or a fact already known. */
@@ -84,6 +85,7 @@ export async function doctor(cfg: Config, args: string[]): Promise<void> {
   log("T3 Code");
   await list.check(`lingering enabled for ${user}`, sh(`loginctl show-user '${user}' -p Linger | grep -q yes`));
   await list.check("t3 user service active", sh(T3_ACTIVE));
+  await checkAgents(cfg);
 
   log("1Password");
   await list.check(
@@ -129,6 +131,8 @@ async function doctorGolden(cfg: Config): Promise<void> {
   await list.check("no joined SSH identity marker", !existsSync(`${home}/.config/devbox/ssh-identity-ready`));
   await list.check("no Codex auth file", !existsSync(`${cfg.codexHome}/auth.json`));
   await list.check("no default Codex auth file", !existsSync(`${home}/.codex/auth.json`));
+  await list.check("no Claude auth file", !existsSync(`${home}/.claude/.credentials.json`));
+  await list.check("no agent API environment", !existsSync(`${home}/.config/devbox/agents.env`));
 
   log("golden: tools present");
   await list.check("aomi-dev on PATH", ["aomi-dev", "--help"]);

@@ -3,6 +3,8 @@
 set -euo pipefail
 if [ "$(id -u)" -eq 0 ]; then exec runuser -u user -- env HOME=/home/user bash "$0"; fi
 cd "$HOME"
+# Also cover failures before join (controller install or hydration gate).
+trap 'rm -f "$HOME/.devbox-new/"{op.env,gh-token,ts-authkey,codex-auth.json,claude-token}' EXIT
 exec >>"$HOME/.devbox-new/setup.log" 2>&1
 echo "=== new setup $(date -u +%FT%TZ)"
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"

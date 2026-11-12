@@ -50,14 +50,15 @@ A box stops by itself two hours after its last use. A timer on the box checks ev
 
 ## Closing a box
 
-`devbox done <feature>` is the only way to delete one. It runs `devbox handoff` on the box and refuses if anything is unpushed, then signs the box out of Tailscale, unlinks it from T3, revokes its Boat key and deletes it. Add `--yes` to skip typing the name. Use `--force` only for a box that is stopped and whose work you have confirmed is already on GitHub.
+`devbox done <feature>` is the only way to delete one. It runs `devbox handoff` on the box and refuses if anything is unpushed, then deletes the VM and removes its Tailscale registration, local T3 environment link and Boat key. Add `--yes` to skip typing the name. Use `--force` only for a box that is stopped and whose work you have confirmed is already on GitHub.
 
 If `done` refuses, read its `REPORT` lines. Each names a checkout it would not push. Fix that checkout (commit on a `cecilia/*` branch, or discard what is disposable), then run `done` again. Never delete the box another way to get past a refusal.
 
-`done` leaves two things behind that no command can remove. After every `done`, tell Cecilia both, by name:
+`down` is an alias for `done`. Cleanup removes the exact Tailscale device, Boat key and local T3 environment link. If a step fails, rerun `devbox down <feature> --yes` by name, even when the VM is already gone. The controller needs `op://Employee/Tailscale API/credential` (or `DEVBOX_TS_API_TOKEN_REF` / `DEVBOX_TS_API_TOKEN_FILE`); this management token never goes into boxes.
 
-1. **Tailscale** still lists `<feature>` as an offline machine. The name cannot be reused until it is removed in the Tailscale admin console (Machines, the box's menu, Remove).
-2. **The T3 app** on the Mac still lists the box as a backend. Remove it under Settings, Connections.
+The installed T3 desktop version has no unpair CLI. Remove the box’s desktop backend under Settings → Connections; report this remaining step explicitly. A local environment unlink does not remove a desktop connection.
+
+New boxes use Claude and ChatGPT subscriptions, with no API-key fallback. The controller supplies its Codex `auth.json` and the Claude setup-token stored at `op://Employee/Claude Code subscription/credential`. `devbox auth` checks credentials and reloads T3, refusing while work is active. Stop and delete also refuse active T3 runs. Local DB data survives stop/resume, but deletion discards DB data and non-Git files.
 
 ## Bookkeeping
 
@@ -70,7 +71,7 @@ Boat is the ledger. Do not keep a list of boxes in a file, a note or a repo; it 
 
 When asked for a status, report from `devbox list` run just now, not from memory or an earlier message.
 
-At the end of a piece of work, do the tidy-up in this order: push (`devbox handoff` on the box, or just let `done` do it), `devbox done <feature>`, confirm with `devbox list` that the box is gone, then tell Cecilia the two leftovers above.
+At the end of a piece of work, do the tidy-up in this order: push (`devbox handoff` on the box, or just let `done` do it), `devbox done <feature>`, confirm with `devbox list` that the box is gone, then report any incomplete cleanup, including the desktop connection step above.
 
 Boxes named `devbox-2`, `devbox-4`, `golden-build` and `archive-…` predate this scheme or belong to the snapshot build. Leave them alone unless asked.
 
@@ -80,7 +81,7 @@ Boxes named `devbox-2`, `devbox-4`, `golden-build` and `archive-…` predate thi
 - **`new` or `join` fails with "joined the tailnet as `<name>`-1".** An old machine still holds the name in Tailscale. Remove it in the admin console, or pick another name.
 - **`new` fails partway.** The box stays up for inspection. Read `~/.devbox-new/setup.log` on it, then `devbox done <feature>` once you have what you need, and say so.
 - **Port 8078 is busy on the Mac.** Another `devbox open` is running. Only one box's Portal can be open at a time; stop the other with Ctrl-C.
-- **A box has no Boat key** (`new` warns about it). Its idle timer cannot extend it, so it stops two hours after each start even while in use. `devbox resume <feature>` grants the key again.
+- **A box has no Boat key** (`new` fails readiness). Its idle timer cannot extend it, so it stops two hours after each start even while in use. `devbox resume <feature>` grants the key again.
 
 ## What not to do
 

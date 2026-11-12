@@ -21,6 +21,7 @@ export async function scrub(cfg: Config): Promise<void> {
   gone(`${home}/.config/gh-devbox`, `${home}/.config/gh`, `${home}/.git-credentials`, `${home}/.devbox-golden`, `${home}/.devbox-new`);
   gone(cfg.opTokenFile);
   gone(`${cfg.codexHome}/auth.json`, `${home}/.codex/auth.json`);
+  gone(`${home}/.claude/.credentials.json`, `${home}/.claude.json`, `${home}/.config/devbox/agents.env`);
   if (await succeeds(["tailscale", "status"])) await run(["sudo", "tailscale", "logout"]);
   await run(["sudo", "systemctl", "stop", "tailscaled"], { stderr: "ignore" });
   await must(["sudo", "rm", "-f", "/var/lib/tailscale/tailscaled.state"]);
