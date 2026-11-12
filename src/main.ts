@@ -12,6 +12,7 @@ import { op } from "./commands/op";
 import { prime } from "./commands/prime";
 import { scrub } from "./commands/scrub";
 import { skills } from "./commands/skills";
+import { stack } from "./commands/stack";
 import { warm } from "./commands/warm";
 import { auth } from "./commands/auth";
 import { checkActive } from "./commands/active";
@@ -32,9 +33,10 @@ const USAGE = `devbox: set up the boat.dev Rust build host and hand work between
   devbox prime [workspace] warm the saved Vite frontend alone before startup
   devbox list             every box: state, size, hours and cost
   devbox golden [--warm]  build the credential-free snapshot new boxes start from
-  devbox new <feature>    a box named after the feature, with the full stack
+  devbox new <feature>    a box named after the feature, ready in T3, no stack yet
+  devbox stack [feature]  build, start, warm and verify the full stack on a box
   devbox stop <feature>   snapshot a box; boat keeps its disk 14 days
-  devbox resume <feature> bring a stopped box back, restart the stack, warm it
+  devbox resume <feature> bring a stopped box back; restart its stack if it had one
   devbox open <feature>   bring a box's Portal to http://localhost here
   devbox done <feature>   push the box's work, then delete the box
   devbox down <feature>   alias for done; retry remaining external cleanup
@@ -58,6 +60,7 @@ const COMMANDS: Record<string, Command> = {
   list: (cfg) => list(cfg),
   golden,
   new: create,
+  stack,
   stop,
   resume,
   open,

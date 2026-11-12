@@ -9,6 +9,7 @@ import { interactive, readLine } from "../core/host";
 import { ask, complain, log, say, warn } from "../core/out";
 import { must, run } from "../core/proc";
 import { selfArtifact } from "../core/self";
+import { STACK_OFF } from "./stack";
 
 const wantsHelp = (arg: string | undefined): boolean => arg === undefined || arg === "" || arg === "-h" || arg === "--help";
 
@@ -18,7 +19,7 @@ export async function stop(cfg: Config, args: string[]): Promise<void> {
   const box = await resolveBox(cfg, args[0] as string);
   log(`stopping ${box.name} (${box.id}); the snapshot keeps its disk 14 days`);
   if (!(await sshBox(cfg, box.name, "devbox check-active")).ok) die("cannot stop while T3 work is active or its state cannot be checked");
-  if (!(await sshBox(cfg, box.name, "aomi-dev down vm")).ok) die(`stack shutdown failed on ${box.name}; box was not stopped`);
+  if (!(await sshBox(cfg, box.name, `[ -f "${STACK_OFF}" ] || aomi-dev down vm`)).ok) die(`stack shutdown failed on ${box.name}; box was not stopped`);
   await must(["boat", "stop", box.id, "--yes"]);
   await waitStopped(box.id);
   log(`${box.name} stopped`);
@@ -49,6 +50,11 @@ export async function resume(cfg: Config, args: string[]): Promise<void> {
     if (!(await grantBoxKey(cfg, box))) die(`${box.name} has no working idle key; not ready`);
   }
   if (!(await sshBox(cfg, box.name, "devbox auth")).ok) die(`agent authentication failed on ${box.name}; run devbox auth there`);
+  // A box whose stack was never started comes back without one.
+  if (!(await sshBox(cfg, box.name, `[ ! -f "${STACK_OFF}" ]`, { stdout: "ignore", stderr: "ignore" })).ok) {
+    log(`${box.name} ready in T3; its stack is not started: devbox stack ${box.name}`);
+    return;
+  }
   log("restarting the stack and warming the Portal");
   const restart =
     'set -e; [ ! -f "$HOME/.config/devbox/env" ] || . "$HOME/.config/devbox/env"; ' +

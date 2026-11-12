@@ -332,6 +332,12 @@ case "$*" in
   'environment list --json') echo '[{"environmentId":"env_scratch1","label":"scratch","urls":["http://scratch.ratfish-drum.ts.net:3773"]},{"environmentId":"env_other001","label":"other","urls":["http://other.ratfish-drum.ts.net:3773"]}]' ;;
 esac
 EOF
+# On a Mac, new pairs the T3 desktop app through open(1). The real one would
+# hand the app a pairing link for a fixture box that does not exist.
+cat >"$TMP/pool/bin/open" <<'EOF'
+#!/usr/bin/env bash
+printf 'open %s\n' "$*" >>"${T3_LOG:?}"
+EOF
 # Activity probes for devbox idle: each reports what its FAKE_ variable says.
 cat >"$TMP/pool/bin/ss" <<'EOF'
 #!/usr/bin/env bash
@@ -438,14 +444,29 @@ expect_not "no token value on boat argv" "tskey-auth-FAKE1234\|ops_HOSTTOKEN0002
 expect "new waits for setup" "^--json --no-update info bx_new00001" "$BOAT_LOG"
 expect "new reports hydration progress" 'hydration: hydrating (27%)' "$TMP/new.out"
 expect "new releases child only after successful hydration" '^--json --no-update exec bx_new00001 touch /home/user/.devbox-new/hydrated$' "$BOAT_LOG"
+if [ "$(uname)" = Darwin ]; then expect "new pairs the desktop app through the fake open" '^open t3code://pair' "$T3_LOG"; fi
 expect "new links the box through T3 LAN listener" "^environment link http://para-key.ratfish-drum.ts.net:3773 --pairing-code PAIRCODE1234 --access full-access" "$T3_LOG"
 expect_not "new writes no slot" "para-key" "$TMP/pool/home/.config/devbox/slots"
-expect "new points at devbox open and the fixed local address" "Portal:  devbox open para-key, then http://localhost:8078" "$TMP/new.out"
-expect "new keeps the Portal on the box's loopback at the fixed port" 'aomi-dev plan .*--expose local --port portal_edge=8078 --llm env vm$' "${BOAT_LOG}.setup"
-expect "new warms the fixed local address" '^devbox warm "http://localhost:8078"$' "${BOAT_LOG}.setup"
+expect "new points at devbox open and the fixed local address" "Portal:  after the stack, devbox open para-key, then http://localhost:8078" "$TMP/new.out"
+expect "new says the stack is a separate step" "Stack:   not started; run devbox stack para-key" "$TMP/new.out"
+expect_not "new setup does not plan the stack" 'aomi-dev plan' "${BOAT_LOG}.setup"
+expect_not "new setup does not start the stack" 'aomi-dev up' "${BOAT_LOG}.setup"
+expect "new setup marks the stack as not started" 'touch "$HOME/.config/devbox/stack-off"' "${BOAT_LOG}.setup"
+: >"$SSH_LOG"
+pool "$TMP/stack.out" stack old-feature
+expect "stack keeps the Portal on the box's loopback at the fixed port" 'aomi-dev plan .*--expose local --port portal_edge=8078 --llm env vm' "$SSH_LOG"
+expect "stack warms the fixed local address" 'devbox warm .*http://localhost:8078' "$SSH_LOG"
+expect "stack primes, starts, warms and verifies in order" "devbox.*prime.*vm.*aomi-dev.*up.*vm.*--no-verify.*devbox.*warm.*aomi-dev.*verify.*vm" "$SSH_LOG"
+expect "stack clears the not-started marker" 'rm -f .*stack-off' "$SSH_LOG"
+expect "stack reports ready" 'devbox-1 stack ready' "$TMP/stack.out"
+pool "$TMP/stack-devbox.out" stack devbox
+expect "stack refuses the original VM" "'devbox' is the original VM" "$TMP/stack-devbox.out"
+pool "$TMP/stack-here.out" stack
+expect "stack off a feature box asks for a name" "name one: devbox stack <feature>" "$TMP/stack-here.out"
 DEVBOX_EXPOSE=tailscale pool "$TMP/new-tailnet.out" new tailnet-box
-expect "tailscale exposure still publishes the box address" "Portal:  https://tailnet-box.ratfish-drum.ts.net:3443" "$TMP/new-tailnet.out"
-expect "tailscale exposure plans the HTTPS port" 'aomi-dev plan .*--expose tailscale --port https=3443 --llm env vm$' "${BOAT_LOG}.setup"
+expect "tailscale exposure still publishes the box address" "Portal:  after the stack, https://tailnet-box.ratfish-drum.ts.net:3443" "$TMP/new-tailnet.out"
+DEVBOX_EXPOSE=tailscale pool "$TMP/stack-tailnet.out" stack old-feature
+expect "tailscale exposure plans the HTTPS port" 'aomi-dev plan .*--expose tailscale --port https=3443 --llm env vm' "$SSH_LOG"
 DEVBOX_EXPOSE=wide pool "$TMP/new-badexpose.out" new bad-expose
 expect "an unknown exposure is rejected" "DEVBOX_EXPOSE must be local or tailscale" "$TMP/new-badexpose.out"
 expect_not "an unknown exposure creates nothing" '^--json --no-update new ' "$BOAT_LOG"
@@ -454,7 +475,7 @@ expect "generated setup installs the idle timer after joining" '^devbox idle --i
 expect "generated setup repairs the golden devbox checkout's remote" 'remote set-url origin https://github.com/CeciliaZ030/devbox$' "${BOAT_LOG}.setup"
 FAKE_KEY_FAIL=1 pool "$TMP/new-nokey.out" new no-key
 expect "a box without a key fails readiness" "no-key has no working idle key" "$TMP/new-nokey.out"
-expect_not "a box without a key never reports ready" "no-key services ready" "$TMP/new-nokey.out"
+expect_not "a box without a key never reports ready" "no-key ready in T3" "$TMP/new-nokey.out"
 # Execute the generated setup under another home, as when a Mac launches Linux.
 cp "${BOAT_LOG}.setup" "$TMP/new-setup.sh"
 mkdir -p "$TMP/remote/bin" "$TMP/remote/.config/devbox" "$TMP/remote/repos/backend" "$TMP/remote/repos/frontend"
@@ -539,9 +560,9 @@ HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" bas
 expect "generated setup installs the uploaded tool before joining" "^sudo: install -m0755 $TMP/remote/.devbox-new/devbox /usr/local/bin/devbox$" "$TMP/remote.log"
 expect "generated setup checks out remote backend path" "^-C $TMP/remote/repos/backend fetch" "$TMP/remote.log"
 expect "generated setup refreshes aomi-dev before planning" "^aomi-install: $TMP/remote/repos/backend/.agents/skills/aomi-workflow/scripts/install$" "$TMP/remote.log"
-expect "generated setup defers verification until after browser warm" "^$TMP/remote/repos/backend up vm --no-verify$" "$TMP/remote.log"
-expect "generated setup primes the frontend before full startup" '^prime-complete$' "$TMP/remote.log"
-expect "generated setup verifies the warmed stack" '^verify-complete$' "$TMP/remote.log"
+expect_not "generated setup leaves the stack to devbox stack" ' up vm\| plan \|^prime-complete$' "$TMP/remote.log"
+if [ -f "$TMP/remote/.config/devbox/stack-off" ]; then pass "generated setup marks the stack as not started"; else fail "generated setup marks the stack as not started"; fi
+expect "generated setup completes" '=== new setup done' "$TMP/remote/.devbox-new/setup.log"
 expect_not "generated setup does not use caller home" "$TMP/pool/home" "$TMP/new-setup.sh"
 : >"$TMP/remote.log"
 rm "$TMP/remote/.devbox-new/hydrated"
@@ -557,28 +578,32 @@ if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" 
   fail "failed aomi-dev refresh blocks startup"
 else pass "failed aomi-dev refresh blocks startup"; fi
 expect_not "plan never runs with stale aomi-dev after refresh failure" ' plan ' "$TMP/remote.log"
-: >"$TMP/remote.log"; : >"$TMP/remote/.devbox-new/setup.log"
-if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_PRIME=1 bash "$TMP/new-setup.sh"; then
-  fail "new setup propagates frontend prime failure"
-else pass "new setup propagates frontend prime failure"; fi
-expect_not "new never starts full stack after failed prime" ' up vm' "$TMP/remote.log"
-expect_not "failed new prime never marks setup complete" '=== new setup done' "$TMP/remote/.devbox-new/setup.log"
-: >"$TMP/remote.log"; : >"$TMP/remote/.devbox-new/setup.log"
-if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_WARM=1 bash "$TMP/new-setup.sh"; then
-  fail "new setup propagates browser warm failure"
-else pass "new setup propagates browser warm failure"; fi
-expect_not "failed new warm never marks setup complete" "=== new setup done" "$TMP/remote/.devbox-new/setup.log"
-expect_not "new never verifies after failed warm" ' verify vm' "$TMP/remote.log"
-: >"$TMP/remote.log"; : >"$TMP/remote/.devbox-new/setup.log"
-if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_VERIFY=1 bash "$TMP/new-setup.sh"; then
-  fail "new setup propagates verification failure"
-else pass "new setup propagates verification failure"; fi
-expect_not "failed new verification never marks setup complete" '=== new setup done' "$TMP/remote/.devbox-new/setup.log"
+echo "aomi-install: installed by new" >"$TMP/remote.log"
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_PRIME=1 pool "$TMP/stack-prime-failed.out" stack old-feature
+expect "stack propagates frontend prime failure" '^exit 110' "$TMP/stack-prime-failed.out"
+expect_not "stack never starts full stack after failed prime" ' up vm' "$TMP/remote.log"
+if [ -f "$TMP/remote/.config/devbox/stack-off" ]; then pass "failed stack keeps the not-started marker"; else fail "failed stack keeps the not-started marker"; fi
+echo "aomi-install: installed by new" >"$TMP/remote.log"
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_WARM=1 pool "$TMP/stack-warm-failed.out" stack old-feature
+expect "stack propagates browser warm failure" '^exit 94' "$TMP/stack-warm-failed.out"
+expect_not "stack never verifies after failed warm" ' verify vm' "$TMP/remote.log"
+echo "aomi-install: installed by new" >"$TMP/remote.log"
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_VERIFY=1 pool "$TMP/stack-verify-failed.out" stack old-feature
+expect "stack propagates verification failure" '^exit 106' "$TMP/stack-verify-failed.out"
+expect_not "failed stack verification never reports ready" 'stack ready' "$TMP/stack-verify-failed.out"
+echo "aomi-install: installed by new" >"$TMP/remote.log"
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_UP=1 pool "$TMP/stack-up-failed.out" stack old-feature
+expect "stack propagates stack startup failure" '^exit 95' "$TMP/stack-up-failed.out"
+expect_not "stack does not warm before successful startup" "^warm:" "$TMP/remote.log"
 : >"$TMP/remote.log"
-if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_UP=1 bash "$TMP/new-setup.sh"; then
-  fail "new setup propagates stack startup failure"
-else pass "new setup propagates stack startup failure"; fi
-expect_not "new does not warm before successful startup" "^warm:" "$TMP/remote.log"
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" pool "$TMP/resume-nostack.out" resume old-feature
+expect "resume leaves a never-started stack alone" 'its stack is not started: devbox stack devbox-1' "$TMP/resume-nostack.out"
+expect_not "resume does not start a never-started stack" ' up vm' "$TMP/remote.log"
+echo "aomi-install: installed by new" >"$TMP/remote.log"
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" pool "$TMP/stack-ok.out" stack old-feature
+expect "stack runs on the box in order" '^verify-complete$' "$TMP/remote.log"
+expect "stack plans from the backend checkout" "^$TMP/remote/repos/backend plan " "$TMP/remote.log"
+if [ ! -f "$TMP/remote/.config/devbox/stack-off" ]; then pass "a started stack clears the not-started marker"; else fail "a started stack clears the not-started marker"; fi
 : >"$TMP/remote.log"
 PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_WARM=1 pool "$TMP/resume-warm-failed.out" resume old-feature
 expect "resume propagates browser warm failure" "^exit 94" "$TMP/resume-warm-failed.out"
@@ -634,7 +659,7 @@ expect "new refuses the original VM's name" "'devbox' is reserved" "$TMP/new-res
 # There is no pool size: six stopped boxes do not block a seventh.
 jq '{sandboxes: [range(1; 7) | {id: ("bx_slot" + tostring), name: ("devbox-" + tostring), state: "stopped", type: "large"}]}' "$BOAT_LIST" >"$TMP/pool/full.json"
 BOAT_LIST="$TMP/pool/full.json" pool "$TMP/new-full.out" new extra-feature
-expect "six existing boxes do not block another" "extra-feature services ready" "$TMP/new-full.out"
+expect "six existing boxes do not block another" "extra-feature ready in T3" "$TMP/new-full.out"
 TMPDIR="$TMP/private-credential-temps" FAKE_SETUP_FAIL=1 pool "$TMP/new-failed.out" new failed-setup
 expect "nested setup failure is reported" "test bootstrap failure" "$TMP/new-failed.out"
 expect "nested setup failure exits non-zero" "^exit 1" "$TMP/new-failed.out"

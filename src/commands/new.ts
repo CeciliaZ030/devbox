@@ -67,18 +67,11 @@ async function writeCredentials(cfg: Config, tmp: string): Promise<void> {
 }
 
 /** The script boat runs on the box once it is up. */
-function setupScript(cfg: Config, feature: string, portal: string): string {
-  const expose =
-    cfg.expose === "local"
-      ? `--expose local --port portal_edge=${cfg.localPort}`
-      : `--expose tailscale --port https=${cfg.portalPort}`;
-  return setupTemplate
-    .replaceAll("@@BRANCH@@", `${cfg.branchPrefix}/${feature}`)
-    .replaceAll("@@EXPOSE_FLAGS@@", expose)
-    .replaceAll("@@PORTAL@@", portal);
+function setupScript(cfg: Config, feature: string): string {
+  return setupTemplate.replaceAll("@@BRANCH@@", `${cfg.branchPrefix}/${feature}`);
 }
 
-/** A box named after the feature, with the full stack. */
+/** A box named after the feature, usable in T3 as soon as its code is checked out. */
 export async function create(cfg: Config, args: string[]): Promise<void> {
   const feature = args[0] ?? "";
   if (feature === "" || feature === "-h" || feature === "--help") {
@@ -115,7 +108,7 @@ export async function create(cfg: Config, args: string[]): Promise<void> {
     // This host's public SSH key, so the box lets it in. One line, not a secret.
     const publicKey = hasContent(`${cfg.sshKey}.pub`) ? readFileSync(`${cfg.sshKey}.pub`, "utf8").split("\n")[0] : undefined;
     writeFileSync(join(tmp, "controller.pub"), publicKey === undefined ? "" : `${publicKey}\n`);
-    writeFileSync(join(tmp, "setup.sh"), setupScript(cfg, feature, portal));
+    writeFileSync(join(tmp, "setup.sh"), setupScript(cfg, feature));
     const tool = await selfArtifact(tmp);
 
     log(`creating ${name} from snapshot '${cfg.golden}' (${cfg.boxType}, ttl ${cfg.boxTtl}s)`);
@@ -140,7 +133,7 @@ export async function create(cfg: Config, args: string[]): Promise<void> {
   const released = await boat(["exec", id, "touch /home/user/.devbox-new/hydrated"]);
   if (!released.ok) die(`cannot release hydrated setup on ${id}`);
   if (released.data?.success !== true || released.data.exitCode !== 0) die(`hydration release command failed on ${id}`);
-  log(`${name} is ${id}; waiting for setup (join, branches, full stack, warm)`);
+  log(`${name} is ${id}; waiting for setup (join, T3, branches)`);
   if (!(await waitSetup(id, 3600))) {
     await run(["boat", "ssh", id, "tail -40 ~/.devbox-new/setup.log"], { stderr: "ignore" });
     die(`setup failed on ${name} (${id}); it stays up for inspection`);
@@ -152,8 +145,9 @@ export async function create(cfg: Config, args: string[]): Promise<void> {
   if (!(await pairApp(cfg, name)) && process.platform === "darwin") die(`T3 app pairing could not start; add ${name} under Settings > Connections`);
 
   say();
-  log(`${name} services ready; verify the requested desktop pairing in T3`);
-  say(cfg.expose === "local" ? `    Portal:  devbox open ${name}, then ${portal}` : `    Portal:  ${portal}`);
+  log(`${name} ready in T3; verify the requested desktop pairing`);
+  say(`    Stack:   not started; run devbox stack ${name} (or devbox stack on the box)`);
+  say(cfg.expose === "local" ? `    Portal:  after the stack, devbox open ${name}, then ${portal}` : `    Portal:  after the stack, ${portal}`);
   say(`    SSH:     ssh user@${tailnetHost(cfg, name)}`);
   say(`    Branch:  ${cfg.branchPrefix}/${feature}`);
   say("    Log:     ~/.devbox-new/setup.log on the box");
