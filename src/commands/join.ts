@@ -4,7 +4,7 @@ import type { Config } from "../core/config";
 import { die, Exit } from "../core/errors";
 import { hasContent, isDir, isFile, readText, writePrivate } from "../core/files";
 import { prependPath, userName } from "../core/host";
-import { log, skip } from "../core/out";
+import { log, skip, warn } from "../core/out";
 import { bash, have, must, run, succeeds } from "../core/proc";
 import { opWithToken } from "./op";
 import { tailscaleName } from "./warm";
@@ -114,6 +114,12 @@ export async function join(cfg: Config): Promise<void> {
     if (!(await signedIn())) die("Codex sign-in did not persist; check its credential store");
   }
   if (isFile(`${cfg.codexHome}/auth.json`)) chmodSync(`${cfg.codexHome}/auth.json`, 0o600);
+
+  // T3 shows the OS hostname as this environment's name, and boat gives every
+  // VM a random one. Name the box after its feature before T3 starts.
+  log(`join: hostname ${name}`);
+  if (!(await succeeds(["sudo", "hostnamectl", "set-hostname", name]))) warn(`could not set the hostname; T3 will show this box under its boat name`);
+  await succeeds(["sudo", "sh", "-c", `grep -q ' ${name}$' /etc/hosts || echo '127.0.1.1 ${name}' >> /etc/hosts`]);
 
   log("join: T3 with tailnet access");
   enableLinkedEnvironments(`${cfg.t3Home}/userdata/settings.json`);

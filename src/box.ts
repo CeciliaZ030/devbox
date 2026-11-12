@@ -130,21 +130,43 @@ export function boxHasKey(cfg: Config, box: Box): Promise<boolean> {
  */
 export async function linkBox(cfg: Config, name: string): Promise<boolean> {
   if (!have("t3")) return false;
-  const created = await sshBox(cfg, name, "t3 auth pairing create --ttl 5m --json", { stdout: "pipe", stderr: "ignore" });
-  let code: unknown;
-  try {
-    const parsed = JSON.parse(created.stdout) as { credential?: unknown; token?: unknown };
-    code = parsed.credential ?? parsed.token;
-  } catch {
-    return false;
-  }
-  if (typeof code !== "string" || code === "") return false;
+  const code = await pairingCode(cfg, name);
+  if (code === undefined) return false;
   const linked = await succeeds([
     "t3", "environment", "link", `http://${tailnetHost(cfg, name)}:${T3_PORT}`,
     "--pairing-code", code, "--access", "full-access",
   ]);
   if (linked) log(`T3: ${name} linked as an environment`);
   return linked;
+}
+
+/** A one-time T3 pairing code minted on the box, or undefined. */
+async function pairingCode(cfg: Config, name: string): Promise<string | undefined> {
+  const created = await sshBox(cfg, name, "t3 auth pairing create --ttl 5m --json", { stdout: "pipe", stderr: "ignore" });
+  try {
+    const parsed = JSON.parse(created.stdout) as { credential?: unknown; token?: unknown };
+    const code = parsed.credential ?? parsed.token;
+    return typeof code === "string" && code !== "" ? code : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Make the box show up in the T3 desktop app on this Mac: give it a project
+ * named after the feature, then hand the app a pairing link. Linking alone
+ * only lets agents here delegate to the box; the app's project picker lists
+ * backends the app itself is paired with.
+ */
+export async function pairApp(cfg: Config, name: string): Promise<boolean> {
+  await sshBox(cfg, name, `t3 project add --title ${shq(name)} /home/user/code`, { stdout: "ignore", stderr: "ignore" });
+  if (process.platform !== "darwin" || !have("open")) return false;
+  const code = await pairingCode(cfg, name);
+  if (code === undefined) return false;
+  const pairingUrl = `http://${tailnetHost(cfg, name)}:${T3_PORT}/pair#token=${code}`;
+  const opened = await succeeds(["open", `t3code://pair?pairingUrl=${encodeURIComponent(pairingUrl)}`]);
+  if (opened) log(`T3 app: ${name} added as a backend; its project is '${name}'`);
+  return opened;
 }
 
 /** Unlink every T3 environment on this host that points at the box. */
