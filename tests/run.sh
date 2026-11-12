@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mocked regression checks for devbox handoff and warm.
+# Mocked regression checks for devbox handoff, warm, the boxes and the idle timer.
 # Everything runs in a temp dir with local bare repos and a fake browser.
 set -euo pipefail
 
@@ -179,12 +179,8 @@ echo
 echo "pool"
 # Fake boat, op, gh, ssh and t3. boat records every argv line to BOAT_LOG and
 # answers from canned JSON. The fake box's setup completes on the second poll.
+# DEVBOX_POLL_SCALE=0 makes devbox's own waits between polls instant.
 mkdir -p "$TMP/pool/bin" "$TMP/pool/home/.config/devbox"
-cat >"$TMP/pool/bin/cat" <<'EOF'
-#!/usr/bin/env bash
-if [ "${FAIL_SETUP_CAT:-0}" = 1 ] && [ "$#" = 0 ]; then exit 25; fi
-exec /bin/cat "$@"
-EOF
 cat >"$TMP/pool/bin/boat" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"${BOAT_LOG:?}"
@@ -202,6 +198,8 @@ case "$cmd" in
   usage) echo '{"seconds":7200,"dollars":0.14}' ;;
   new)
     if [ "${FAKE_CREATE_FAIL:-0}" = 1 ]; then echo '{"error":"fixture create rejected"}'; exit 24; fi
+    # Interrupt devbox while it holds its credential temp dir, then linger.
+    if [ "${FAKE_CREATE_INTERRUPT:-0}" = 1 ]; then kill -TERM "$PPID"; exec /bin/sleep 5; fi
     for ((i=0; i<${#args[@]}; i++)); do
       [ "${args[$i]}" != --setup-file ] || cp "${args[$((i+1))]}" "${BOAT_LOG}.setup"
       case "${args[$i]}" in .devbox-new/devbox=*) cp "${args[$i]#*=}" "${BOAT_LOG}.devbox" ;; esac
@@ -209,6 +207,7 @@ case "$cmd" in
     echo '{"sandbox":{"id":"bx_new00001","name":"x"}}'
     ;;
   info)
+    if [ -n "${FAKE_STATE:-}" ]; then echo "{\"sandbox\":{\"state\":\"$FAKE_STATE\"}}"; exit 0; fi
     n=$(( $(grep -c '^--json --no-update info' "$BOAT_LOG") ))
     if grep -q '^stop ' "$BOAT_LOG"; then
       if [ "${FAKE_STOP_ERROR:-0}" = 1 ]; then echo '{"sandbox":{"state":"error"}}'
@@ -239,6 +238,24 @@ case "$cmd" in
     else echo '{"success":true,"exitCode":0}'; fi
     ;;
   stop|resume|snapshot) echo ok ;;
+  api-key)
+    case " $* " in
+      *' create '*)
+        if [ "${FAKE_KEY_FAIL:-0}" = 1 ]; then echo '{"error":"key rejected"}'; exit 29; fi
+        echo '{"apiKey":{"id":"key_new0001"},"secret":"boat_FAKESECRET0001"}'
+        ;;
+      *' list '*) echo '{"apiKeys":[{"id":"key_scratch1","name":"devbox-scratch"},{"id":"key_phone001","name":"devbox-phone"}]}' ;;
+      *) echo '{"ok":true}' ;;
+    esac
+    ;;
+  delete)
+    [ "${FAKE_DELETE_FAIL:-0}" = 0 ] || exit 26
+    echo ok
+    ;;
+  extend)
+    if [ "${FAKE_EXTEND_FAIL:-0}" = 1 ]; then echo '{"error":"not signed in"}'; exit 1; fi
+    echo '{"sandbox":{"id":"bx_self0001"}}'
+    ;;
   ssh) echo "ssh: $*" ;;
   *) echo "fake boat: $*" >&2; exit 1 ;;
 esac
@@ -287,14 +304,39 @@ if [ "${EXEC_REMOTE:-0}" = 1 ]; then
 fi
 case "$*" in
   *pairing*create*) echo '{"id":"x","credential":"PAIRCODE1234"}' ;;
+  *boat*--no-update*--json*info*)
+    [ "${FAKE_BOX_SIGNED_OUT:-0}" = 0 ] || exit 32
+    ;;
+  *login*--key-stdin*)
+    cat >"${SSH_LOG}.stdin"
+    [ "${FAKE_KEY_INSTALL_FAIL:-0}" = 0 ] || exit 30
+    ;;
+  *aomi-dev*status*origins.portal*)
+    [ "${FAKE_PORTAL+set}" = set ] && printf '%s\n' "$FAKE_PORTAL" || echo 'http://localhost:8078'
+    ;;
+  *devbox*handoff*)
+    [ "${FAKE_HANDOFF_FAIL:-0}" = 0 ] || { echo 'handoff exploded'; exit 31; }
+    printf '%s\n' "${FAKE_HANDOFF:-==> scanning /home/user/code}"
+    ;;
 esac
 exit 0
 EOF
 cat >"$TMP/pool/bin/t3" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"${T3_LOG:?}"
+case "$*" in
+  'environment list --json') echo '[{"environmentId":"env_scratch1","label":"scratch","urls":["http://scratch.ratfish-drum.ts.net:3773"]},{"environmentId":"env_other001","label":"other","urls":["http://other.ratfish-drum.ts.net:3773"]}]' ;;
+esac
 EOF
-printf '#!/bin/sh\nexit 0\n' >"$TMP/pool/bin/sleep"
+# Activity probes for devbox idle: each reports what its FAKE_ variable says.
+cat >"$TMP/pool/bin/ss" <<'EOF'
+#!/usr/bin/env bash
+[ "${FAKE_T3_CONN:-0}" = 0 ] || echo '0 0 127.0.0.1:3773 127.0.0.1:51842'
+EOF
+cat >"$TMP/pool/bin/pgrep" <<'EOF'
+#!/usr/bin/env bash
+[ "${FAKE_SSH:-0}" = 1 ]
+EOF
 chmod +x "$TMP/pool/bin/"*
 cat >"$TMP/pool/list.json" <<'EOF'
 {"sandboxes":[
@@ -313,14 +355,14 @@ pool() { # pool <out> <args...>
   : >"$BOAT_LOG"; : >"$SSH_LOG"; : >"$T3_LOG"
   rm -f "${BOAT_LOG}.hydrated"
   HOME="$TMP/pool/home" PATH="$TMP/pool/bin:$PATH" DEVBOX_CONFIG=/nonexistent DEVBOX_OP_TOKEN_FILE="$TMP/pool/home/.config/devbox/op.env" \
-    "$REPO/bin/devbox" "$@" >"$out" 2>&1 || echo "exit $?" >>"$out"
+    DEVBOX_POLL_SCALE=0 "$REPO/bin/devbox" "$@" >"$out" 2>&1 || echo "exit $?" >>"$out"
 }
 
 pool "$TMP/list.out" list
 expect "pool inventory includes stopped boxes explicitly" '^--json --no-update list --all$' "$BOAT_LOG"
-expect "list shows the pool only" "^devbox-1 *bx_slot10000 *stopped *large *2.0 *0.14  old-feature" "$TMP/list.out"
-expect "list shows the original VM" "^devbox *bx_devbox000 *idle" "$TMP/list.out"
-expect_not "list hides other sandboxes" "scratch" "$TMP/list.out"
+expect "list maps an older devbox-N box to its feature" "^devbox-1 *bx_slot10000 *stopped *large *2.0 *0.14  old-feature" "$TMP/list.out"
+expect "list shows the original VM" "^devbox *bx_devbox000 *idle .* -$" "$TMP/list.out"
+expect "list shows every box, feature-named ones included" "^scratch *bx_other0000 *idle *small .* -$" "$TMP/list.out"
 
 pool "$TMP/stop.out" stop old-feature
 expect "feature lookup includes stopped boxes explicitly" '^--json --no-update list --all$' "$BOAT_LOG"
@@ -343,6 +385,11 @@ expect "resume calls boat" "^resume bx_slot10000" "$BOAT_LOG"
 expect "resume waits for parent-observed hydration" 'hydration: hydrating (27%)' "$TMP/resume.out"
 if [ "$(grep -c '^--json --no-update info bx_slot10000$' "$BOAT_LOG")" -ge 2 ]; then pass "resume polls until hydrated"; else fail "resume polls until hydrated"; fi
 expect "resume primes before startup then warms and verifies" "devbox.*prime.*vm.*aomi-dev.*up.*vm.*--no-build.*--no-verify.*devbox.*warm.*https://devbox-1.ratfish-drum.ts.net:3443.*aomi-dev.*verify.*vm" "$SSH_LOG"
+expect "resume installs the idle timer" 'devbox.*idle.*--install' "$SSH_LOG"
+expect_not "resume leaves a working box key alone" 'api-key create' "$BOAT_LOG"
+FAKE_BOX_SIGNED_OUT=1 pool "$TMP/resume-nokey.out" resume old-feature
+expect "resume gives a box without a key its own key" '^--json --no-update api-key create devbox-devbox-1 --sandbox bx_slot10000 --actions sandbox.read,sandbox.update --ttl never$' "$BOAT_LOG"
+expect "resume reports the new key" 'devbox-1 can extend its own lifetime' "$TMP/resume-nokey.out"
 pool "$TMP/resume-id.out" resume bx_slot10000
 expect "id lookup includes stopped boxes explicitly" '^--json --no-update list --all$' "$BOAT_LOG"
 expect "resuming a stopped box id resolves its tailnet name" 'user@devbox-1.ratfish-drum.ts.net' "$SSH_LOG"
@@ -354,19 +401,42 @@ expect_not "resume never connects to an unhydrated failed box" 'user@' "$SSH_LOG
 mkdir -p "$TMP/private-credential-temps"
 TMPDIR="$TMP/private-credential-temps" pool "$TMP/new.out" new para-key
 if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "successful new removes only its private credential temp"; else fail "successful new removes only its private credential temp"; fi
-expect "free-slot lookup retains stopped boxes explicitly" '^--json --no-update list --all$' "$BOAT_LOG"
-expect "new picks the next free slot" "devbox-2 for 'para-key'" "$TMP/new.out"
-expect "new creates from the golden snapshot" "^--json --no-update new --from golden --no-env --type large --ttl 28800 --name devbox-2 " "$BOAT_LOG"
+expect "name lookup sees stopped boxes explicitly" '^--json --no-update list --all$' "$BOAT_LOG"
+expect "new names the box after the feature" "para-key for 'para-key'" "$TMP/new.out"
+expect "new creates from the golden snapshot with the idle lifetime" "^--json --no-update new --from golden --no-env --type large --ttl 7200 --name para-key " "$BOAT_LOG"
+expect "new gives the box a key limited to itself" '^--json --no-update api-key create devbox-para-key --sandbox bx_new00001 --actions sandbox.read,sandbox.update --ttl never$' "$BOAT_LOG"
+expect "the box key reaches the box on stdin" '^boat_FAKESECRET0001$' "${SSH_LOG}.stdin"
+expect "the box learns its own id for the idle timer" "DEVBOX_BOX_ID=bx_new00001" "$SSH_LOG"
+expect_not "the box key is absent from SSH argv" 'boat_FAKESECRET0001' "$SSH_LOG"
+expect_not "the box key is absent from output" 'boat_FAKESECRET0001' "$TMP/new.out"
 expect "credentials go in as files" "--file .devbox-new/ts-authkey=" "$BOAT_LOG"
-expect "new injects the controller tool into an older image" "--file .devbox-new/devbox=$REPO/bin/devbox" "$BOAT_LOG"
-if cmp -s "$REPO/bin/devbox" "${BOAT_LOG}.devbox"; then pass "injected tool matches the running controller"; else fail "injected tool matches the running controller"; fi
+expect "the creating host's public SSH key goes in as a file" "--file .devbox-new/controller.pub=" "$BOAT_LOG"
+expect "new injects the controller tool into an older image" "--file .devbox-new/devbox=" "$BOAT_LOG"
+if [ "$(DEVBOX_CONFIG=/nonexistent "${BOAT_LOG}.devbox" --help 2>/dev/null | head -1)" = "$(DEVBOX_CONFIG=/nonexistent "$REPO/bin/devbox" --help | head -1)" ]; then
+  pass "injected tool is one file that runs by itself"
+else fail "injected tool is one file that runs by itself"; fi
+expect_not "injected tool does not import from the checkout" "$REPO/src" "${BOAT_LOG}.devbox"
 expect_not "no token value on boat argv" "tskey-auth-FAKE1234\|ops_HOSTTOKEN0002\|gho_FAKEGH0001" "$BOAT_LOG"
 expect "new waits for setup" "^--json --no-update info bx_new00001" "$BOAT_LOG"
 expect "new reports hydration progress" 'hydration: hydrating (27%)' "$TMP/new.out"
 expect "new releases child only after successful hydration" '^--json --no-update exec bx_new00001 touch /home/user/.devbox-new/hydrated$' "$BOAT_LOG"
-expect "new links the box through T3 LAN listener" "^environment link http://devbox-2.ratfish-drum.ts.net:3773 --pairing-code PAIRCODE1234 --access full-access" "$T3_LOG"
-expect "new records the slot" "^devbox-2 para-key$" "$TMP/pool/home/.config/devbox/slots"
-expect "new prints the Portal URL" "Portal:  https://devbox-2.ratfish-drum.ts.net:3443" "$TMP/new.out"
+expect "new links the box through T3 LAN listener" "^environment link http://para-key.ratfish-drum.ts.net:3773 --pairing-code PAIRCODE1234 --access full-access" "$T3_LOG"
+expect_not "new writes no slot" "para-key" "$TMP/pool/home/.config/devbox/slots"
+expect "new points at devbox open and the fixed local address" "Portal:  devbox open para-key, then http://localhost:8078" "$TMP/new.out"
+expect "new keeps the Portal on the box's loopback at the fixed port" 'aomi-dev plan .*--expose local --port portal_edge=8078 --llm env vm$' "${BOAT_LOG}.setup"
+expect "new warms the fixed local address" '^devbox warm "http://localhost:8078"$' "${BOAT_LOG}.setup"
+DEVBOX_EXPOSE=tailscale pool "$TMP/new-tailnet.out" new tailnet-box
+expect "tailscale exposure still publishes the box address" "Portal:  https://tailnet-box.ratfish-drum.ts.net:3443" "$TMP/new-tailnet.out"
+expect "tailscale exposure plans the HTTPS port" 'aomi-dev plan .*--expose tailscale --port https=3443 --llm env vm$' "${BOAT_LOG}.setup"
+DEVBOX_EXPOSE=wide pool "$TMP/new-badexpose.out" new bad-expose
+expect "an unknown exposure is rejected" "DEVBOX_EXPOSE must be local or tailscale" "$TMP/new-badexpose.out"
+expect_not "an unknown exposure creates nothing" '^--json --no-update new ' "$BOAT_LOG"
+TMPDIR="$TMP/private-credential-temps" pool "$TMP/new.out" new para-key
+expect "generated setup installs the idle timer after joining" '^devbox idle --install$' "${BOAT_LOG}.setup"
+expect "generated setup repairs the golden devbox checkout's remote" 'remote set-url origin https://github.com/CeciliaZ030/devbox$' "${BOAT_LOG}.setup"
+FAKE_KEY_FAIL=1 pool "$TMP/new-nokey.out" new no-key
+expect "a box without a key is still ready, with a warning" "no-key has no boat key" "$TMP/new-nokey.out"
+expect "a box without a key still reports ready" "no-key ready" "$TMP/new-nokey.out"
 # Execute the generated setup under another home, as when a Mac launches Linux.
 cp "${BOAT_LOG}.setup" "$TMP/new-setup.sh"
 mkdir -p "$TMP/remote/bin" "$TMP/remote/.config/devbox" "$TMP/remote/repos/backend" "$TMP/remote/repos/frontend"
@@ -399,7 +469,7 @@ cat >"$TMP/remote/bin/sudo" <<'EOF'
 printf 'sudo: %s\n' "$*" >>"$REMOTE_LOG"
 if [ "$*" = 'install -m0755 /dev/stdin /usr/local/bin/devbox' ]; then
   cat >"$HOME/refreshed-devbox"
-  grep -q '^cmd_prime()' "$HOME/refreshed-devbox" || exit 112
+  grep -q 'devbox prime' "$HOME/refreshed-devbox" || exit 112
   printf 'controller-refreshed\n' >>"$REMOTE_LOG"
   exit 0
 fi
@@ -530,15 +600,23 @@ PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG=
 expect "resume propagates stack startup failure" "^exit 95" "$TMP/resume-up-failed.out"
 expect_not "resume does not warm after failed startup" "^warm:" "$TMP/remote.log"
 expect_not "resume does not announce ready on startup failure" "ready:" "$TMP/resume-up-failed.out"
-pool "$TMP/new-dup.out" new para-key
-expect "new refuses a feature that has a box" "already has box devbox-2" "$TMP/new-dup.out"
+pool "$TMP/new-dup.out" new scratch
+expect "new refuses a name that already has a box" "box 'scratch' already exists (bx_other0000" "$TMP/new-dup.out"
+expect "a duplicate name points at resume" "devbox resume scratch" "$TMP/new-dup.out"
+expect_not "a duplicate name creates nothing" '^--json --no-update new ' "$BOAT_LOG"
+pool "$TMP/new-dup-legacy.out" new old-feature
+expect "new refuses a feature held by a stopped older box" "already has box devbox-1" "$TMP/new-dup-legacy.out"
+expect_not "a duplicate feature creates nothing" '^--json --no-update new ' "$BOAT_LOG"
 pool "$TMP/new-bad.out" new "Bad Name"
 expect "new rejects a bad feature name" "feature must be a short lowercase name" "$TMP/new-bad.out"
-# A stopped feature keeps its slot; a fully retained pool cannot accept new work.
+pool "$TMP/new-dot.out" new has.dot
+expect "new rejects a name that is not one DNS label" "feature must be a short lowercase name" "$TMP/new-dot.out"
+pool "$TMP/new-reserved.out" new devbox
+expect "new refuses the original VM's name" "'devbox' is reserved" "$TMP/new-reserved.out"
+# There is no pool size: six stopped boxes do not block a seventh.
 jq '{sandboxes: [range(1; 7) | {id: ("bx_slot" + tostring), name: ("devbox-" + tostring), state: "stopped", type: "large"}]}' "$BOAT_LIST" >"$TMP/pool/full.json"
 BOAT_LIST="$TMP/pool/full.json" pool "$TMP/new-full.out" new extra-feature
-expect "six stopped features exhaust retained slots" "all 6 retained feature slots are taken" "$TMP/new-full.out"
-expect_not "capacity error does not claim stop frees a slot" "stop one" "$TMP/new-full.out"
+expect "six existing boxes do not block another" "extra-feature ready" "$TMP/new-full.out"
 TMPDIR="$TMP/private-credential-temps" FAKE_SETUP_FAIL=1 pool "$TMP/new-failed.out" new failed-setup
 expect "nested setup failure is reported" "test bootstrap failure" "$TMP/new-failed.out"
 expect "nested setup failure exits non-zero" "^exit 1" "$TMP/new-failed.out"
@@ -546,9 +624,9 @@ if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credent
 TMPDIR="$TMP/private-credential-temps" FAKE_CREATE_FAIL=1 pool "$TMP/new-create-error.out" new failed-create
 expect "new create failure exits non-zero" '^exit 1' "$TMP/new-create-error.out"
 if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "failed new create removes its private credential temp"; else fail "failed new create removes its private credential temp"; fi
-TMPDIR="$TMP/private-credential-temps" FAIL_SETUP_CAT=1 pool "$TMP/new-unhandled-error.out" new unhandled-error
-expect "unhandled new command failure exits non-zero" '^exit 25' "$TMP/new-unhandled-error.out"
-if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "unhandled new error cleans temp after local scope unwinds"; else fail "unhandled new error cleans temp after local scope unwinds"; fi
+TMPDIR="$TMP/private-credential-temps" FAKE_CREATE_INTERRUPT=1 pool "$TMP/new-interrupted.out" new interrupted
+expect "an interrupted new exits with the signal's status" '^exit 143' "$TMP/new-interrupted.out"
+if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "an interrupted new removes its private credential temp"; else fail "an interrupted new removes its private credential temp"; fi
 FAKE_HYDRATION_ERROR=1 pool "$TMP/new-hydration-error.out" new failed-hydration
 expect "new rejects hydration failure" '^exit 1' "$TMP/new-hydration-error.out"
 expect_not "new never releases a box whose hydration failed" '^--json --no-update exec ' "$BOAT_LOG"
@@ -556,6 +634,82 @@ FAKE_RELEASE_FAIL=1 pool "$TMP/new-release-error.out" new failed-release
 expect "new validates marker command exit status" 'hydration release command failed' "$TMP/new-release-error.out"
 expect "failed marker release blocks readiness" '^exit 1' "$TMP/new-release-error.out"
 expect_not "failed marker release never announces ready" 'ready for' "$TMP/new-release-error.out"
+
+# open: forward the fixed local Portal port, or just print a tailnet address.
+pool "$TMP/open.out" open scratch
+expect "open forwards the box's Portal port to this machine" '^-N -o ExitOnForwardFailure=yes .*-L 127.0.0.1:8078:127.0.0.1:8078 user@scratch.ratfish-drum.ts.net$' "$SSH_LOG"
+expect "open prints the fixed local address" 'scratch Portal: http://localhost:8078' "$TMP/open.out"
+FAKE_PORTAL=https://devbox-1.ratfish-drum.ts.net:3443 pool "$TMP/open-tailnet.out" open old-feature
+expect "open prints a tailnet Portal as is" 'Portal:  https://devbox-1.ratfish-drum.ts.net:3443' "$TMP/open-tailnet.out"
+expect_not "a tailnet Portal is not forwarded" '^-N ' "$SSH_LOG"
+FAKE_PORTAL= pool "$TMP/open-noplan.out" open scratch
+expect "open explains a box with no Portal plan" 'has no saved Portal plan' "$TMP/open-noplan.out"
+
+# done: push, check, ask, then delete.
+pool "$TMP/done.out" done scratch --yes
+expect "done pushes the box's work first" "devbox.*handoff" "$SSH_LOG"
+expect "done signs the box out of Tailscale" "tailscale.*logout" "$SSH_LOG"
+expect "done unlinks the box's T3 environment" '^environment unlink env_scratch1$' "$T3_LOG"
+expect_not "done leaves other T3 environments linked" 'unlink env_other001' "$T3_LOG"
+expect "done revokes the box's key" '^--json --no-update api-key revoke key_scratch1$' "$BOAT_LOG"
+expect_not "done leaves other keys alone" 'revoke key_phone001' "$BOAT_LOG"
+expect "done deletes the box" '^delete bx_other0000 --yes$' "$BOAT_LOG"
+expect "done reports the deletion" 'scratch deleted' "$TMP/done.out"
+expect "done says the tailnet name is still held" "Tailscale still lists 'scratch'" "$TMP/done.out"
+FAKE_HANDOFF='  REPORT  /home/user/code/aomi: detached HEAD, 0 changed, 1 unpushed' pool "$TMP/done-unpushed.out" done scratch --yes
+expect "done refuses while work is unpushed" 'still holds work that is not pushed' "$TMP/done-unpushed.out"
+expect "done shows what is unpushed" 'detached HEAD, 0 changed, 1 unpushed' "$TMP/done-unpushed.out"
+expect_not "unpushed work blocks the delete" '^delete ' "$BOAT_LOG"
+expect_not "unpushed work keeps the key" 'api-key revoke' "$BOAT_LOG"
+FAKE_HANDOFF_FAIL=1 pool "$TMP/done-handoff-failed.out" done scratch --yes
+expect "a failed handoff blocks the delete" 'nothing was deleted' "$TMP/done-handoff-failed.out"
+expect_not "a failed handoff deletes nothing" '^delete ' "$BOAT_LOG"
+FAKE_STATE=stopped pool "$TMP/done-stopped.out" done old-feature --yes
+expect "done refuses a stopped box it cannot check" 'devbox-1 is stopped, so its work cannot be checked' "$TMP/done-stopped.out"
+expect_not "a stopped box is not deleted unchecked" '^delete ' "$BOAT_LOG"
+FAKE_STATE=stopped pool "$TMP/done-force.out" done old-feature --yes --force
+expect "--force deletes a stopped box" '^delete bx_slot10000 --yes$' "$BOAT_LOG"
+expect_not "--force on a stopped box does not SSH into it" 'user@' "$SSH_LOG"
+pool "$TMP/done-noconfirm.out" done scratch </dev/null
+expect "done without a terminal needs --yes" 'rerun with --yes' "$TMP/done-noconfirm.out"
+expect_not "an unconfirmed done deletes nothing" '^delete ' "$BOAT_LOG"
+pool "$TMP/done-devbox.out" done devbox --yes
+expect "done refuses the original VM" "'devbox' is the original VM" "$TMP/done-devbox.out"
+expect_not "the original VM is never deleted" '^delete ' "$BOAT_LOG"
+FAKE_DELETE_FAIL=1 pool "$TMP/done-delete-failed.out" done scratch --yes
+expect "a failed delete is reported" 'boat delete failed' "$TMP/done-delete-failed.out"
+expect_not "a failed delete never announces deletion" 'scratch deleted' "$TMP/done-delete-failed.out"
+
+# idle: extend the box while it is in use, do nothing when it is not.
+DEVBOX_BOX_ID=bx_self0001 pool "$TMP/idle-quiet.out" idle
+expect "idle reports no activity" 'no activity' "$TMP/idle-quiet.out"
+expect_not "an unused box is not extended" ' extend ' "$BOAT_LOG"
+FAKE_T3_CONN=1 DEVBOX_BOX_ID=bx_self0001 pool "$TMP/idle-t3.out" idle
+expect "a connected T3 client counts as in use" 'in use (t3)' "$TMP/idle-t3.out"
+expect "a box in use is extended to the idle window" '^--json --no-update extend bx_self0001 --ttl 7200$' "$BOAT_LOG"
+FAKE_SSH=1 DEVBOX_BOX_ID=bx_self0001 pool "$TMP/idle-ssh.out" idle
+expect "an SSH session counts as in use" 'in use (ssh)' "$TMP/idle-ssh.out"
+mkdir -p "$TMP/pool/home/.t3/userdata/logs/provider"
+touch "$TMP/pool/home/.t3/userdata/logs/provider/events.fixture.log"
+DEVBOX_BOX_ID=bx_self0001 pool "$TMP/idle-agent.out" idle
+expect "a recent agent event counts as in use" 'in use (agent)' "$TMP/idle-agent.out"
+touch -d '30 minutes ago' "$TMP/pool/home/.t3/userdata/logs/provider/events.fixture.log"
+DEVBOX_BOX_ID=bx_self0001 pool "$TMP/idle-agent-old.out" idle
+expect "an old agent event does not count" 'no activity' "$TMP/idle-agent-old.out"
+FAKE_T3_CONN=1 DEVBOX_IDLE_SIGNALS="agent ssh" DEVBOX_BOX_ID=bx_self0001 pool "$TMP/idle-signals.out" idle
+expect "a signal left out of DEVBOX_IDLE_SIGNALS is ignored" 'no activity' "$TMP/idle-signals.out"
+FAKE_SSH=1 DEVBOX_IDLE_SECONDS=3600 DEVBOX_BOX_ID=bx_self0001 pool "$TMP/idle-window.out" idle
+expect "the idle window is configurable" '^--json --no-update extend bx_self0001 --ttl 3600$' "$BOAT_LOG"
+FAKE_SSH=1 DEVBOX_BOX_ID=bx_self0001 pool "$TMP/idle-dry.out" idle --dry-run
+expect "a dry run reports activity" 'in use (ssh); dry run' "$TMP/idle-dry.out"
+expect_not "a dry run extends nothing" ' extend ' "$BOAT_LOG"
+FAKE_SSH=1 FAKE_EXTEND_FAIL=1 DEVBOX_BOX_ID=bx_self0001 pool "$TMP/idle-failed.out" idle
+expect "a failed extend exits non-zero" '^exit 1' "$TMP/idle-failed.out"
+expect "a failed extend says why" 'boat extend failed: not signed in' "$TMP/idle-failed.out"
+BOAT_ID= FAKE_SSH=1 pool "$TMP/idle-noid.out" idle
+expect "idle needs the box id" 'no box id' "$TMP/idle-noid.out"
+DEVBOX_IDLE_SIGNALS="t3 typo" DEVBOX_BOX_ID=bx_self0001 pool "$TMP/idle-badsignal.out" idle
+expect "an unknown signal is rejected" "unknown idle signal 'typo'" "$TMP/idle-badsignal.out"
 
 # A separate token ref for the box, read through op.
 DEVBOX_OP_TOKEN_REF="op://Employee/box token/credential" pool "$TMP/new-ref.out" new other-thing
@@ -581,9 +735,9 @@ expect "golden stops the build box" "^stop bx_new00001 --yes" "$BOAT_LOG"
 TMPDIR="$TMP/private-credential-temps" FAKE_CREATE_FAIL=1 pool "$TMP/golden-create-error.out" golden
 expect "golden create failure exits non-zero" '^exit 1' "$TMP/golden-create-error.out"
 if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "failed golden removes its private credential temp"; else fail "failed golden removes its private credential temp"; fi
-TMPDIR="$TMP/private-credential-temps" FAIL_SETUP_CAT=1 pool "$TMP/golden-unhandled-error.out" golden
-expect "unhandled golden command failure exits non-zero" '^exit 25' "$TMP/golden-unhandled-error.out"
-if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "unhandled golden error cleans temp after local scope unwinds"; else fail "unhandled golden error cleans temp after local scope unwinds"; fi
+TMPDIR="$TMP/private-credential-temps" FAKE_CREATE_INTERRUPT=1 pool "$TMP/golden-interrupted.out" golden
+expect "an interrupted golden exits with the signal's status" '^exit 143' "$TMP/golden-interrupted.out"
+if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "an interrupted golden removes its private credential temp"; else fail "an interrupted golden removes its private credential temp"; fi
 pool "$TMP/golden-warm.out" golden --warm
 cp "${BOAT_LOG}.setup" "$TMP/golden-setup.sh"
 mkdir -p "$TMP/build-home/.devbox-golden" "$TMP/build-home/code/devbox/.git" "$TMP/build-home/code/devbox/bin" "$TMP/build-home/code/product-mono" "$TMP/build-home/bin"
@@ -615,7 +769,7 @@ echo "golden credential scan"
 # Run the actual golden doctor against a cloned source tree. Stubs only
 # isolate host services; the recursive credential scan is the production one.
 mkdir -p "$TMP/golden/code/devbox" "$TMP/golden/code/product-mono/.git" "$TMP/golden/code/aomi/.git" "$TMP/golden/bin"
-cp -R "$REPO/bin" "$REPO/tests" "$TMP/golden/code/devbox/"
+cp -R "$REPO/bin" "$REPO/src" "$REPO/tests" "$TMP/golden/code/devbox/"
 printf 'ops_copy_and_modify_an_ordinary_identifier\n' >"$TMP/golden/code/example.rs"
 cat >"$TMP/golden/bin/gh" <<'EOF'
 #!/usr/bin/env bash
@@ -717,7 +871,14 @@ join_box() {
 seed_join
 mkdir -p "$TMP/join/home/.local/state/devbox/ssh-host-keys"
 printf 'inherited golden identity\n' >"$TMP/join/home/.local/state/devbox/ssh-host-keys/ssh_host_ed25519_key"
+printf 'ssh-ed25519 AAAAFIXTUREKEY controller\n' >"$TMP/join/home/.devbox-new/controller.pub"
 if join_box join >"$TMP/join-first.out" 2>&1; then pass "child join authenticates Codex"; else fail "child join authenticates Codex"; fi
+expect "join trusts the creating host's SSH key" '^ssh-ed25519 AAAAFIXTUREKEY controller$' "$TMP/join/home/.ssh/authorized_keys"
+if [ "$(stat -c '%a' "$TMP/join/home/.ssh/authorized_keys")" = 600 ]; then pass "authorized_keys stays private"; else fail "authorized_keys stays private"; fi
+seed_join
+printf 'ssh-ed25519 AAAAFIXTUREKEY controller\n' >"$TMP/join/home/.devbox-new/controller.pub"
+join_box join >"$TMP/join-key-again.out" 2>&1 || fail "second join with the same key succeeds"
+if [ "$(grep -c AAAAFIXTUREKEY "$TMP/join/home/.ssh/authorized_keys")" = 1 ]; then pass "a repeated join does not duplicate the key"; else fail "a repeated join does not duplicate the key"; fi
 if python3 - "$TMP/join/home/.t3/userdata/settings.json" <<'PY'
 import json, sys
 settings = json.load(open(sys.argv[1]))
@@ -767,6 +928,14 @@ seed_join
 if FAIL_HOST_KEYS=1 join_box join >"$TMP/join-hostkey-failed.out" 2>&1; then fail "host-key generation failure blocks join"; else pass "host-key generation failure blocks join"; fi
 expect_not "failed host-key generation does not persist inherited keys" 'restart devbox-boot.service' "$JOIN_SYSTEM_LOG"
 if [ ! -e "$TMP/join/home/.config/devbox/ssh-identity-ready" ]; then pass "failed host-key generation does not mark identity ready"; else fail "failed host-key generation does not mark identity ready"; fi
+seed_join
+cat >"$TMP/join/bin/tailscale" <<'EOF'
+#!/bin/sh
+[ "$1" = status ] && echo '{"Self":{"DNSName":"devbox-3-1.ratfish-drum.ts.net."}}'
+exit 0
+EOF
+if join_box join >"$TMP/join-name-taken.out" 2>&1; then fail "a taken tailnet name blocks join"; else pass "a taken tailnet name blocks join"; fi
+expect "a taken tailnet name says what to remove" "joined the tailnet as devbox-3-1.ratfish-drum.ts.net, not devbox-3.ratfish-drum.ts.net" "$TMP/join-name-taken.out"
 
 echo
 python3 "$REPO/tests/prime.py" || FAILED=1
