@@ -24,6 +24,10 @@ devbox turns a fresh boat.dev VM into Cecilia's Rust build host and hands work b
 | `devbox doctor --golden` | VM | Checks that nothing is signed in and no token-shaped string sits in `$HOME`. |
 | `devbox boot <user>` | VM, systemd | Restores what a boat resume drops. The `devbox-boot` unit runs it. |
 
+## Requesting a box from another box
+
+Invoke `$devbox` in a feature-box T3 thread to have the agent delegate provisioning to Cecilia's Mac through the connected T3 Mac tools or a linked Mac environment. The Mac must be awake and reachable. The skill returns the new box's details in the original thread; open a thread on the new box to work there. Controller credentials stay on the Mac. This is agent routing using T3's existing delegation tools; shell commands on a feature box still execute locally. See [the devbox skill](skills/devbox/SKILL.md#request-another-box-from-this-thread) for the routing and connection flow.
+
 ## Setup
 
 1. Create the 1Password service account: Developer, then Service Account, read access to "Aomi Dev" only. Vault access is fixed at creation.
