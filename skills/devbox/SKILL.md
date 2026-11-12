@@ -17,9 +17,20 @@ Check first, because the commands differ.
 |---|---|---|
 | The Mac (Neo) | `uname` prints `Darwin` | Everything. This is the normal place to create and delete boxes. |
 | The original box, `devbox` | `hostname` or `~/.config/devbox/env` says `devbox` | `new`, `list`, `stop`, `resume`, `done` for other boxes. It cannot pair the Mac's T3 app or run `open`. |
-| A feature box | `~/.devbox-new/name` exists and holds the box name | `handoff`, `doctor`, `warm`. Do not create or delete boxes from here; it has no Boat login for that. |
+| A feature box | `~/.devbox-new/name` exists and holds the box name | Run `handoff`, `doctor`, `warm` locally. Route requests to create or manage other boxes to the Mac using the workflow below. |
 
 The original box named `devbox` is special. Every command refuses it as a target. Never stop, delete or rename it unless Cecilia says so in this conversation.
+
+## Request another box from this thread
+
+`$devbox` works from a feature-box thread too. The agent routes the request through T3; a bare `devbox new` in the feature box's shell still runs locally and cannot provision another box.
+
+1. Identify the current host and feature name. On the Mac or original controller, run the lifecycle command directly. On a feature box, use the connected **T3 Mac** tools to read the Mac environment identity. If those tools are unavailable, use `t3_environment_links` and select Cecilia's Mac (Neo) by its returned identity, retaining its `environmentId`. Do not assume that the Mac linking A also gives A a link back to the Mac.
+2. Use that controller's `orchestrator_capabilities`, then `delegate_task` with `mode: "wait"`, `isolation: "shared"`, and the verified Mac `environmentId` in `target`. Keep the current provider/model and permissions; if unavailable, report the constraint. This skill explicitly authorizes one controller delegate for the requested lifecycle action. Keep this conversation on A; provisioning B does not move this thread or start a development thread on B.
+3. Give the delegate the exact requested feature name and action, current box A's name, and any user constraints. For creation: read the controller's devbox skill, run `devbox list`, create B with `devbox new B` if absent, resume it if stopped, or return the existing running box. For other actions, run only the requested lifecycle command on the named target. Do not stop or delete A as part of creating B. Keep Boat, 1Password and Tailscale management credentials on the controller.
+4. Ask the delegate to return the command outcome, B's name, SSH address, T3 connection/project details, and any remaining desktop pairing step. Follow the task's returned wait/continuation instructions and report the completed result in this thread. An accepted task or opened pairing URL alone is not completion. After a timeout or uncertain result, recover the existing task before submitting another create request.
+
+If the Mac is not linked, use `t3_environment_link` with hint `Cecilia's Mac (Neo)` to present the connection card. If it is offline, tell Cecilia to wake it and make T3 reachable. Resume after the connection is available. Do not silently switch controllers or install management credentials on A. The original `devbox` can be used instead when Cecilia requests it and its required controller credentials are available; Mac desktop pairing still needs the Mac.
 
 ## Lifecycle
 
