@@ -1,4 +1,4 @@
-import { readdirSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { die } from "../core/errors";
 import { capture, must, probe, shq, succeeds } from "../core/proc";
 
@@ -38,6 +38,15 @@ export async function boot(args: string[]): Promise<void> {
     `mkdir -p ${shq(`${home}/.cache`)} ${shq(`${home}/.local/state/aomi-dev`)} && ` +
       `{ [ -e ${shq(`${home}/.cache/aomi-dev`)} ] || ln -s ${shq(`${home}/.local/state/aomi-dev`)} ${shq(`${home}/.cache/aomi-dev`)}; }`,
   ]);
+
+  // boat resets the OS hostname on every resume. A box made by `devbox new`
+  // recorded its name at join; put it back so T3 keeps showing that name.
+  let ownEnv = "";
+  try {
+    ownEnv = readFileSync(`${home}/.config/devbox/env`, "utf8");
+  } catch {}
+  const named = /^DEVBOX_TS_HOSTNAME=([a-z0-9-]+)$/m.exec(ownEnv)?.[1];
+  if (named !== undefined) await succeeds(["hostnamectl", "set-hostname", named]);
 
   // boat regenerates SSH host keys on every resume, which trips known_hosts
   // on every client. Keep the first set in the persistent home and restore it.

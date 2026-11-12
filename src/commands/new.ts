@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import setupTemplate from "../assets/new-setup.sh" with { type: "text" };
 import { boat, boatError, boxIdByName, boxInfo, createdId, waitHydrated, waitSetup } from "../boat";
-import { boxUrl, grantBoxKey, legacyBoxFor, linkBox, tailnetHost } from "../box";
+import { boxUrl, grantBoxKey, legacyBoxFor, linkBox, pairApp, tailnetHost } from "../box";
 import type { Config } from "../core/config";
 import { die } from "../core/errors";
 import { hasContent, withTempDir, writePrivate } from "../core/files";
@@ -128,6 +128,7 @@ export async function create(cfg: Config, args: string[]): Promise<void> {
     warn(`${name} has no boat key, so it stops ${cfg.boxTtl}s after each start even while in use`);
   }
   if (!(await linkBox(cfg, name))) warn(`T3 link skipped; link ${name} by hand with t3 environment link`);
+  if (!(await pairApp(cfg, name)) && process.platform === "darwin") warn(`T3 app not paired; add ${name} under Settings > Connections`);
 
   say();
   log(`${name} ready`);
