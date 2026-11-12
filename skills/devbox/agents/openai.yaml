@@ -1,0 +1,4 @@
+interface:
+  display_name: "Devbox"
+  short_description: "Create, use, close and account for on-demand boat.dev development boxes"
+  default_prompt: "Use $devbox to make a box for this work, and close it when the work is pushed."

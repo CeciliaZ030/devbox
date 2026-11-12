@@ -66,6 +66,8 @@ Each feature gets its own box running the whole stack: Portal, both Edges, backe
 
 Claude Code, Codex and T3 Code (which runs both) read `~/.claude/skills` and `~/.codex/skills`. On the Mac every entry is a symlink that `~/.agents/bin/skills-sync` resolves from one home, `~/.agents`. `devbox skills` on the Mac copies that home to the VM over rsync and runs the same script there, so both hosts see the same list. Repos not cloned on the VM (aomi-design, aomi-sdk) still serve skills from the pushed snapshot. The VM keeps its own `boat` skill and T3's `synced` bundle untouched. Settings: `DEVBOX_SSH_TARGET` (default `user@devbox.ratfish-drum.ts.net`), `DEVBOX_SSH_KEY` (default `~/.ssh/ascii_box_ed25519`).
 
+The `devbox` skill in `skills/devbox` tells agents how to create, use, close and account for boxes. On the Mac, `~/.claude/skills/devbox` and `~/.codex/skills/devbox` link to it in this checkout. `join` writes the same text onto every new box, so agents there have it too.
+
 ## Handoff contract
 
 Agents push at the end of each turn on `cecilia/<provider>/<work>` branches. `devbox handoff` scans `~/Code` and `~/Code/.worktrees` (Mac) or `~/code` and `~/code/.worktrees` (VM), commits `wip: devbox handoff from <host>` on dirty `cecilia/*` branches and pushes them. It never force-pushes or stashes, and prints a `REPORT` line for anything it leaves alone. `DEVBOX_ROOTS` overrides the scan roots.

@@ -1,0 +1,90 @@
+---
+name: devbox
+description: Create, use, stop, resume and delete Cecilia's on-demand boat.dev development boxes with the `devbox` command, and account for what they cost. Use whenever work needs a full Aomi stack or a Linux build host, when asked to spin up, open, stop, resume, close, clean up or list a devbox or sandbox, when a box is unreachable or "reconnecting" in T3, when asked what boxes exist or what they cost, or before running any raw `boat` command against a box.
+---
+
+# devbox
+
+A devbox is a boat.dev VM with the whole Aomi stack on it. There is no pool and no fixed number. Make one box per piece of work, named after the work, and delete it when the work is pushed.
+
+`devbox` is the only tool for this. Do not reach for raw `boat new`, `boat delete` or `boat extend` on a box: they skip the steps below that keep keys, T3 links and git work straight. Read-only `boat` commands (`boat list --all`, `boat billing`) are fine.
+
+## Where you are
+
+Check first, because the commands differ.
+
+| You are on | How to tell | What you may run |
+|---|---|---|
+| The Mac (Neo) | `uname` prints `Darwin` | Everything. This is the normal place to create and delete boxes. |
+| The original box, `devbox` | `hostname` or `~/.config/devbox/env` says `devbox` | `new`, `list`, `stop`, `resume`, `done` for other boxes. It cannot pair the Mac's T3 app or run `open`. |
+| A feature box | `~/.devbox-new/name` exists and holds the box name | `handoff`, `doctor`, `warm`. Do not create or delete boxes from here; it has no Boat login for that. |
+
+The original box named `devbox` is special. Every command refuses it as a target. Never stop, delete or rename it unless Cecilia says so in this conversation.
+
+## Lifecycle
+
+```
+devbox new <feature>      # about 15 min; box, stack, T3 link, T3 app project
+devbox open <feature>     # Mac only; Portal at http://localhost:8078 until Ctrl-C
+devbox stop <feature>     # snapshot and stop; costs nothing while stopped
+devbox resume <feature>   # about 2 min; restarts and warms the stack
+devbox done <feature>     # pushes work, then deletes the box
+devbox list               # every box: state, hours, cost
+```
+
+**Naming.** `<feature>` is one DNS label: lowercase letters, digits and hyphens, at most 40 characters. It becomes the box name, the tailnet host `<feature>.ratfish-drum.ts.net`, the T3 project name and the branch `cecilia/claude/<feature>` in both repos. Pick the name of the work (`fix-login`), not a number.
+
+**Before `new`.** Run `devbox list`. If a box for this work already exists, stopped or not, `resume` it; `new` refuses a name that is taken.
+
+**Working on it.** In T3, pick the project named `<feature>`. Over SSH: `ssh -i ~/.ssh/ascii_box_ed25519 user@<feature>.ratfish-drum.ts.net`. Code is in `~/code/product-mono` and `~/code/aomi`. Use the `aomi-workflow` skill for the stack itself.
+
+**The Portal.** Every box serves it on its own `http://localhost:8078`. `devbox open <feature>` forwards that to the Mac, one box at a time. Privy, Para and Better Auth all accept that one address, so no box needs its own registration. Do not switch a box to a tailnet URL to work around a sign-in problem; that address is not registered anywhere.
+
+## Idle stop
+
+A box stops by itself two hours after its last use. A timer on the box checks every five minutes for a connected T3 client, a recent agent turn or an open SSH session, and pushes the stop time out while any is present. So:
+
+- Do not extend a box's lifetime by hand, and do not stop a box just to save money mid-task.
+- A T3 app left open on an awake Mac counts as use and keeps its boxes on. If a box must stop while T3 stays open, run `devbox stop <feature>`.
+- A stopped box is not a failure. `devbox resume <feature>` brings it back with its disk intact. Stopped disks are kept 14 days, then gone.
+
+## Closing a box
+
+`devbox done <feature>` is the only way to delete one. It runs `devbox handoff` on the box and refuses if anything is unpushed, then signs the box out of Tailscale, unlinks it from T3, revokes its Boat key and deletes it. Add `--yes` to skip typing the name. Use `--force` only for a box that is stopped and whose work you have confirmed is already on GitHub.
+
+If `done` refuses, read its `REPORT` lines. Each names a checkout it would not push. Fix that checkout (commit on a `cecilia/*` branch, or discard what is disposable), then run `done` again. Never delete the box another way to get past a refusal.
+
+`done` leaves two things behind that no command can remove. After every `done`, tell Cecilia both, by name:
+
+1. **Tailscale** still lists `<feature>` as an offline machine. The name cannot be reused until it is removed in the Tailscale admin console (Machines, the box's menu, Remove).
+2. **The T3 app** on the Mac still lists the box as a backend. Remove it under Settings, Connections.
+
+## Bookkeeping
+
+Boat is the ledger. Do not keep a list of boxes in a file, a note or a repo; it goes stale the moment a box stops itself.
+
+- **What exists:** `devbox list` shows every box with state, hours and cost this month. `boat list --all` is the raw version; plain `boat list` hides stopped boxes.
+- **What it costs:** a `large` box is about $0.072 per hour while on and $0 while stopped. The plan covers about 278 large-box hours a month. `boat billing` and `boat usage` show the balance.
+- **Whose box:** the name is the feature, and the branch `cecilia/claude/<feature>` on GitHub holds its work. That is the whole record.
+- **Keys:** each box has one Boat key named `devbox-<feature>`, limited to that box. `boat api-key list` should show one per live box and none for deleted ones. A leftover `devbox-<name>` key with no box is safe to revoke.
+
+When asked for a status, report from `devbox list` run just now, not from memory or an earlier message.
+
+At the end of a piece of work, do the tidy-up in this order: push (`devbox handoff` on the box, or just let `done` do it), `devbox done <feature>`, confirm with `devbox list` that the box is gone, then tell Cecilia the two leftovers above.
+
+Boxes named `devbox-2`, `devbox-4`, `golden-build` and `archive-…` predate this scheme or belong to the snapshot build. Leave them alone unless asked.
+
+## When something is off
+
+- **T3 says a box is "reconnecting".** The box most likely stopped itself. Check `devbox list`; if it is stopped, `devbox resume <feature>`.
+- **`new` or `join` fails with "joined the tailnet as `<name>`-1".** An old machine still holds the name in Tailscale. Remove it in the admin console, or pick another name.
+- **`new` fails partway.** The box stays up for inspection. Read `~/.devbox-new/setup.log` on it, then `devbox done <feature>` once you have what you need, and say so.
+- **Port 8078 is busy on the Mac.** Another `devbox open` is running. Only one box's Portal can be open at a time; stop the other with Ctrl-C.
+- **A box has no Boat key** (`new` warns about it). Its idle timer cannot extend it, so it stops two hours after each start even while in use. `devbox resume <feature>` grants the key again.
+
+## What not to do
+
+- Do not create a box for a five-minute check that the Mac or the current box can do.
+- Do not reuse one box for unrelated work to save the 15 minutes. The name stops matching the work and `done` becomes unsafe.
+- Do not leave a finished box stopped "just in case". Its work is in git; delete it.
+- Do not put secrets on a box by hand. `new` installs what a box needs from 1Password.
