@@ -6,10 +6,12 @@ import { boxUrl, grantBoxKey, legacyBoxFor, linkBox, pairApp, tailnetHost } from
 import type { Config } from "../core/config";
 import { die } from "../core/errors";
 import { hasContent, withTempDir, writePrivate } from "../core/files";
-import { log, say, warn } from "../core/out";
+import { log, say } from "../core/out";
 import { capture, have, probe, run } from "../core/proc";
 import { selfArtifact } from "../core/self";
 import { opWithToken } from "./op";
+import { subscriptionCache } from "./auth";
+import { devicesFor, tailnet } from "../tailscale";
 
 /** A gh token for this host: the devbox login first, then gh's default login. */
 export async function ghToken(cfg: Config): Promise<string> {
@@ -47,6 +49,21 @@ async function writeCredentials(cfg: Config, tmp: string): Promise<void> {
   writePrivate(join(tmp, "ts-authkey"), `${key.stdout}\n`);
 
   writePrivate(join(tmp, "gh-token"), `${await ghToken(cfg)}\n`);
+  const cacheFile = cfg.get("DEVBOX_CODEX_AUTH_FILE") ?? `${cfg.codexHome}/auth.json`;
+  if (!hasContent(cacheFile) || !subscriptionCache(readFileSync(cacheFile, "utf8"))) {
+    die("sign in to ChatGPT with Codex on this controller first; DEVBOX_CODEX_AUTH_FILE can select its auth.json");
+  }
+  writePrivate(join(tmp, "codex-auth.json"), readFileSync(cacheFile, "utf8"));
+  const claudeFile = cfg.get("DEVBOX_CLAUDE_TOKEN_FILE");
+  let claudeToken = claudeFile ? readFileSync(claudeFile, "utf8").trim() : "";
+  if (!claudeToken) {
+    const ref = cfg.get("DEVBOX_CLAUDE_TOKEN_REF") ?? "op://Employee/Claude Code subscription/credential";
+    const result = await capture(["op", "read", ref], { stderr: "ignore", env: { OP_SERVICE_ACCOUNT_TOKEN: undefined } });
+    if (!result.ok) die("create a Claude subscription token with claude setup-token and set DEVBOX_CLAUDE_TOKEN_REF or DEVBOX_CLAUDE_TOKEN_FILE");
+    claudeToken = result.stdout;
+  }
+  if (!claudeToken.startsWith("sk-ant-oat") || /\s/.test(claudeToken)) die("expected a Claude subscription OAuth token, not an API key");
+  writePrivate(join(tmp, "claude-token"), `${claudeToken}\n`);
 }
 
 /** The script boat runs on the box once it is up. */
@@ -91,6 +108,8 @@ export async function create(cfg: Config, args: string[]): Promise<void> {
   const id = await withTempDir(async (tmp) => {
     log(`${name} for '${feature}': reading credentials`);
     await writeCredentials(cfg, tmp);
+    const api = await tailnet(cfg);
+    if (devicesFor(await api.devices(), tailnetHost(cfg, name)).length) die(`Tailscale still owns ${name}; run devbox down ${name} --yes before reusing it`);
     writeFileSync(join(tmp, "name"), `${name}\n`);
     writeFileSync(join(tmp, "feature"), `${feature}\n`);
     // This host's public SSH key, so the box lets it in. One line, not a secret.
@@ -105,6 +124,8 @@ export async function create(cfg: Config, args: string[]): Promise<void> {
       "--file", `.devbox-new/devbox=${tool}`,
       "--file", `.devbox-new/op.env=${join(tmp, "op.env")}`,
       "--file", `.devbox-new/ts-authkey=${join(tmp, "ts-authkey")}`,
+      "--file", `.devbox-new/codex-auth.json=${join(tmp, "codex-auth.json")}`,
+      "--file", `.devbox-new/claude-token=${join(tmp, "claude-token")}`,
       "--file", `.devbox-new/gh-token=${join(tmp, "gh-token")}`,
       "--file", `.devbox-new/name=${join(tmp, "name")}`,
       "--file", `.devbox-new/feature=${join(tmp, "feature")}`,
@@ -125,13 +146,13 @@ export async function create(cfg: Config, args: string[]): Promise<void> {
     die(`setup failed on ${name} (${id}); it stays up for inspection`);
   }
   if (!(await grantBoxKey(cfg, { id, name }))) {
-    warn(`${name} has no boat key, so it stops ${cfg.boxTtl}s after each start even while in use`);
+    die(`${name} has no working idle key; not ready. Run devbox resume ${name} to repair it`);
   }
-  if (!(await linkBox(cfg, name))) warn(`T3 link skipped; link ${name} by hand with t3 environment link`);
-  if (!(await pairApp(cfg, name)) && process.platform === "darwin") warn(`T3 app not paired; add ${name} under Settings > Connections`);
+  if (!(await linkBox(cfg, name))) die(`T3 link failed; ${name} is not ready`);
+  if (!(await pairApp(cfg, name)) && process.platform === "darwin") die(`T3 app pairing could not start; add ${name} under Settings > Connections`);
 
   say();
-  log(`${name} ready`);
+  log(`${name} services ready; verify the requested desktop pairing in T3`);
   say(cfg.expose === "local" ? `    Portal:  devbox open ${name}, then ${portal}` : `    Portal:  ${portal}`);
   say(`    SSH:     ssh user@${tailnetHost(cfg, name)}`);
   say(`    Branch:  ${cfg.branchPrefix}/${feature}`);

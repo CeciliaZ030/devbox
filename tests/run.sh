@@ -191,7 +191,7 @@ case "$cmd" in
   list)
     # The real CLI defaults to running boxes; retained stopped boxes need --all.
     case " $* " in
-      *' --all '*) cat "${BOAT_LIST:?}" ;;
+      *' --all '*) jq --arg id "$(cat "${BOAT_LOG}.deleted" 2>/dev/null || true)" '.sandboxes |= map(select(.id != $id))' "${BOAT_LIST:?}" ;;
       *) jq '.sandboxes |= map(select(.state != "stopped"))' "${BOAT_LIST:?}" ;;
     esac
     ;;
@@ -249,6 +249,7 @@ case "$cmd" in
     esac
     ;;
   delete)
+    printf '%s\n' "${args[1]}" >"${BOAT_LOG}.deleted"
     [ "${FAKE_DELETE_FAIL:-0}" = 0 ] || exit 26
     echo ok
     ;;
@@ -263,6 +264,8 @@ EOF
 cat >"$TMP/pool/bin/op" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
+  "read op://Employee/Tailscale API/credential") echo tskey-api-fixture ;;
+  "read op://Employee/Claude Code subscription/credential") echo sk-ant-oat-fixture ;;
   "read op://Aomi Dev/Tailscale devbox auth key/credential")
     if [ "${REQUIRE_OP_FILE:-0}" = 1 ]; then
       [ "${OP_SERVICE_ACCOUNT_TOKEN:-}" = ops_HOSTTOKEN0002 ] || exit 27
@@ -303,6 +306,7 @@ if [ "${EXEC_REMOTE:-0}" = 1 ]; then
   exit $?
 fi
 case "$*" in
+  *devbox*check-active*) [ "${FAKE_ACTIVE:-0}" = 0 ] || exit 33 ;;
   *pairing*create*) echo '{"id":"x","credential":"PAIRCODE1234"}' ;;
   *boat*--no-update*--json*info*)
     [ "${FAKE_BOX_SIGNED_OUT:-0}" = 0 ] || exit 32
@@ -337,6 +341,20 @@ cat >"$TMP/pool/bin/pgrep" <<'EOF'
 #!/usr/bin/env bash
 [ "${FAKE_SSH:-0}" = 1 ]
 EOF
+cat >"$TMP/pool/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+cat >/dev/null
+printf '%s\n' "$*" >>"${BOAT_LOG}.tailscale"
+if [ "${FAKE_TS_FAIL:-0}" = 1 ]; then printf '{}\n403'; exit 0; fi
+case "$*" in
+  *DELETE*) if [ "${FAKE_TS_DELETE_FAIL:-0}" = 1 ]; then printf '{}\n503'; exit 0; fi; touch "${BOAT_LOG}.ts-deleted"; printf '{}\n200' ;;
+  *)
+    if [ -e "${BOAT_LOG}.ts-deleted" ]; then printf '{"devices":[]}\n200'
+    else printf '{"devices":[{"id":"ts-scratch","name":"scratch.ratfish-drum.ts.net"}]}\n200'; fi ;;
+esac
+EOF
+mkdir -p "$TMP/pool/home/.codex"
+printf '{"auth_mode":"chatgpt","tokens":{"access_token":"fixture"}}\n' >"$TMP/pool/home/.codex/auth.json"
 chmod +x "$TMP/pool/bin/"*
 cat >"$TMP/pool/list.json" <<'EOF'
 {"sandboxes":[
@@ -353,7 +371,7 @@ pool() { # pool <out> <args...>
   local out="$1"
   shift
   : >"$BOAT_LOG"; : >"$SSH_LOG"; : >"$T3_LOG"
-  rm -f "${BOAT_LOG}.hydrated"
+  rm -f "${BOAT_LOG}.hydrated" "${BOAT_LOG}.deleted" "${BOAT_LOG}.ts-deleted" "${BOAT_LOG}.tailscale"
   HOME="$TMP/pool/home" PATH="$TMP/pool/bin:$PATH" DEVBOX_CONFIG=/nonexistent DEVBOX_OP_TOKEN_FILE="$TMP/pool/home/.config/devbox/op.env" \
     DEVBOX_POLL_SCALE=0 "$REPO/bin/devbox" "$@" >"$out" 2>&1 || echo "exit $?" >>"$out"
 }
@@ -435,8 +453,8 @@ TMPDIR="$TMP/private-credential-temps" pool "$TMP/new.out" new para-key
 expect "generated setup installs the idle timer after joining" '^devbox idle --install$' "${BOAT_LOG}.setup"
 expect "generated setup repairs the golden devbox checkout's remote" 'remote set-url origin https://github.com/CeciliaZ030/devbox$' "${BOAT_LOG}.setup"
 FAKE_KEY_FAIL=1 pool "$TMP/new-nokey.out" new no-key
-expect "a box without a key is still ready, with a warning" "no-key has no boat key" "$TMP/new-nokey.out"
-expect "a box without a key still reports ready" "no-key ready" "$TMP/new-nokey.out"
+expect "a box without a key fails readiness" "no-key has no working idle key" "$TMP/new-nokey.out"
+expect_not "a box without a key never reports ready" "no-key services ready" "$TMP/new-nokey.out"
 # Execute the generated setup under another home, as when a Mac launches Linux.
 cp "${BOAT_LOG}.setup" "$TMP/new-setup.sh"
 mkdir -p "$TMP/remote/bin" "$TMP/remote/.config/devbox" "$TMP/remote/repos/backend" "$TMP/remote/repos/frontend"
@@ -616,7 +634,7 @@ expect "new refuses the original VM's name" "'devbox' is reserved" "$TMP/new-res
 # There is no pool size: six stopped boxes do not block a seventh.
 jq '{sandboxes: [range(1; 7) | {id: ("bx_slot" + tostring), name: ("devbox-" + tostring), state: "stopped", type: "large"}]}' "$BOAT_LIST" >"$TMP/pool/full.json"
 BOAT_LIST="$TMP/pool/full.json" pool "$TMP/new-full.out" new extra-feature
-expect "six existing boxes do not block another" "extra-feature ready" "$TMP/new-full.out"
+expect "six existing boxes do not block another" "extra-feature services ready" "$TMP/new-full.out"
 TMPDIR="$TMP/private-credential-temps" FAKE_SETUP_FAIL=1 pool "$TMP/new-failed.out" new failed-setup
 expect "nested setup failure is reported" "test bootstrap failure" "$TMP/new-failed.out"
 expect "nested setup failure exits non-zero" "^exit 1" "$TMP/new-failed.out"
@@ -648,14 +666,14 @@ expect "open explains a box with no Portal plan" 'has no saved Portal plan' "$TM
 # done: push, check, ask, then delete.
 pool "$TMP/done.out" done scratch --yes
 expect "done pushes the box's work first" "devbox.*handoff" "$SSH_LOG"
-expect "done signs the box out of Tailscale" "tailscale.*logout" "$SSH_LOG"
+expect "done removes the tailnet registration" "api/v2/device/ts-scratch" "${BOAT_LOG}.tailscale"
 expect "done unlinks the box's T3 environment" '^environment unlink env_scratch1$' "$T3_LOG"
 expect_not "done leaves other T3 environments linked" 'unlink env_other001' "$T3_LOG"
 expect "done revokes the box's key" '^--json --no-update api-key revoke key_scratch1$' "$BOAT_LOG"
 expect_not "done leaves other keys alone" 'revoke key_phone001' "$BOAT_LOG"
 expect "done deletes the box" '^delete bx_other0000 --yes$' "$BOAT_LOG"
-expect "done reports the deletion" 'scratch deleted' "$TMP/done.out"
-expect "done says the tailnet name is still held" "Tailscale still lists 'scratch'" "$TMP/done.out"
+expect "done reports the deletion" 'scratch: VM, Boat key, Tailscale device and T3 environment removed' "$TMP/done.out"
+expect_not "done leaves no tailnet-name warning" "Tailscale still lists 'scratch'" "$TMP/done.out"
 FAKE_HANDOFF='  REPORT  /home/user/code/aomi: detached HEAD, 0 changed, 1 unpushed' pool "$TMP/done-unpushed.out" done scratch --yes
 expect "done refuses while work is unpushed" 'still holds work that is not pushed' "$TMP/done-unpushed.out"
 expect "done shows what is unpushed" 'detached HEAD, 0 changed, 1 unpushed' "$TMP/done-unpushed.out"
@@ -678,7 +696,23 @@ expect "done refuses the original VM" "'devbox' is the original VM" "$TMP/done-d
 expect_not "the original VM is never deleted" '^delete ' "$BOAT_LOG"
 FAKE_DELETE_FAIL=1 pool "$TMP/done-delete-failed.out" done scratch --yes
 expect "a failed delete is reported" 'boat delete failed' "$TMP/done-delete-failed.out"
-expect_not "a failed delete never announces deletion" 'scratch deleted' "$TMP/done-delete-failed.out"
+expect_not "a failed delete never announces deletion" 'scratch: VM, Boat key, Tailscale device and T3 environment removed' "$TMP/done-delete-failed.out"
+
+FAKE_ACTIVE=1 pool "$TMP/done-active.out" down scratch --yes --force
+expect "even force refuses active work" 'active T3 work' "$TMP/done-active.out"
+expect_not "active work blocks deletion" '^delete ' "$BOAT_LOG"
+FAKE_ACTIVE=1 pool "$TMP/stop-active.out" stop scratch
+expect_not "active work blocks stopping" '^stop ' "$BOAT_LOG"
+FAKE_TS_DELETE_FAIL=1 pool "$TMP/down-partial.out" down scratch --yes
+expect "partial cleanup reports retry command" 'Retry: devbox down scratch --yes' "$TMP/down-partial.out"
+expect "tailnet deletion failure still revokes Boat key" 'api-key revoke key_scratch1' "$BOAT_LOG"
+expect "tailnet deletion failure still unlinks T3" 'environment unlink env_scratch1' "$T3_LOG"
+FAKE_TS_FAIL=1 pool "$TMP/done-ts-failed.out" down scratch --yes
+expect "invalid cleanup access fails before deletion" 'Tailscale GET failed' "$TMP/done-ts-failed.out"
+expect_not "invalid cleanup access preserves VM" '^delete ' "$BOAT_LOG"
+pool "$TMP/down-absent.out" down already-gone --yes
+expect_not "absent-box cleanup never deletes another box" '^delete ' "$BOAT_LOG"
+expect "absent-box cleanup can be retried" 'already-gone: VM, Boat key' "$TMP/down-absent.out"
 
 # idle: extend the box while it is in use, do nothing when it is not.
 DEVBOX_BOX_ID=bx_self0001 pool "$TMP/idle-quiet.out" idle
@@ -829,6 +863,11 @@ case "$*" in
   *) exit 21 ;;
 esac
 EOF
+cat >"$TMP/join/bin/claude" <<'EOF'
+#!/bin/sh
+[ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || exit 1
+echo '{"loggedIn":true,"authMethod":"oauth_token"}'
+EOF
 printf '#!/bin/sh\nexit 0\n' >"$TMP/join/bin/gh"
 cat >"$TMP/join/bin/sudo" <<'EOF'
 #!/usr/bin/env bash
@@ -861,6 +900,8 @@ seed_join() {
   printf 'OP_SERVICE_ACCOUNT_TOKEN=fixture-op\n' >"$TMP/join/home/.devbox-new/op.env"
   printf 'fixture-gh\n' >"$TMP/join/home/.devbox-new/gh-token"
   printf 'fixture-ts\n' >"$TMP/join/home/.devbox-new/ts-authkey"
+  printf '{"auth_mode":"chatgpt","tokens":{"access_token":"fixture"}}\n' >"$TMP/join/home/.devbox-new/codex-auth.json"
+  printf 'sk-ant-oat-fixture\n' >"$TMP/join/home/.devbox-new/claude-token"
 }
 mkdir -p "$TMP/join/home/.t3/userdata"
 printf '{"fixture":"preserved","linkedEnvironmentsEnabled":false}\n' >"$TMP/join/home/.t3/userdata/settings.json"
@@ -900,7 +941,10 @@ assert remove_cache < remove_keys < generate < restart < persist < enroll
 assert pathlib.Path(home, ".local/state/devbox/ssh-host-keys/ssh_host_ed25519_key").read_text() == "new child identity\n"
 PY
 then pass "join replaces inherited identity before restarting SSH and persisting keys"; else fail "join replaces inherited identity before restarting SSH and persisting keys"; fi
-expect "Codex login receives key through stdin" '^codex: login --with-api-key$' "$JOIN_AUTH_LOG"
+if HOME="$TMP/join/home" bash -c '. "$HOME/.bashrc"; test "$CLAUDE_CODE_OAUTH_TOKEN" = sk-ant-oat-fixture'; then
+  pass "interactive shell hook loads the Claude subscription"
+else fail "interactive shell hook loads the Claude subscription"; fi
+expect "Codex subscription status is checked" '^codex: login status$' "$JOIN_AUTH_LOG"
 expect_not "agent key is absent from setup output" 'sk-fixture-agent-key' "$TMP/join-first.out"
 expect_not "agent key is absent from command arguments" 'sk-fixture-agent-key' "$JOIN_AUTH_LOG"
 if [ "$(stat -c '%a' "$TMP/join/home/.codex")" = 700 ] && [ "$(stat -c '%a' "$TMP/join/home/.codex/auth.json")" = 600 ]; then
@@ -914,8 +958,12 @@ expect_not "repeat join preserves existing Codex auth" 'login --with-api-key\|^o
 expect_not "repeat join preserves SSH identity for resume" 'ssh-keygen\|rm -rf.*ssh-host-keys' "$JOIN_SYSTEM_LOG"
 rm "$TMP/join/home/.codex/auth.json"
 seed_join
-if FAIL_AGENT_KEY=1 join_box join >"$TMP/join-failed.out" 2>&1; then fail "missing agent credential blocks join"; else pass "missing agent credential blocks join"; fi
-expect "failed key resolution has actionable error" 'Codex sign-in failed' "$TMP/join-failed.out"
+rm "$TMP/join/home/.devbox-new/codex-auth.json"
+if join_box join >"$TMP/join-failed.out" 2>&1; then fail "missing agent credential blocks join"; else pass "missing agent credential blocks join"; fi
+expect "failed key resolution has actionable error" 'Codex needs a ChatGPT subscription login' "$TMP/join-failed.out"
+for secret in op.env gh-token ts-authkey codex-auth.json claude-token; do
+  if [ ! -e "$TMP/join/home/.devbox-new/$secret" ]; then pass "failed join removes $secret"; else fail "failed join removes $secret"; fi
+done
 expect_not "failed key resolution prints no agent key" 'sk-fixture-agent-key' "$TMP/join-failed.out"
 printf 'fixture-auth\n' >"$TMP/join/home/.codex/auth.json"
 join_box scrub >"$TMP/join-scrub.out" 2>&1 || fail "scrub completes"

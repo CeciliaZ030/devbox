@@ -3,7 +3,7 @@ import { boat, boxIdByName, listBoxes } from "./boat";
 import type { Config } from "./core/config";
 import { T3_PORT } from "./core/config";
 import { die } from "./core/errors";
-import { log, warn } from "./core/out";
+import { log } from "./core/out";
 import { have, now, pause, probe, run, shq, succeeds, type Result, type RunOptions } from "./core/proc";
 
 // A box is a boat sandbox named after the feature it was made for and
@@ -110,11 +110,12 @@ export async function grantBoxKey(cfg: Config, box: Box): Promise<boolean> {
 }
 
 export async function revokeBoxKey(name: string): Promise<void> {
-  const keys = (await boat(["api-key", "list"])).data?.apiKeys;
-  if (!Array.isArray(keys)) return;
+  const listed = await boat(["api-key", "list"]);
+  const keys = listed.data?.apiKeys;
+  if (!listed.ok || !Array.isArray(keys)) die("cannot list Boat keys; retry teardown");
   for (const key of keys as { id?: unknown; name?: unknown }[]) {
     if (key?.name !== keyName(name) || typeof key.id !== "string") continue;
-    if (!(await boat(["api-key", "revoke", key.id])).ok) warn(`could not revoke boat key ${key.id}`);
+    if (!(await boat(["api-key", "revoke", key.id])).ok) die(`could not revoke boat key ${key.id}; retry teardown`);
   }
 }
 
@@ -159,32 +160,37 @@ async function pairingCode(cfg: Config, name: string): Promise<string | undefine
  * backends the app itself is paired with.
  */
 export async function pairApp(cfg: Config, name: string): Promise<boolean> {
-  await sshBox(cfg, name, `t3 project add --title ${shq(name)} /home/user/code`, { stdout: "ignore", stderr: "ignore" });
+  if (!(await sshBox(cfg, name, `t3 project add --title ${shq(name)} /home/user/code`, { stdout: "ignore", stderr: "ignore" })).ok) return false;
   if (process.platform !== "darwin" || !have("open")) return false;
   const code = await pairingCode(cfg, name);
   if (code === undefined) return false;
   const pairingUrl = `http://${tailnetHost(cfg, name)}:${T3_PORT}/pair#token=${code}`;
   const opened = await succeeds(["open", `t3code://pair?pairingUrl=${encodeURIComponent(pairingUrl)}`]);
-  if (opened) log(`T3 app: ${name} added as a backend; its project is '${name}'`);
+  if (opened) log(`T3 app: pairing requested for ${name}; complete the pairing in the app`);
   return opened;
 }
 
 /** Unlink every T3 environment on this host that points at the box. */
 export async function unlinkBox(cfg: Config, name: string): Promise<void> {
-  if (!have("t3")) return;
+  if (!have("t3")) die("t3 is required to remove the environment link");
   const listed = await probe(["t3", "environment", "list", "--json"]);
   let environments: unknown;
   try {
     environments = JSON.parse(listed.stdout);
   } catch {
-    return;
+    die("cannot read T3 environments; retry teardown");
   }
-  if (!Array.isArray(environments)) return;
+  if (!listed.ok || !Array.isArray(environments)) die("cannot list T3 environments; retry teardown");
   for (const environment of environments as { environmentId?: unknown; urls?: unknown }[]) {
-    const urls = JSON.stringify(environment?.urls ?? []);
-    if (!urls.includes(`//${tailnetHost(cfg, name)}`) || typeof environment.environmentId !== "string") continue;
+    if (!pointsAt(environment.urls, tailnetHost(cfg, name)) || typeof environment.environmentId !== "string") continue;
     if (!(await succeeds(["t3", "environment", "unlink", environment.environmentId]))) {
-      warn(`could not unlink T3 environment ${environment.environmentId}`);
+      die(`could not unlink T3 environment ${environment.environmentId}; retry teardown`);
     }
   }
+}
+
+export function pointsAt(urls: unknown, hostname: string): boolean {
+  return Array.isArray(urls) && urls.some((url) => {
+    try { return typeof url === "string" && new URL(url).hostname === hostname; } catch { return false; }
+  });
 }

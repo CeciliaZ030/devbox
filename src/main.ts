@@ -13,6 +13,8 @@ import { prime } from "./commands/prime";
 import { scrub } from "./commands/scrub";
 import { skills } from "./commands/skills";
 import { warm } from "./commands/warm";
+import { auth } from "./commands/auth";
+import { checkActive } from "./commands/active";
 import { loadConfig, type Config } from "./core/config";
 import { die, Exit, Fail } from "./core/errors";
 import { removeTemps } from "./core/files";
@@ -35,6 +37,8 @@ const USAGE = `devbox: set up the boat.dev Rust build host and hand work between
   devbox resume <feature> bring a stopped box back, restart the stack, warm it
   devbox open <feature>   bring a box's Portal to http://localhost here
   devbox done <feature>   push the box's work, then delete the box
+  devbox down <feature>   alias for done; retry remaining external cleanup
+  devbox auth             on the VM: repair agent logins and restart T3
   devbox idle [--install] run on the VM; keeps the box on while it is in use
 
 Optional settings live in ~/.config/devbox/env (plain KEY=value lines).
@@ -58,6 +62,9 @@ const COMMANDS: Record<string, Command> = {
   resume,
   open,
   done,
+  down: done,
+  auth,
+  "check-active": checkActive,
   idle,
   join: (cfg) => join(cfg),
   scrub: (cfg) => scrub(cfg),

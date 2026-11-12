@@ -1,11 +1,13 @@
-import { boxInfo, waitHydrated, waitStopped } from "../boat";
-import { boxHasKey, grantBoxKey, resolveBox, revokeBoxKey, sshBox, sshOptions, tailnetHost, tailnetUrl, unlinkBox, waitSsh } from "../box";
+import { existsSync } from "node:fs";
+import { boxInfo, listBoxes, waitHydrated, waitStopped } from "../boat";
+import { boxHasKey, grantBoxKey, legacyBoxFor, resolveBox, revokeBoxKey, sshBox, sshOptions, tailnetHost, tailnetUrl, unlinkBox, waitSsh } from "../box";
+import { removeTailnetDevice, tailnet } from "../tailscale";
 import type { Config } from "../core/config";
 import { die, Exit } from "../core/errors";
 import { withTempDir } from "../core/files";
 import { interactive, readLine } from "../core/host";
 import { ask, complain, log, say, warn } from "../core/out";
-import { must, pause, run } from "../core/proc";
+import { must, run } from "../core/proc";
 import { selfArtifact } from "../core/self";
 
 const wantsHelp = (arg: string | undefined): boolean => arg === undefined || arg === "" || arg === "-h" || arg === "--help";
@@ -15,7 +17,8 @@ export async function stop(cfg: Config, args: string[]): Promise<void> {
   if (wantsHelp(args[0])) return say("usage: devbox stop <feature|name|id>");
   const box = await resolveBox(cfg, args[0] as string);
   log(`stopping ${box.name} (${box.id}); the snapshot keeps its disk 14 days`);
-  await sshBox(cfg, box.name, "aomi-dev down vm", { stdout: "ignore", stderr: "ignore" });
+  if (!(await sshBox(cfg, box.name, "devbox check-active")).ok) die("cannot stop while T3 work is active or its state cannot be checked");
+  if (!(await sshBox(cfg, box.name, "aomi-dev down vm")).ok) die(`stack shutdown failed on ${box.name}; box was not stopped`);
   await must(["boat", "stop", box.id, "--yes"]);
   await waitStopped(box.id);
   log(`${box.name} stopped`);
@@ -38,13 +41,14 @@ export async function resume(cfg: Config, args: string[]): Promise<void> {
     if (!refreshed.ok) throw new Exit(refreshed.code);
   });
   if (!(await sshBox(cfg, box.name, "devbox idle --install", { stdout: "ignore" })).ok) {
-    warn(`could not install the idle timer on ${box.name}`);
+    die(`could not install the idle timer on ${box.name}; not ready`);
   }
   // A box made before box keys, or whose key was revoked, cannot extend itself.
   if (!(await boxHasKey(cfg, box))) {
     await revokeBoxKey(box.name);
-    if (!(await grantBoxKey(cfg, box))) warn(`${box.name} has no boat key, so it stops on boat's timer even while in use`);
+    if (!(await grantBoxKey(cfg, box))) die(`${box.name} has no working idle key; not ready`);
   }
+  if (!(await sshBox(cfg, box.name, "devbox auth")).ok) die(`agent authentication failed on ${box.name}; run devbox auth there`);
   log("restarting the stack and warming the Portal");
   const restart =
     'set -e; [ ! -f "$HOME/.config/devbox/env" ] || . "$HOME/.config/devbox/env"; ' +
@@ -111,10 +115,22 @@ export async function done(cfg: Config, args: string[]): Promise<void> {
     else arg = word;
   }
   if (arg === "") die(usage);
-  const box = await resolveBox(cfg, arg);
+  const boxes = await listBoxes();
+  if (!boxes) die("cannot list Boat boxes; nothing was deleted");
+  const found = boxes.find((b) => b.id === arg || b.name === arg || b.name === legacyBoxFor(cfg, arg));
+  const name = found?.name ?? arg;
+  if (name === "devbox") die("'devbox' is the original VM; these commands leave it alone");
+  if (!/^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$/.test(name) || name.startsWith("bx_")) die("use the feature name to retry cleanup after the box is gone");
+  if (!found) {
+    if (!yes) die(`box is already absent; rerun down ${name} --yes to remove its external resources`);
+    await cleanup(cfg, name);
+    return;
+  }
+  const box = found;
   const info = await boxInfo(box.id);
   if (!info.reply.ok) die(`cannot read the state of ${box.name} from boat; nothing was deleted`);
   const stopped = info.state === "stopped" || info.state === "stopping";
+  if (!stopped && !(await sshBox(cfg, box.name, "devbox check-active")).ok) die("active T3 work or unreadable state; nothing was deleted");
 
   if (force) {
     warn(`--force: not checking ${box.name} for unpushed work`);
@@ -139,21 +155,32 @@ export async function done(cfg: Config, args: string[]): Promise<void> {
     if ((await readLine()) !== box.name) die("not deleted");
   }
 
-  // Free the tailnet name and the T3 link so the feature name can be used again.
-  if (!stopped) {
-    // The SSH session runs over the tailnet, so the logout is detached and
-    // delayed: it would otherwise cut its own connection before finishing.
-    await sshBox(cfg, box.name, 'nohup sh -c "sleep 2; sudo tailscale logout" >/dev/null 2>&1 &', {
-      stdout: "ignore",
-      stderr: "ignore",
-    });
-    await pause(5);
-  }
-  await unlinkBox(cfg, box.name);
-  await revokeBoxKey(box.name);
+  // Validate controller-side cleanup access before destroying the reachable VM.
+  await (await tailnet(cfg)).devices();
   if (!(await run(["boat", "delete", box.id, "--yes"], { stdout: "ignore" })).ok) {
     die(`boat delete failed for ${box.name} (${box.id})`);
   }
-  log(`${box.name} deleted`);
-  say(`    Tailscale still lists '${box.name}' as an offline machine. Remove it in the admin console before making another box with this name.`);
+  const remaining = await listBoxes();
+  if (!remaining || remaining.some((b) => b.id === box.id)) die(`Boat deletion is not confirmed; retry devbox down ${box.name} --yes`);
+  log(`${box.name} VM deleted; cleaning external resources`);
+  await cleanup(cfg, box.name);
+}
+
+async function cleanup(cfg: Config, name: string): Promise<void> {
+  const failed: string[] = [];
+  // Independent steps: one failure must not prevent the other cleanup attempts.
+  for (const [label, work] of [
+    ["T3 environment", () => unlinkBox(cfg, name)],
+    ["Boat key", () => revokeBoxKey(name)],
+    ["SSH host key", async () => {
+      const knownHosts = `${cfg.home}/.ssh/known_hosts`;
+      if (existsSync(knownHosts)) await must(["ssh-keygen", "-R", tailnetHost(cfg, name), "-f", knownHosts], { stdout: "ignore", stderr: "ignore" });
+    }],
+    ["Tailscale device", () => removeTailnetDevice(cfg, name)],
+  ] as const) {
+    try { await work(); } catch (error) { failed.push(`${label}: ${error instanceof Error ? error.message : error}`); }
+  }
+  if (failed.length) die(`cleanup incomplete for ${name}:\n${failed.join("\n")}\nRetry: devbox down ${name} --yes`);
+  log(`${name}: VM, Boat key, Tailscale device and T3 environment removed`);
+  say(`    T3 desktop: remove '${name}' under Settings > Connections. This T3 version has no desktop-unpair CLI.`);
 }
