@@ -1,5 +1,6 @@
 #!/bin/bash
-# devbox new: runs on the box right after boat reports it ready.
+# devbox new: runs on the box right after boat reports it ready. It makes the
+# box usable in T3 (tailnet, T3, code, branches); devbox stack starts the stack.
 set -euo pipefail
 if [ "$(id -u)" -eq 0 ]; then exec runuser -u user -- env HOME=/home/user bash "$0"; fi
 cd "$HOME"
@@ -39,9 +40,8 @@ for repo in "$box_backend" "$box_frontend"; do
 done
 cd "$box_backend"
 python3 "$box_backend/.agents/skills/aomi-workflow/scripts/install"
-aomi-dev plan --mode full --app portal --backend-target local --database shared @@EXPOSE_FLAGS@@ --llm env vm
-devbox prime vm
-aomi-dev up vm --no-verify
-devbox warm "@@PORTAL@@"
-aomi-dev verify vm
+# The full stack is a separate step: devbox stack. Until it runs, resume and
+# stop leave the stack alone.
+mkdir -p "$HOME/.config/devbox"
+touch "$HOME/.config/devbox/stack-off"
 echo "=== new setup done $(date -u +%FT%TZ)"
