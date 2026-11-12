@@ -1,7 +1,7 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import type { Config } from "../core/config";
 import { die } from "../core/errors";
-import { writePrivate } from "../core/files";
+import { readText, writePrivate } from "../core/files";
 import { readEnvFile } from "../core/envfile";
 import { have, must, probe, succeeds } from "../core/proc";
 import { log } from "../core/out";
@@ -64,6 +64,11 @@ export async function authenticate(cfg: Config): Promise<void> {
   writePrivate(`${dropIn}/agents.conf`, `[Service]\nUnsetEnvironment=OPENAI_API_KEY CODEX_API_KEY ANTHROPIC_API_KEY\nEnvironment=CODEX_HOME=${cfg.codexHome}\nEnvironmentFile=-${agentEnvFile(cfg)}\n`);
   await must(["systemctl", "--user", "daemon-reload"]);
   await checkAgents(cfg);
+  const bashrc = `${cfg.home}/.bashrc`;
+  if (!(readText(bashrc) ?? "").includes("# devbox subscription login")) {
+    appendFileSync(bashrc, '\n# devbox subscription login\n' +
+      '[ ! -r "$HOME/.config/devbox/agents.env" ] || { . "$HOME/.config/devbox/agents.env"; export CLAUDE_CODE_OAUTH_TOKEN; }\n');
+  }
   log("Claude and Codex subscription credentials available");
 }
 

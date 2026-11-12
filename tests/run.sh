@@ -941,6 +941,9 @@ assert remove_cache < remove_keys < generate < restart < persist < enroll
 assert pathlib.Path(home, ".local/state/devbox/ssh-host-keys/ssh_host_ed25519_key").read_text() == "new child identity\n"
 PY
 then pass "join replaces inherited identity before restarting SSH and persisting keys"; else fail "join replaces inherited identity before restarting SSH and persisting keys"; fi
+if HOME="$TMP/join/home" bash -c '. "$HOME/.bashrc"; test "$CLAUDE_CODE_OAUTH_TOKEN" = sk-ant-oat-fixture'; then
+  pass "interactive shell hook loads the Claude subscription"
+else fail "interactive shell hook loads the Claude subscription"; fi
 expect "Codex subscription status is checked" '^codex: login status$' "$JOIN_AUTH_LOG"
 expect_not "agent key is absent from setup output" 'sk-fixture-agent-key' "$TMP/join-first.out"
 expect_not "agent key is absent from command arguments" 'sk-fixture-agent-key' "$JOIN_AUTH_LOG"
