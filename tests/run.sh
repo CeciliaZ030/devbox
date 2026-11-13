@@ -2,6 +2,8 @@
 # Mocked regression checks for devbox handoff, warm, the boxes and the idle timer.
 # Everything runs in a temp dir with local bare repos and a fake browser.
 set -euo pipefail
+# Tests set HOME per fixture; do not read the invoking agent's real state.
+unset T3CODE_HOME CODEX_HOME
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 TMP="$(mktemp -d)"

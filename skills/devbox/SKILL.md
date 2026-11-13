@@ -54,6 +54,14 @@ devbox list               # every box: state, hours, cost
 
 **The Portal.** Every box serves it on its own `http://localhost:8078`. It exists only after `devbox stack`. `devbox open <feature>` forwards it to the Mac, one box at a time. Privy, Para and Better Auth all accept that one address, so no box needs its own registration. Do not switch a box to a tailnet URL to work around a sign-in problem; that address is not registered anywhere.
 
+## Sync local changes into an ongoing box
+
+`devbox sync <feature>` pushes the current machine's visible skills and development env files to a running feature box. Use `--skill aomi-workflow` for one installed skill, `--skill-path <directory>` for a locally edited checkout skill, `--skills` for skills only, `--env` for env only, or `--dry-run` to preview. Repeated `--skill`/`--skill-path` flags select multiple skills. Sync does not restart the stack or T3.
+
+Run directly on the Mac or a box with SSH access to the destination. When working in A without SSH access to B, route one controller delegate using the connection workflow above and ask it to run `devbox sync B --from A` with the requested scope. This reads A's actual files through the controller; do not sync the Mac's copies in their place. No controller credentials should be installed on A. This skill authorizes that controller delegate for sync and its verification against existing boxes.
+
+Sync follows source skill symlinks and installs snapshots into all three agent directories. For duplicate names Codex takes precedence, then Claude, then `.agents`. `aomi-workflow` runs its installer so `aomi-dev` also updates. Env sync includes only conventional development files in the two repos and Portal, not box configuration or login credentials. Existing values are copied verbatim. Check paths when crossing Mac/Linux. Backups and received skill snapshots are kept in the printed `~/.local/state/devbox-sync/` directory; do not delete a snapshot while skill links point to it. Other skills and source-absent env files are preserved. Report the sync scope, target, checks and any required service restart; remove temporary test skills after verification.
+
 ## Idle stop
 
 A box stops by itself two hours after its last use. A timer on the box checks every five minutes for a connected T3 client, a recent agent turn or an open SSH session, and pushes the stop time out while any is present. So:
