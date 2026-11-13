@@ -54,7 +54,7 @@ def main():
     if mode != 'apply':
         raise ValueError('invalid sync mode')
     os.umask(0o077)
-    state = home / '.local/state/devbox/sync'
+    state = home / '.local/state/devbox-sync'
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (state / 'lock').open('w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

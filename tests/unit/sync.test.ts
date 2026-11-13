@@ -66,7 +66,7 @@ test("receiver dry run writes nothing; apply backs up and changes only selected 
   expect(readFileSync(join(dest, ".codex/skills/unrelated/SKILL.md"), "utf8")).toBe("untouched");
   expect(readFileSync(join(dest, "code/product-mono/.env.dev"), "utf8")).toBe("VALUE=new-secret");
   expect(lstatSync(join(dest, "code/product-mono/.env.dev")).mode & 0o777).toBe(0o600);
-  const state = join(dest, ".local/state/devbox/sync");
+  const state = join(dest, ".local/state/devbox-sync");
   const batch = readdirSync(state).find(n => n.startsWith("sync-"))!;
   expect(readFileSync(join(state, batch, "backup/.codex/skills/probe/SKILL.md"), "utf8")).toBe("old skill");
   expect(readFileSync(join(state, batch, "backup/code/product-mono/.env.dev"), "utf8")).toBe("VALUE=old-secret");
@@ -130,4 +130,18 @@ raise SystemExit(subprocess.run(['bash','-c',command[2]],env=env).returncode)
   put(source, ".codex/skills/probe/SKILL.md", "second edit");
   expect(invoke().exitCode).toBe(0);
   expect(readFileSync(join(dest, ".codex/skills/probe/SKILL.md"), "utf8")).toBe("second edit");
+});
+
+
+test("sync works beside the unwritable legacy devbox state directory", () => {
+  const { dest, payload } = fixture();
+  const legacy = join(dest, ".local/state/devbox");
+  mkdirSync(legacy, { recursive: true });
+  chmodSync(legacy, 0o555);
+  try {
+    expect(receiver(dest, payload).exitCode).toBe(0);
+    expect(readFileSync(join(dest, ".codex/skills/probe/SKILL.md"), "utf8")).toBe("new skill");
+    expect(readdirSync(legacy)).toEqual([]);
+    expect(lstatSync(legacy).mode & 0o777).toBe(0o555);
+  } finally { chmodSync(legacy, 0o755); }
 });
