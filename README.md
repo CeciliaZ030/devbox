@@ -8,6 +8,7 @@ devbox turns a fresh boat.dev VM into Cecilia's Rust build host and hands work b
 | `devbox doctor` | VM | Checks each piece and exits non-zero when one fails. |
 | `devbox handoff [--dry-run]` | Mac or VM | Commits WIP and pushes dirty `cecilia/*` worktrees before you switch hosts. |
 | `devbox op <args>` | VM | Runs `op` with the VM's service account token. |
+| `devbox sync <box> [--from <box>] [--skill <name>] [--env] [--dry-run]` | Mac or VM | Pushes local skills and development env files to a running feature box. `--from` relays another box through this controller. Backs up overwritten files; does not restart services. |
 | `devbox skills [--dry-run]` | Mac or VM | Mac: pushes `~/.agents` (personal skills, repo snapshots, `skills-sync`) to the VM and relinks there. VM: relinks `~/.claude/skills` and `~/.codex/skills` from the pushed home and hooks `skills-sync` into Claude's settings. |
 | `devbox warm [url]` | VM | Loads the Portal in headless Chrome until Vite's cold bundle is done. Run it after `aomi-dev up` on every create or resume, before handing out the URL. |
 | `devbox prime [workspace]` | VM | Prepares and primes the saved Vite frontend in isolation, then stops it while preserving generated caches. Defaults to `vm`. New and resume run it before the full stack. |
@@ -74,6 +75,32 @@ Local PostgreSQL data survives stop/resume with the VM disk. Deleting a box perm
 Claude Code, Codex and T3 Code (which runs both) read `~/.claude/skills` and `~/.codex/skills`. On the Mac every entry is a symlink that `~/.agents/bin/skills-sync` resolves from one home, `~/.agents`. `devbox skills` on the Mac copies that home to the VM over rsync and runs the same script there, so both hosts see the same list. Repos not cloned on the VM (aomi-design, aomi-sdk) still serve skills from the pushed snapshot. The VM keeps its own `boat` skill and T3's `synced` bundle untouched. Settings: `DEVBOX_SSH_TARGET` (default `user@devbox.ratfish-drum.ts.net`), `DEVBOX_SSH_KEY` (default `~/.ssh/ascii_box_ed25519`).
 
 The `devbox` skill in `skills/devbox` tells agents how to create, use, close and account for boxes. On the Mac, `~/.claude/skills/devbox` and `~/.codex/skills/devbox` link to it in this checkout. `join` writes the same text onto every new box, so agents there have it too.
+
+## Sync updates into a running box
+
+Run on the machine where you edited the files:
+
+```sh
+devbox sync box-b --skill aomi-workflow       # current visible skill, including local edits
+devbox sync box-b --skill-path ./my-skill     # explicit local skill directory
+devbox sync box-b --env                      # development environment files only
+devbox sync box-b --dry-run                  # preview all skills + env, no destination writes
+devbox sync box-b                            # apply all skills + env
+```
+
+When box A has no SSH key for B, run this on the Mac/controller that can SSH to both:
+
+```sh
+devbox sync box-b --from box-a --skill aomi-workflow
+```
+
+The command uses existing SSH access (`DEVBOX_SSH_KEY`, SSH agent/config and `DEVBOX_TS_DOMAIN`); it needs no Boat management credentials and does not resume stopped boxes. Give feature names, not Boat IDs. The original `devbox` is protected as a destination; it may be read with `--from`. A relay reads A's files, including uncommitted edits; it does not substitute the controller's skills. `--skill-path` is local-only.
+
+With no scope flags, sync selects all visible skills and development env files. `--skills` selects all skills; repeat `--skill` or `--skill-path` to narrow the selection, and add `--env` to include env files. Skills resolve from Codex, Claude, then shared `.agents` directories, with the first name winning. Hidden/system entries and the `synced` bundle are excluded. Symlinks are copied as contents, so the receiving box does not need the source checkout. Use `--skill-path` when editing a checkout rather than the installed skill. Only selected skill names are replaced, and their stale files are removed by replacing the skill snapshot. Other destination skills stay intact.
+
+Env sync copies existing `.env`, `.env.local`, `.env.dev`, `.env.development`, and `.env.development.local` from the configured product-mono and frontend roots, plus the Portal's `.env.local` and `.env.development.local`. Destinations are the corresponding paths under the box's `~/code/{product-mono,aomi}`. Files absent at the source are left alone at the destination. Values are copied verbatim: use portable paths or `op://` references as appropriate. Box identity, controller configuration, SSH keys, agent logins and service-account credentials are not part of sync. Env values travel over SSH stdin, never command arguments or logs, and received env files are mode 0600.
+
+Each applied sync prints a private directory under `~/.local/state/devbox/sync/` containing the received snapshot and backups of overwritten files/links. Keep it while those skill links are in use. Syncing `aomi-workflow` also runs its installer to refresh the machine-wide `aomi-dev`. No stack or T3 process is restarted; env changes take effect on the next service start. A failed apply exits nonzero and retains backups for recovery; it does not roll back automatically. Dry run validates the payload and destination and lists paths without writing there.
 
 ## Handoff contract
 

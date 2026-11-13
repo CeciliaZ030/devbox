@@ -12,6 +12,7 @@ import { op } from "./commands/op";
 import { prime } from "./commands/prime";
 import { scrub } from "./commands/scrub";
 import { skills } from "./commands/skills";
+import { sync, syncExport } from "./commands/sync";
 import { stack } from "./commands/stack";
 import { warm } from "./commands/warm";
 import { auth } from "./commands/auth";
@@ -28,6 +29,7 @@ const USAGE = `devbox: set up the boat.dev Rust build host and hand work between
   devbox doctor           run on the VM; checks what bootstrap set up
   devbox handoff [-n]     run on any host; commits WIP and pushes worktrees
   devbox op <args>        run on the VM; the 1Password CLI with the VM token
+  devbox sync <box>      sync local skills and env; --from <box> relays through here
   devbox skills [-n]      Mac: push every agent skill to the VM; VM: relink
   devbox warm [url]       run on the VM; loads the Portal until Vite is warm
   devbox prime [workspace] warm the saved Vite frontend alone before startup
@@ -55,6 +57,8 @@ const COMMANDS: Record<string, Command> = {
   handoff,
   op,
   skills,
+  sync,
+  "sync-export": syncExport,
   warm,
   prime,
   list: (cfg) => list(cfg),
