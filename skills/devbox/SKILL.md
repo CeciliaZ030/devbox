@@ -19,7 +19,7 @@ Check first, because the commands differ.
 | The original box, `devbox` | `hostname` or `~/.config/devbox/env` says `devbox` | `new`, `list`, `stop`, `resume`, `done` for other boxes. It cannot pair the Mac's T3 app or run `open`. |
 | A feature box | `~/.devbox-new/name` exists and holds the box name | Run `stack`, `handoff`, `doctor`, `warm` locally. Route requests to create or manage other boxes to the Mac using the workflow below. |
 
-The original box named `devbox` is special. Every command refuses it as a target. Never stop, delete or rename it unless Cecilia says so in this conversation.
+The original box named `devbox` is special. Every command refuses it as a target, except `devbox vpn` for its exit-node steps (see VPN / exit node). Never stop, delete or rename it unless Cecilia says so in this conversation.
 
 ## Request another box from this thread
 
@@ -63,6 +63,23 @@ Default sync and `--env` also copy the variable-to-1Password reference map at `~
 Run directly on the Mac or a box with SSH access to the destination. When working in A without SSH access to B, route one controller delegate using the connection workflow above and ask it to run `devbox sync B --from A` with the requested scope. This reads A's actual files through the controller; do not sync the Mac's copies in their place. No controller credentials should be installed on A. This skill authorizes that controller delegate for sync and its verification against existing boxes.
 
 Sync follows source skill symlinks and installs snapshots into all three agent directories. For duplicate names Codex takes precedence, then Claude, then `.agents`. `aomi-workflow` runs its installer so `aomi-dev` also updates. Env sync includes only conventional development files in the two repos and Portal, not box configuration or login credentials. Existing values are copied verbatim. Check paths when crossing Mac/Linux. Backups and received skill snapshots are kept in the printed `~/.local/state/devbox-sync/` directory; do not delete a snapshot while skill links point to it. Other skills and source-absent env files are preserved. Report the sync scope, target, checks and any required service restart; remove temporary test skills after verification.
+
+## VPN / exit node
+
+A Boat box doubles as a Tailscale exit node, so the Mac and the iPhone can leave the internet from Europe (`devbox` is in France). Run these on the Mac:
+
+```
+devbox vpn status          # exit nodes, key expiry, current exit node, egress IP and country, Mullvad
+devbox vpn setup           # IP forwarding + advertise on the box; approve routes and disable key expiry via API
+devbox vpn use fr|us|off   # Mac only: exit through the box, a Mullvad US node, or nothing
+devbox vpn check           # one PASS/FAIL line per check; non-zero on failure
+```
+
+- The default exit node is the original `devbox`. `--node <box>` (or `DEVBOX_VPN_NODE`) uses another running Boat box instead, for example while `devbox` is out of memory. A feature box still stops two hours after its last use, and exit-node traffic does not count as use.
+- `vpn` is the only command that may touch `devbox`. It does only four things: turn on IP forwarding (persisted in `/etc/sysctl.d/99-tailscale-exit-node.conf`), run `tailscale set --advertise-exit-node`, approve `0.0.0.0/0` and `::/0`, and disable key expiry on `devbox`, `cecilias-macbook-neo` and `iphone171`. It never stops, deletes or renames a box. The Tailscale API token stays on the controller.
+- Boat VMs are OVH machines in Europe, never the US: `devbox` is in France (Gravelines), while `fix-billing-402` exits in Poland (Warsaw). Check `vpn status` for a box's country. US egress comes from Tailscale's Mullvad add-on, which Cecilia buys and grants per device in the admin console. `use us` fails clearly until a Mullvad US node shows up in `tailscale exit-node list`.
+- iPhone: Tailscale app → Exit Node → pick the box or a Mullvad US node.
+- China prep: install the Tailscale app before leaving, because China's App Store does not have it. Keep key expiry off so no device needs a fresh login abroad. The Great Firewall may throttle WireGuard/UDP; Tailscale then falls back to slower DERP relays. A foreign roaming eSIM is the fallback when the tailnet is unusable.
 
 ## Idle stop
 

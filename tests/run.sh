@@ -1013,6 +1013,75 @@ if join_box join >"$TMP/join-name-taken.out" 2>&1; then fail "a taken tailnet na
 expect "a taken tailnet name says what to remove" "joined the tailnet as devbox-3-1.ratfish-drum.ts.net, not devbox-3.ratfish-drum.ts.net" "$TMP/join-name-taken.out"
 
 echo
+echo "vpn"
+# Fake Tailscale API, ssh and tailscale CLI over the pool fakes. The API
+# records each call; devbox advertises the exit routes, not yet approved.
+mkdir -p "$TMP/vpn/bin"
+export VPN_LOG="$TMP/vpn/calls.log"
+cat >"$TMP/vpn/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+config=$(cat)
+url="${@: -1}"
+method=GET
+for ((i=1; i<=$#; i++)); do [ "${!i}" = --request ] && { j=$((i+1)); method=${!j}; }; done
+body=$(printf '%s\n' "$config" | sed -n 's/^data-binary = //p')
+printf '%s %s %s\n' "$method" "${url#https://api.tailscale.com/api/v2/}" "$body" >>"$VPN_LOG"
+case "$method $url" in
+  "GET "*devices*)
+    printf '{"devices":[{"id":"d-box","name":"devbox.ratfish-drum.ts.net","keyExpiryDisabled":true},{"id":"d-mac","name":"cecilias-macbook-neo.ratfish-drum.ts.net","keyExpiryDisabled":false,"expires":"2027-05-09T13:07:51Z"},{"id":"d-phone","name":"iphone171.ratfish-drum.ts.net","keyExpiryDisabled":false},{"id":"d-scr","name":"scratch.ratfish-drum.ts.net","keyExpiryDisabled":true},{"id":"d-box1","name":"devbox-1.ratfish-drum.ts.net","keyExpiryDisabled":false}]}\n200' ;;
+  "GET "*/routes)
+    if grep -q '^POST device/.*/routes' "$VPN_LOG"; then printf '{"advertisedRoutes":["0.0.0.0/0","::/0"],"enabledRoutes":["10.1.0.0/24","0.0.0.0/0","::/0"]}\n200'
+    else printf '{"advertisedRoutes":["0.0.0.0/0","::/0"],"enabledRoutes":["10.1.0.0/24"]}\n200'; fi ;;
+  "POST "*) printf '{}\n200' ;;
+  *) printf '{}\n404' ;;
+esac
+EOF
+cat >"$TMP/vpn/bin/ssh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${VPN_LOG}.ssh"
+[ "${FAKE_VPN_SSH_FAIL:-0}" = 0 ] || exit 255
+echo 'advertised: ["0.0.0.0/0","::/0"]'
+EOF
+chmod +x "$TMP/vpn/bin/"*
+vpn() { # vpn <out> <args...>
+  local out="$1"
+  shift
+  : >"$VPN_LOG"; : >"${VPN_LOG}.ssh"; : >"$BOAT_LOG"
+  HOME="$TMP/pool/home" PATH="$TMP/vpn/bin:$TMP/pool/bin:$PATH" DEVBOX_CONFIG=/nonexistent DEVBOX_POLL_SCALE=0 \
+    "$REPO/bin/devbox" vpn "$@" >"$out" 2>&1 || echo "exit $?" >>"$out"
+}
+vpn "$TMP/vpn-setup.out" setup
+expect "vpn setup reaches the original devbox over SSH" 'user@devbox.ratfish-drum.ts.net' "${VPN_LOG}.ssh"
+expect "vpn setup guards the box step by its tailnet name" 'devbox.ratfish-drum.ts.net\.' "${VPN_LOG}.ssh"
+expect "vpn setup persists IP forwarding" 'sysctl.d/99-tailscale-exit-node.conf' "${VPN_LOG}.ssh"
+expect "vpn setup advertises the exit node" 'tailscale set --advertise-exit-node' "${VPN_LOG}.ssh"
+expect_not "vpn setup never stops, deletes or renames the box" 'boat \(stop\|delete\)\|tailscale down\|hostnamectl\|poweroff\|shutdown' "${VPN_LOG}.ssh"
+expect_not "vpn setup never sends the API token to a box" 'tskey-api-fixture' "${VPN_LOG}.ssh"
+expect "vpn setup approves exit routes keeping existing ones" 'POST device/d-box/routes .*10.1.0.0/24.*0.0.0.0/0.*::/0' "$VPN_LOG"
+expect "vpn setup turns off key expiry on the Mac" 'POST device/d-mac/key .*keyExpiryDisabled.*true' "$VPN_LOG"
+expect "vpn setup turns off key expiry on the iPhone" 'POST device/d-phone/key' "$VPN_LOG"
+expect_not "vpn setup skips devices whose expiry is already off" 'POST device/d-box/key' "$VPN_LOG"
+expect_not "vpn setup leaves other devices alone" 'd-box1' "$VPN_LOG"
+expect_not "vpn setup boat calls are read-only" '^\(stop\|delete\|extend\|resume\) ' "$BOAT_LOG"
+expect "vpn setup reports the Boat lifetime" 'devbox lifetime' "$TMP/vpn-setup.out"
+expect_not "vpn setup succeeds" '^exit ' "$TMP/vpn-setup.out"
+FAKE_VPN_SSH_FAIL=1 vpn "$TMP/vpn-setup-down.out" setup
+expect "an unreachable box fails setup" 'box step on devbox failed' "$TMP/vpn-setup-down.out"
+expect "an unreachable box still gets key expiry off" 'POST device/d-mac/key' "$VPN_LOG"
+vpn "$TMP/vpn-node.out" setup --node scratch
+expect "vpn setup --node reaches that box" 'user@scratch.ratfish-drum.ts.net' "${VPN_LOG}.ssh"
+expect "vpn setup --node approves that box's routes" 'POST device/d-scr/routes' "$VPN_LOG"
+expect_not "vpn setup --node leaves devbox's routes alone" 'POST device/d-box/routes' "$VPN_LOG"
+vpn "$TMP/vpn-badnode.out" setup --node 'x;rm'
+expect "vpn refuses a malformed node" "not a box name" "$TMP/vpn-badnode.out"
+vpn "$TMP/vpn-nobox.out" setup --node nosuchbox
+expect "vpn refuses a node Boat does not list" "boat lists no box named nosuchbox" "$TMP/vpn-nobox.out"
+vpn "$TMP/vpn-bad.out" frobnicate
+expect "vpn rejects an unknown subcommand" 'unknown vpn command' "$TMP/vpn-bad.out"
+pool "$TMP/stop-devbox-still.out" stop devbox
+expect "other commands still refuse the original VM" "'devbox' is the original VM" "$TMP/stop-devbox-still.out"
+
+echo
 python3 "$REPO/tests/prime.py" || FAILED=1
 if [ "$FAILED" -eq 0 ]; then echo "all checks passed"; else
   echo "some checks failed"
