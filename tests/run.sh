@@ -209,6 +209,7 @@ case "$cmd" in
     echo '{"sandbox":{"id":"bx_new00001","name":"x"}}'
     ;;
   info)
+    if [ -n "${FAKE_INFO:-}" ]; then echo "$FAKE_INFO"; exit 0; fi
     if [ -n "${FAKE_STATE:-}" ]; then echo "{\"sandbox\":{\"state\":\"$FAKE_STATE\"}}"; exit 0; fi
     n=$(( $(grep -c '^--json --no-update info' "$BOAT_LOG") ))
     if grep -q '^stop ' "$BOAT_LOG"; then
@@ -1015,7 +1016,8 @@ expect "a taken tailnet name says what to remove" "joined the tailnet as devbox-
 echo
 echo "vpn"
 # Fake Tailscale API, ssh and tailscale CLI over the pool fakes. The API
-# records each call; devbox advertises the exit routes, not yet approved.
+# records each call. china-vpn joins the tailnet once boat has created it,
+# advertising the exit routes, not yet approved.
 mkdir -p "$TMP/vpn/bin"
 export VPN_LOG="$TMP/vpn/calls.log"
 cat >"$TMP/vpn/bin/curl" <<'EOF'
@@ -1026,9 +1028,11 @@ method=GET
 for ((i=1; i<=$#; i++)); do [ "${!i}" = --request ] && { j=$((i+1)); method=${!j}; }; done
 body=$(printf '%s\n' "$config" | sed -n 's/^data-binary = //p')
 printf '%s %s %s\n' "$method" "${url#https://api.tailscale.com/api/v2/}" "$body" >>"$VPN_LOG"
+cv=''
+if grep -q -- '--no-update new ' "$BOAT_LOG" || [ "${FAKE_TS_HAS_NODE:-0}" = 1 ]; then cv='{"id":"d-cv","name":"china-vpn.ratfish-drum.ts.net","keyExpiryDisabled":false},'; fi
 case "$method $url" in
   "GET "*devices*)
-    printf '{"devices":[{"id":"d-box","name":"devbox.ratfish-drum.ts.net","keyExpiryDisabled":true},{"id":"d-mac","name":"cecilias-macbook-neo.ratfish-drum.ts.net","keyExpiryDisabled":false,"expires":"2027-05-09T13:07:51Z"},{"id":"d-phone","name":"iphone171.ratfish-drum.ts.net","keyExpiryDisabled":false},{"id":"d-scr","name":"scratch.ratfish-drum.ts.net","keyExpiryDisabled":true},{"id":"d-box1","name":"devbox-1.ratfish-drum.ts.net","keyExpiryDisabled":false}]}\n200' ;;
+    printf '{"devices":[%s{"id":"d-box","name":"devbox.ratfish-drum.ts.net","keyExpiryDisabled":false},{"id":"d-mac","name":"cecilias-macbook-neo.ratfish-drum.ts.net","keyExpiryDisabled":false,"expires":"2027-05-09T13:07:51Z"},{"id":"d-phone","name":"iphone171.ratfish-drum.ts.net","keyExpiryDisabled":true},{"id":"d-scr","name":"scratch.ratfish-drum.ts.net","keyExpiryDisabled":true},{"id":"d-box1","name":"devbox-1.ratfish-drum.ts.net","keyExpiryDisabled":false}]}\n200' "$cv" ;;
   "GET "*/routes)
     if grep -q '^POST device/.*/routes' "$VPN_LOG"; then printf '{"advertisedRoutes":["0.0.0.0/0","::/0"],"enabledRoutes":["10.1.0.0/24","0.0.0.0/0","::/0"]}\n200'
     else printf '{"advertisedRoutes":["0.0.0.0/0","::/0"],"enabledRoutes":["10.1.0.0/24"]}\n200'; fi ;;
@@ -1039,45 +1043,68 @@ EOF
 cat >"$TMP/vpn/bin/ssh" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"${VPN_LOG}.ssh"
-[ "${FAKE_VPN_SSH_FAIL:-0}" = 0 ] || exit 255
+[ -t 0 ] || cat >>"${VPN_LOG}.stdin"
+[ "${FAKE_VPN_SSH_FAIL:-0}" = 0 ] || case "$*" in *setup.sh*) exit 1 ;; esac
 echo 'advertised: ["0.0.0.0/0","::/0"]'
 EOF
 chmod +x "$TMP/vpn/bin/"*
 vpn() { # vpn <out> <args...>
   local out="$1"
   shift
-  : >"$VPN_LOG"; : >"${VPN_LOG}.ssh"; : >"$BOAT_LOG"
+  : >"$VPN_LOG"; : >"${VPN_LOG}.ssh"; : >"${VPN_LOG}.stdin"; : >"$BOAT_LOG"; rm -f "${BOAT_LOG}.setup"
   HOME="$TMP/pool/home" PATH="$TMP/vpn/bin:$TMP/pool/bin:$PATH" DEVBOX_CONFIG=/nonexistent DEVBOX_POLL_SCALE=0 \
-    "$REPO/bin/devbox" vpn "$@" >"$out" 2>&1 || echo "exit $?" >>"$out"
+    DEVBOX_OP_TOKEN_FILE="$TMP/pool/home/.config/devbox/op.env" "$REPO/bin/devbox" vpn "$@" >"$out" 2>&1 || echo "exit $?" >>"$out"
 }
 vpn "$TMP/vpn-setup.out" setup
-expect "vpn setup reaches the original devbox over SSH" 'user@devbox.ratfish-drum.ts.net' "${VPN_LOG}.ssh"
-expect "vpn setup guards the box step by its tailnet name" 'devbox.ratfish-drum.ts.net\.' "${VPN_LOG}.ssh"
-expect "vpn setup persists IP forwarding" 'sysctl.d/99-tailscale-exit-node.conf' "${VPN_LOG}.ssh"
-expect "vpn setup advertises the exit node" 'tailscale set --advertise-exit-node' "${VPN_LOG}.ssh"
-expect_not "vpn setup never stops, deletes or renames the box" 'boat \(stop\|delete\)\|tailscale down\|hostnamectl\|poweroff\|shutdown' "${VPN_LOG}.ssh"
-expect_not "vpn setup never sends the API token to a box" 'tskey-api-fixture' "${VPN_LOG}.ssh"
-expect "vpn setup approves exit routes keeping existing ones" 'POST device/d-box/routes .*10.1.0.0/24.*0.0.0.0/0.*::/0' "$VPN_LOG"
-expect "vpn setup turns off key expiry on the Mac" 'POST device/d-mac/key .*keyExpiryDisabled.*true' "$VPN_LOG"
-expect "vpn setup turns off key expiry on the iPhone" 'POST device/d-phone/key' "$VPN_LOG"
-expect_not "vpn setup skips devices whose expiry is already off" 'POST device/d-box/key' "$VPN_LOG"
-expect_not "vpn setup leaves other devices alone" 'd-box1' "$VPN_LOG"
-expect_not "vpn setup boat calls are read-only" '^\(stop\|delete\|extend\|resume\) ' "$BOAT_LOG"
-expect "vpn setup reports the Boat lifetime" 'devbox lifetime' "$TMP/vpn-setup.out"
+expect "vpn setup creates a missing china-vpn: small, no auto-stop, no account secrets" '^--json --no-update new --no-env --type small --no-auto-stop --name china-vpn ' "$BOAT_LOG"
+expect "the new box gets the devbox tailnet join key" '\.devbox-vpn/ts-authkey=' "$BOAT_LOG"
+expect_not "the new box is not made from the dev snapshot" '\-\-from' "$BOAT_LOG"
+expect "the appliance setup persists IP forwarding" 'sysctl.d/99-tailscale-exit-node.conf' "${BOAT_LOG}.setup"
+expect "the appliance setup advertises the exit node" 'advertise-exit-node' "${BOAT_LOG}.setup"
+expect "the appliance setup joins under the box's own name" 'hostname="\$name"' "${BOAT_LOG}.setup"
+expect_not "the appliance gets no idle timer" 'devbox idle' "${BOAT_LOG}.setup"
+expect "vpn setup approves china-vpn's exit routes keeping existing ones" 'POST device/d-cv/routes .*10.1.0.0/24.*0.0.0.0/0.*::/0' "$VPN_LOG"
+expect "vpn setup turns off key expiry on china-vpn" 'POST device/d-cv/key .*keyExpiryDisabled.*true' "$VPN_LOG"
+expect "vpn setup turns off key expiry on the Mac" 'POST device/d-mac/key' "$VPN_LOG"
+expect_not "vpn setup skips devices whose expiry is already off" 'POST device/d-phone/key' "$VPN_LOG"
+expect_not "vpn setup never touches the original devbox" 'd-box/\|d-box1' "$VPN_LOG"
+expect_not "vpn setup never SSHes to the original devbox" 'devbox.ratfish-drum.ts.net' "${VPN_LOG}.ssh"
+expect_not "vpn setup boat calls never stop or delete" '^\(stop\|delete\) ' "$BOAT_LOG"
+expect "vpn setup reports the Boat lifetime" 'china-vpn lifetime: .*no Boat TTL or auto-stop' "$TMP/vpn-setup.out"
 expect_not "vpn setup succeeds" '^exit ' "$TMP/vpn-setup.out"
-FAKE_VPN_SSH_FAIL=1 vpn "$TMP/vpn-setup-down.out" setup
-expect "an unreachable box fails setup" 'box step on devbox failed' "$TMP/vpn-setup-down.out"
-expect "an unreachable box still gets key expiry off" 'POST device/d-mac/key' "$VPN_LOG"
+FAKE_TS_HAS_NODE=1 vpn "$TMP/vpn-taken.out" setup
+expect "a stale tailnet china-vpn blocks creation" 'Tailscale still owns china-vpn' "$TMP/vpn-taken.out"
+expect_not "a stale tailnet name creates nothing" 'no-update new ' "$BOAT_LOG"
 vpn "$TMP/vpn-node.out" setup --node scratch
-expect "vpn setup --node reaches that box" 'user@scratch.ratfish-drum.ts.net' "${VPN_LOG}.ssh"
+expect_not "an existing box is not created again" 'no-update new ' "$BOAT_LOG"
+expect "an existing box is repaired over SSH" 'user@scratch.ratfish-drum.ts.net bash -c ' "${VPN_LOG}.ssh"
+expect "the repair guards by tailnet name" 'scratch.ratfish-drum.ts.net\.' "${VPN_LOG}.ssh"
+expect "the repair sends the same setup script" 'advertise-exit-node' "${VPN_LOG}.stdin"
 expect "vpn setup --node approves that box's routes" 'POST device/d-scr/routes' "$VPN_LOG"
-expect_not "vpn setup --node leaves devbox's routes alone" 'POST device/d-box/routes' "$VPN_LOG"
+expect_not "vpn setup --node does not extend a box without a lifetime" 'extend ' "$BOAT_LOG"
+FAKE_INFO='{"sandbox":{"state":"idle","type":"small","ttlSeconds":7200}}' vpn "$TMP/vpn-ttl.out" setup --node scratch
+expect "a box with a Boat lifetime gets auto-stop turned off" '^--json --no-update extend bx_other0000 --no-auto-stop$' "$BOAT_LOG"
+FAKE_VPN_SSH_FAIL=1 vpn "$TMP/vpn-setup-down.out" setup --node scratch
+expect "a failed box step fails setup" 'box step on scratch failed' "$TMP/vpn-setup-down.out"
+expect "a failed box step still gets key expiry off" 'POST device/d-mac/key' "$VPN_LOG"
+DEVBOX_VPN_NODE=scratch vpn "$TMP/vpn-env.out" setup
+expect "DEVBOX_VPN_NODE picks the box" 'POST device/d-scr/routes' "$VPN_LOG"
+vpn "$TMP/vpn-devbox.out" setup --node devbox
+expect "vpn refuses the original devbox" "'devbox' is reserved" "$TMP/vpn-devbox.out"
+expect_not "refusing devbox touches nothing" '.' "$BOAT_LOG"
 vpn "$TMP/vpn-badnode.out" setup --node 'x;rm'
 expect "vpn refuses a malformed node" "not a box name" "$TMP/vpn-badnode.out"
-vpn "$TMP/vpn-nobox.out" setup --node nosuchbox
-expect "vpn refuses a node Boat does not list" "boat lists no box named nosuchbox" "$TMP/vpn-nobox.out"
 vpn "$TMP/vpn-bad.out" frobnicate
 expect "vpn rejects an unknown subcommand" 'unknown vpn command' "$TMP/vpn-bad.out"
+# The appliance holds no work: done deletes it without SSH checks or handoff.
+jq '.sandboxes += [{"id":"bx_cvpn0000","name":"china-vpn","state":"idle","type":"small"}]' "$TMP/pool/list.json" >"$TMP/pool/list-vpn.json"
+BOAT_LIST="$TMP/pool/list-vpn.json" pool "$TMP/done-vpn.out" done china-vpn --yes
+expect "done deletes the exit-node box" '^delete bx_cvpn0000 --yes$' "$BOAT_LOG"
+expect_not "done skips the git handoff and T3 check on the exit-node box" 'handoff\|check-active' "$SSH_LOG"
+expect "done says the exit node goes away" 'VPN exit node: no work to hand off' "$TMP/done-vpn.out"
+BOAT_LIST="$TMP/pool/list-vpn.json" pool "$TMP/resume-vpn.out" resume china-vpn
+expect "resume points the exit-node box at vpn setup" 'run devbox vpn setup' "$TMP/resume-vpn.out"
+expect_not "resume leaves the exit-node box to vpn setup" '^resume ' "$BOAT_LOG"
 pool "$TMP/stop-devbox-still.out" stop devbox
 expect "other commands still refuse the original VM" "'devbox' is the original VM" "$TMP/stop-devbox-still.out"
 

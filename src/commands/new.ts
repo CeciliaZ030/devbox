@@ -23,6 +23,21 @@ export async function ghToken(cfg: Config): Promise<string> {
 }
 
 /**
+ * The tailnet join key every box gets (it carries the devbox tag), as a 0600
+ * file. It sits in the dev vault, which this host's service account reads
+ * when it has one; otherwise the caller's own op sign-in.
+ */
+export async function writeTailscaleAuthkey(cfg: Config, path: string): Promise<void> {
+  const read = ["read", cfg.tsAuthkeyRef];
+  const key = hasContent(cfg.opTokenFile)
+    ? await opWithToken(cfg, read, { stdout: "pipe" })
+    : await capture(["op", ...read]);
+  if (!key.ok) die(`cannot read the Tailscale auth key at ${cfg.tsAuthkeyRef}`);
+  if (!/^tskey-/m.test(key.stdout)) die(`the value at ${cfg.tsAuthkeyRef} is not a Tailscale auth key`);
+  writePrivate(path, `${key.stdout}\n`);
+}
+
+/**
  * Credentials for a new box, as 0600 files in a private temp dir. They are
  * handed to boat with --file so they never appear on argv or in boat's
  * stored environment.
@@ -38,15 +53,7 @@ async function writeCredentials(cfg: Config, tmp: string): Promise<void> {
   }
   if (!/^OP_SERVICE_ACCOUNT_TOKEN=./m.test(readFileSync(opEnv, "utf8"))) die("empty 1Password token");
 
-  // The Tailscale key sits in the dev vault, which this host's service
-  // account reads when it has one; otherwise the caller's own op sign-in.
-  const read = ["read", cfg.tsAuthkeyRef];
-  const key = hasContent(cfg.opTokenFile)
-    ? await opWithToken(cfg, read, { stdout: "pipe" })
-    : await capture(["op", ...read]);
-  if (!key.ok) die(`cannot read the Tailscale auth key at ${cfg.tsAuthkeyRef}`);
-  if (!/^tskey-/m.test(key.stdout)) die(`the value at ${cfg.tsAuthkeyRef} is not a Tailscale auth key`);
-  writePrivate(join(tmp, "ts-authkey"), `${key.stdout}\n`);
+  await writeTailscaleAuthkey(cfg, join(tmp, "ts-authkey"));
 
   writePrivate(join(tmp, "gh-token"), `${await ghToken(cfg)}\n`);
   const cacheFile = cfg.get("DEVBOX_CODEX_AUTH_FILE") ?? `${cfg.codexHome}/auth.json`;

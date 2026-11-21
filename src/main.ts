@@ -45,7 +45,7 @@ const USAGE = `devbox: set up the boat.dev Rust build host and hand work between
   devbox down <feature>   alias for done; retry remaining external cleanup
   devbox auth             on the VM: repair agent logins and restart T3
   devbox idle [--install] run on the VM; keeps the box on while it is in use
-  devbox vpn <sub>        devbox as a Tailscale exit node: status, setup, use fr|us|off, check
+  devbox vpn <sub>        china-vpn exit node: status, setup, use fr|us|off, check
 
 Optional settings live in ~/.config/devbox/env (plain KEY=value lines).
 Runs on Bun, on the Mac and on every box.`;

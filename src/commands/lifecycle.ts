@@ -10,6 +10,10 @@ import { ask, complain, log, say, warn } from "../core/out";
 import { must, run } from "../core/proc";
 import { selfArtifact } from "../core/self";
 import { STACK_OFF } from "./stack";
+import { vpnNode } from "./vpn";
+
+/** The exit-node appliance: a plain box with no repos, T3, stack or idle timer. */
+const isAppliance = (cfg: Config, name: string): boolean => name === vpnNode(cfg);
 
 const wantsHelp = (arg: string | undefined): boolean => arg === undefined || arg === "" || arg === "-h" || arg === "--help";
 
@@ -18,6 +22,12 @@ export async function stop(cfg: Config, args: string[]): Promise<void> {
   if (wantsHelp(args[0])) return say("usage: devbox stop <feature|name|id>");
   const box = await resolveBox(cfg, args[0] as string);
   log(`stopping ${box.name} (${box.id}); the snapshot keeps its disk 14 days`);
+  if (isAppliance(cfg, box.name)) {
+    warn(`${box.name} is the VPN exit node; the Mac and the iPhone lose it until devbox vpn setup resumes it`);
+    await must(["boat", "stop", box.id, "--yes"]);
+    await waitStopped(box.id);
+    return log(`${box.name} stopped`);
+  }
   if (!(await sshBox(cfg, box.name, "devbox check-active")).ok) die("cannot stop while T3 work is active or its state cannot be checked");
   if (!(await sshBox(cfg, box.name, `[ -f "${STACK_OFF}" ] || aomi-dev down vm`)).ok) die(`stack shutdown failed on ${box.name}; box was not stopped`);
   await must(["boat", "stop", box.id, "--yes"]);
@@ -29,6 +39,7 @@ export async function stop(cfg: Config, args: string[]): Promise<void> {
 export async function resume(cfg: Config, args: string[]): Promise<void> {
   if (wantsHelp(args[0])) return say("usage: devbox resume <feature|name|id>");
   const box = await resolveBox(cfg, args[0] as string);
+  if (isAppliance(cfg, box.name)) die(`${box.name} is the VPN exit node, not a dev box; run devbox vpn setup to resume and repair it`);
   log(`resuming ${box.name} (${box.id})`);
   await must(["boat", "resume", box.id], { stdout: "ignore" });
   await waitHydrated(box.id);
@@ -136,9 +147,13 @@ export async function done(cfg: Config, args: string[]): Promise<void> {
   const info = await boxInfo(box.id);
   if (!info.reply.ok) die(`cannot read the state of ${box.name} from boat; nothing was deleted`);
   const stopped = info.state === "stopped" || info.state === "stopping";
-  if (!stopped && !(await sshBox(cfg, box.name, "devbox check-active")).ok) die("active T3 work or unreadable state; nothing was deleted");
+  // The exit-node appliance holds no git work, T3 or devbox: nothing to check or hand off.
+  const appliance = isAppliance(cfg, box.name);
+  if (!appliance && !stopped && !(await sshBox(cfg, box.name, "devbox check-active")).ok) die("active T3 work or unreadable state; nothing was deleted");
 
-  if (force) {
+  if (appliance) {
+    log(`${box.name} is the VPN exit node: no work to hand off; the Mac and the iPhone lose this exit node`);
+  } else if (force) {
     warn(`--force: not checking ${box.name} for unpushed work`);
   } else {
     if (stopped) {

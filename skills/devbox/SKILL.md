@@ -19,7 +19,7 @@ Check first, because the commands differ.
 | The original box, `devbox` | `hostname` or `~/.config/devbox/env` says `devbox` | `new`, `list`, `stop`, `resume`, `done` for other boxes. It cannot pair the Mac's T3 app or run `open`. |
 | A feature box | `~/.devbox-new/name` exists and holds the box name | Run `stack`, `handoff`, `doctor`, `warm` locally. Route requests to create or manage other boxes to the Mac using the workflow below. |
 
-The original box named `devbox` is special. Every command refuses it as a target, except `devbox vpn` for its exit-node steps (see VPN / exit node). Never stop, delete or rename it unless Cecilia says so in this conversation.
+The original box named `devbox` is special. Every command refuses it as a target, `devbox vpn` included. Never stop, delete or rename it unless Cecilia says so in this conversation.
 
 ## Request another box from this thread
 
@@ -66,20 +66,21 @@ Sync follows source skill symlinks and installs snapshots into all three agent d
 
 ## VPN / exit node
 
-A Boat box doubles as a Tailscale exit node, so the Mac and the iPhone can leave the internet from Europe (`devbox` is in France). Run these on the Mac:
+`china-vpn` is a small Boat box that serves as a Tailscale exit node, so the Mac and the iPhone can reach the internet from Europe. Run these on the Mac:
 
 ```
-devbox vpn status          # exit nodes, key expiry, current exit node, egress IP and country, Mullvad
-devbox vpn setup           # IP forwarding + advertise on the box; approve routes and disable key expiry via API
-devbox vpn use fr|us|off   # Mac only: exit through the box, a Mullvad US node, or nothing
+devbox vpn status          # exit nodes, key expiry, current exit node, egress IP and country, Mullvad, Boat lifetime
+devbox vpn setup           # create or repair china-vpn; approve its routes; key expiry off (idempotent)
+devbox vpn use fr|us|off   # Mac only: exit through china-vpn, a Mullvad US node, or nothing
 devbox vpn check           # one PASS/FAIL line per check; non-zero on failure
 ```
 
-- The default exit node is the original `devbox`. `--node <box>` (or `DEVBOX_VPN_NODE`) uses another running Boat box instead, for example while `devbox` is out of memory. A feature box still stops two hours after its last use, and exit-node traffic does not count as use.
-- `vpn` is the only command that may touch `devbox`. It does only four things: turn on IP forwarding (persisted in `/etc/sysctl.d/99-tailscale-exit-node.conf`), run `tailscale set --advertise-exit-node`, approve `0.0.0.0/0` and `::/0`, and disable key expiry on `devbox`, `cecilias-macbook-neo` and `iphone171`. It never stops, deletes or renames a box. The Tailscale API token stays on the controller.
-- Boat VMs are OVH machines in Europe, never the US: `devbox` is in France (Gravelines), while `fix-billing-402` exits in Poland (Warsaw). Check `vpn status` for a box's country. US egress comes from Tailscale's Mullvad add-on, which Cecilia buys and grants per device in the admin console. `use us` fails clearly until a Mullvad US node shows up in `tailscale exit-node list`.
-- iPhone: Tailscale app → Exit Node → pick the box or a Mullvad US node.
-- China prep: install the Tailscale app before leaving, because China's App Store does not have it. Keep key expiry off so no device needs a fresh login abroad. The Great Firewall may throttle WireGuard/UDP; Tailscale then falls back to slower DERP relays. A foreign roaming eSIM is the fallback when the tailnet is unusable.
+- `china-vpn` is an always-on appliance, not a dev box. It is a plain `small` Boat VM made with `--no-auto-stop`, with no repos, T3, stack or idle timer, so it never stops by itself. `devbox done china-vpn` deletes it without the git handoff, because it holds no work. `resume` sends you to `vpn setup`. Delete it after the trip.
+- `setup` creates the box when it is missing: Tailscale, IP forwarding in `/etc/sysctl.d/99-tailscale-exit-node.conf`, and the tailnet join with the same tagged auth key that `devbox new` uses. Otherwise it resumes the box if it is stopped and reruns the same script over SSH. It then approves `0.0.0.0/0` and `::/0` and disables key expiry on `china-vpn`, `cecilias-macbook-neo` and `iphone171`. The Tailscale API token stays on the controller.
+- `--node <box>` (or `DEVBOX_VPN_NODE`) selects another exit-node box name. `DEVBOX_VPN_TYPE` sets the size that `setup` creates it with. `vpn` never touches the original `devbox`.
+- Boat VMs are OVH machines in Europe, never in the US. `china-vpn` exits in France (Lille, OVH), and other boxes have exited in Poland. US egress comes from Tailscale's Mullvad add-on, which Cecilia buys and grants per device in the admin console. `use us` fails clearly until a Mullvad US node shows up in `tailscale exit-node list`.
+- iPhone: Tailscale app → Exit Node → pick `china-vpn` or a Mullvad US node.
+- China: install the Tailscale app before leaving, because China's App Store does not have it. Keep key expiry off so that no device needs a fresh login abroad. The Great Firewall may throttle WireGuard/UDP; Tailscale then falls back to slower DERP relays. A foreign roaming eSIM is the fallback when the tailnet is unusable.
 
 ## Idle stop
 
@@ -114,7 +115,7 @@ When asked for a status, report from `devbox list` run just now, not from memory
 
 At the end of a piece of work, do the tidy-up in this order: push (`devbox handoff` on the box, or just let `done` do it), `devbox done <feature>`, confirm with `devbox list` that the box is gone, then report any incomplete cleanup, including the desktop connection step above.
 
-Boxes named `devbox-2`, `devbox-4`, `golden-build` and `archive-…` predate this scheme or belong to the snapshot build. Leave them alone unless asked.
+Boxes named `devbox-2`, `devbox-4`, `golden-build` and `archive-…` predate this scheme or belong to the snapshot build. Leave them alone unless asked. `china-vpn` is the exit-node appliance (see VPN / exit node).
 
 ## When something is off
 

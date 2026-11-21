@@ -1,40 +1,50 @@
-import { existsSync } from "node:fs";
-import { boat, boxIdByName } from "../boat";
-import { sshOptions } from "../box";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import setupScript from "../assets/vpn-setup.sh" with { type: "text" };
+import { boat, boatError, boxIdByName, createdId, listBoxes, waitHydrated, waitSetup } from "../boat";
+import { sshOptions, waitSsh } from "../box";
 import type { Config } from "../core/config";
 import { die, Exit, Fail } from "../core/errors";
+import { hasContent, withTempDir } from "../core/files";
 import { osName } from "../core/host";
 import { log, say, warn } from "../core/out";
 import { have, pause, probe, run, shq } from "../core/proc";
 import { devicesFor, tailnet, type Device } from "../tailscale";
+import { writeTailscaleAuthkey } from "./new";
 
-// The original always-on VM `devbox` (OVH, France) doubles as a Tailscale
-// exit node. Every other devbox command refuses `devbox` as a target; `vpn`
-// is the one exception, and only for IP forwarding, advertising the exit
-// node, approving its routes and turning off key expiry. It never stops,
-// deletes, renames or otherwise changes the box. Boat VMs are OVH machines in
-// Europe (devbox is in France; others may be elsewhere, e.g. Poland); US
-// egress comes from Tailscale's Mullvad add-on. `--node <box>` (or
-// DEVBOX_VPN_NODE) makes another running Boat box the exit node instead.
+/** Where the appliance keeps its setup script, log and join files, under /home/user. */
+const SETUP_DIR = ".devbox-vpn";
 
-/** The original VM, the default exit node. Only `vpn` may touch it. */
-export const EXIT_NODE = "devbox";
+// A small always-on Boat box, `china-vpn` by default, is a Tailscale exit
+// node for the Mac and the iPhone. It is an appliance, not a dev box: a plain
+// Boat VM with no repos, no T3 and no idle timer, made with --no-auto-stop so
+// it stays on for a whole trip. `setup` creates or repairs it. vpn never
+// touches the original `devbox`. Boat VMs are OVH machines in Europe (France,
+// sometimes Poland); US egress comes from Tailscale's Mullvad add-on.
+// `--node <box>` (or DEVBOX_VPN_NODE) picks another box name.
+
+/** The exit-node appliance box, unless DEVBOX_VPN_NODE or --node says otherwise. */
+export const EXIT_NODE = "china-vpn";
 export const EXIT_ROUTES = ["0.0.0.0/0", "::/0"];
-/** Devices that must not drop off the tailnet while travelling, plus the exit node. */
-const TRAVEL_DEVICES = ["devbox", "cecilias-macbook-neo", "iphone171"];
-const devicesWith = (node: string): string[] => TRAVEL_DEVICES.includes(node) ? TRAVEL_DEVICES : [node, ...TRAVEL_DEVICES];
+/** Devices that must not drop off the tailnet while travelling. */
+const TRAVEL_DEVICES = ["cecilias-macbook-neo", "iphone171"];
+const devicesWith = (node: string): string[] => [node, ...TRAVEL_DEVICES.filter((host) => host !== node)];
 const MAC_CLI = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+
+/** The exit-node box for this configuration. */
+export const vpnNode = (cfg: Config): string => cfg.get("DEVBOX_VPN_NODE") ?? EXIT_NODE;
 
 const USAGE = `usage: devbox vpn status|setup|use fr|us|off|check [--node <box>]
 
   status      exit nodes, key expiry, this machine's exit node and egress
-  setup       controller: make devbox an approved exit node, key expiry off
-  use fr      Mac: route through the exit node box (devbox is OVH, France)
+  setup       controller: create or repair the exit-node box, approve it, key expiry off
+  use fr      Mac: route through the exit-node box (a Boat VM in France)
   use us      Mac: route through a Mullvad US node (needs the Mullvad add-on)
   use off     Mac: stop using an exit node
   check       PASS/FAIL per check; non-zero when one fails
 
---node <box> (or DEVBOX_VPN_NODE) picks the exit node box; default devbox.`;
+--node <box> (or DEVBOX_VPN_NODE) picks the exit-node box; default ${EXIT_NODE}.
+DEVBOX_VPN_TYPE sets the size setup creates it with (default small).`;
 
 // ---- pure helpers -----------------------------------------------------------
 
@@ -62,15 +72,28 @@ export function withExitRoutes(enabled: string[]): string[] {
 
 export const hasExitRoutes = (routes: string[] | undefined): boolean => EXIT_ROUTES.every((route) => routes?.includes(route));
 
-/** The egress country an exit node should give, when it is known: devbox is in France, Mullvad nodes say theirs. */
+/** The egress country an exit node should give, when it is known: Mullvad nodes say theirs; Boat boxes egress through OVH. */
 export function expectedCountry(nodeName: string): string | undefined {
-  if (nodeName.replace(/\..*$/, "") === EXIT_NODE) return "FR";
   const mullvad = /^([a-z]{2})-.*\.mullvad\.ts\.net\.?$/.exec(nodeName);
   return mullvad ? (mullvad[1] as string).toUpperCase() : undefined;
 }
 
 /** A tailnet label for a Boat box: lowercase letters, digits and dashes. */
 export const validNode = (name: string): boolean => /^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$/.test(name);
+
+/** Boxes vpn must never use: the original VM and the snapshot builder. */
+export const reservedNode = (cfg: Config, name: string): boolean => name === "devbox" || name === `${cfg.golden}-build`;
+
+/** What in a Boat box record could stop it by itself: a TTL, an archive time or a scheduled stop. */
+export function lifetimeOf(box: Record<string, unknown>): string | undefined {
+  const reasons: string[] = [];
+  if (box.ttlSeconds) reasons.push(`ttl ${String(box.ttlSeconds)}s`);
+  if (box.archiveAfter) reasons.push(`stops after ${String(box.archiveAfter)}`);
+  if (box.expiresAt) reasons.push(`expires ${String(box.expiresAt)}`);
+  const stop = box.stop as Record<string, unknown> | null | undefined;
+  if (stop && typeof stop === "object" && stop.status !== "completed" && stop.requestedAt) reasons.push(`stop requested ${String(stop.requestedAt)}`);
+  return reasons.length ? reasons.join(", ") : undefined;
+}
 
 /** The one device whose MagicDNS name is exactly `<host>.<domain>`. */
 export function deviceFor(devices: Device[], host: string, domain: string): Device {
@@ -167,20 +190,25 @@ function keyExpiry(host: string, status: Status, devices: Device[] | undefined, 
   return local.KeyExpiry ? { off: false, text: `key expires ${local.KeyExpiry}` } : { off: true, text: "key expiry off (local view)" };
 }
 
-/** What could stop the exit node box: a Boat lifetime. Read-only. */
-async function boatLifetime(node: string): Promise<string> {
-  if (!have("boat")) return "boat CLI not here; lifetime unknown";
-  const id = await boxIdByName(node);
-  if (!id) return `boat lists no box named ${node}`;
+async function boatRecord(id: string): Promise<Record<string, unknown>> {
   const reply = await boat(["info", id]);
-  const box = (reply.data?.sandbox ?? reply.data ?? {}) as Record<string, unknown>;
-  const ttl = box.ttlSeconds ?? box.ttl;
-  const stop = box.expiresAt ?? box.stop;
-  return ttl || stop ? `Boat lifetime set (ttl ${String(ttl ?? "-")}, stops ${String(stop ?? "-")}): it can stop by itself` : `state ${String(box.state ?? "?")}, no Boat TTL or scheduled stop`;
+  const data = (reply.data ?? {}) as Record<string, unknown>;
+  return (typeof data.sandbox === "object" && data.sandbox !== null ? data.sandbox : data) as Record<string, unknown>;
+}
+
+/** What could stop the exit node box: a Boat lifetime. Read-only. */
+async function boatLifetime(node: string, known?: string): Promise<string> {
+  if (!have("boat")) return "boat CLI not here; lifetime unknown";
+  const id = known ?? await boxIdByName(node);
+  if (!id) return `boat lists no box named ${node}`;
+  const box = await boatRecord(id);
+  const limit = lifetimeOf(box);
+  const size = `${String(box.type ?? "?")}, ${String(box.state ?? "?")}`;
+  return limit ? `${id} (${size}): Boat lifetime set (${limit}); it can stop by itself` : `${id} (${size}): no Boat TTL or auto-stop`;
 }
 
 const iphoneSteps = (node: string): string[] => [
-  `iPhone: Tailscale app -> Exit Node -> pick '${node}'${node === EXIT_NODE ? " (France)" : ""} or a Mullvad US node -> connect.`,
+  `iPhone: Tailscale app -> Exit Node -> pick '${node}' or a Mullvad US node -> connect.`,
   "        Turn on 'Allow LAN access' if local Wi-Fi sign-in pages break. Pick 'None' to stop.",
 ];
 
@@ -214,30 +242,78 @@ async function status(cfg: Config, node: string): Promise<void> {
 
 const isMullvadName = (peer: Peer): boolean => /\.mullvad\.ts\.net\.?$/.test(peer.DNSName ?? "");
 
-/** The box step, on the exit node itself. Refuses to run on any other tailnet node. */
-function boxScript(cfg: Config, node: string): string {
-  return `set -euo pipefail
-self=$(tailscale status --self --json | jq -r .Self.DNSName)
+/**
+ * A plain Boat box that joins the tailnet as `node` and advertises itself as
+ * an exit node. No snapshot, no repos, no T3, no idle timer, no account
+ * secrets; --no-auto-stop keeps it on until it is deleted.
+ */
+async function createAppliance(cfg: Config, node: string): Promise<string> {
+  const api = await tailnet(cfg, "remove the old machine in the Tailscale admin console");
+  if (devicesFor(await api.devices(), `${node}.${cfg.tsDomain}`).length) {
+    die(`Tailscale still owns ${node}.${cfg.tsDomain} but Boat lists no such box; remove that machine in the admin console, then rerun devbox vpn setup`);
+  }
+  const type = cfg.get("DEVBOX_VPN_TYPE") ?? "small";
+  const id = await withTempDir(async (tmp) => {
+    await writeTailscaleAuthkey(cfg, join(tmp, "ts-authkey"));
+    writeFileSync(join(tmp, "name"), `${node}\n`);
+    const publicKey = hasContent(`${cfg.sshKey}.pub`) ? readFileSync(`${cfg.sshKey}.pub`, "utf8").split("\n")[0] : "";
+    writeFileSync(join(tmp, "controller.pub"), publicKey ? `${publicKey}\n` : "");
+    writeFileSync(join(tmp, "setup.sh"), setupScript);
+    log(`creating ${node} (${type}, no auto-stop, no account secrets)`);
+    const created = await boat([
+      "new", "--no-env", "--type", type, "--no-auto-stop", "--name", node,
+      "--file", `${SETUP_DIR}/ts-authkey=${join(tmp, "ts-authkey")}`,
+      "--file", `${SETUP_DIR}/name=${join(tmp, "name")}`,
+      "--file", `${SETUP_DIR}/controller.pub=${join(tmp, "controller.pub")}`,
+      "--setup-file", join(tmp, "setup.sh"),
+    ]);
+    if (!created.ok) die(`boat new failed: ${boatError(created)}`);
+    return createdId(created) ?? die(`boat new printed no id: ${created.text}`);
+  });
+  log(`${node} is ${id}; waiting for its setup (Tailscale, forwarding, exit node)`);
+  if (!(await waitSetup(id, 1200))) die(`setup failed on ${node} (${id}); read ~/${SETUP_DIR}/setup.log there (boat ssh ${id})`);
+  return id;
+}
+
+/**
+ * The box step over the tailnet: the same idempotent script, refusing to run
+ * on any other host. Not a login shell: Ubuntu's ~/.bash_logout fails without
+ * a TTY and would turn success into exit 1.
+ */
+function repairCommand(cfg: Config, node: string): string {
+  return `set -e; self=$(tailscale status --self --json | jq -r .Self.DNSName)
 [ "$self" = ${shq(`${node}.${cfg.tsDomain}.`)} ] || { echo "refusing: this host is $self, not ${node}" >&2; exit 3; }
-conf=/etc/sysctl.d/99-tailscale-exit-node.conf
-want=$'net.ipv4.ip_forward = 1\\nnet.ipv6.conf.all.forwarding = 1'
-if [ "$(cat "$conf" 2>/dev/null)" != "$want" ]; then printf '%s\\n' "$want" | sudo tee "$conf" >/dev/null; echo "forwarding: wrote $conf"; else echo "forwarding: $conf up to date"; fi
-sudo sysctl -q -p "$conf"
-echo "forwarding: ipv4=$(sysctl -n net.ipv4.ip_forward) ipv6=$(sysctl -n net.ipv6.conf.all.forwarding)"
-sudo tailscale set --advertise-exit-node
-echo "advertised: $(tailscale debug prefs | jq -c .AdvertiseRoutes)"
-echo "idle timer: $(systemctl is-enabled devbox-idle.timer 2>/dev/null || echo absent), $(systemctl is-active devbox-idle.timer 2>/dev/null || true)"
-grep -q '^DEVBOX_BOX_ID=' "$HOME/.config/devbox/env" 2>/dev/null && echo "idle box id: set" || echo "idle box id: unset"`;
+mkdir -p ~/${SETUP_DIR} && echo ${shq(node)} > ~/${SETUP_DIR}/name && cat > ~/${SETUP_DIR}/setup.sh
+rc=0; bash ~/${SETUP_DIR}/setup.sh || rc=$?; tail -n 4 ~/${SETUP_DIR}/setup.log; exit $rc`;
 }
 
 async function setup(cfg: Config, node: string): Promise<void> {
   if (existsSync(`${cfg.home}/.devbox-new/name`)) die("vpn setup runs on the controller (the Mac), not on a feature box");
-  if (node !== EXIT_NODE && !(await boxIdByName(node))) die(`boat lists no box named ${node}; the exit node must be a Boat box`);
+  if (!have("boat")) die("boat is not installed");
   const problems: string[] = [];
-  const target = node === EXIT_NODE ? cfg.sshTarget : `user@${node}.${cfg.tsDomain}`;
-  log(`${node}: IP forwarding and --advertise-exit-node over SSH (${target})`);
-  const box = await run(["ssh", ...sshOptions(cfg), target, `bash -lc ${shq(boxScript(cfg, node))}`]);
-  if (!box.ok) problems.push(`the box step on ${node} failed (exit ${box.code}); is it reachable over SSH?`);
+  const found = (await listBoxes() ?? die("cannot list Boat boxes")).find((box) => box.name === node);
+  let id = found?.id;
+  if (!id) {
+    id = await createAppliance(cfg, node);
+  } else {
+    if (found?.state === "stopped" || found?.state === "stopping") {
+      log(`${node} (${id}) is ${found.state}; resuming it`);
+      if (!(await boat(["resume", id])).ok) die(`boat resume ${id} failed`);
+      await waitHydrated(id);
+    }
+    log(`${node} (${id}): forwarding, Tailscale and exit node over SSH`);
+    await waitSsh(cfg, node, 600);
+    const box = await withTempDir(async (tmp) => {
+      writeFileSync(join(tmp, "setup.sh"), setupScript);
+      return run(["ssh", ...sshOptions(cfg), `user@${node}.${cfg.tsDomain}`, `bash -c ${shq(repairCommand(cfg, node))}`], { stdin: { file: join(tmp, "setup.sh") } });
+    });
+    if (!box.ok) problems.push(`the box step on ${node} failed (exit ${box.code})`);
+  }
+  const limit = lifetimeOf(await boatRecord(id));
+  if (limit) {
+    log(`${node}: Boat lifetime set (${limit}); turning auto-stop off`);
+    if (!(await boat(["extend", id, "--no-auto-stop"])).ok) problems.push(`could not turn off auto-stop on ${node}; run boat extend ${id} --no-auto-stop`);
+  }
 
   const api = await tailnet(cfg, "approve the exit node and disable key expiry in the Tailscale admin console instead");
   const devices = await api.devices("all");
@@ -258,9 +334,9 @@ async function setup(cfg: Config, node: string): Promise<void> {
     await api.disableKeyExpiry(device.id);
     log(`${host}: key expiry turned off`);
   }
-  log(`${node} lifetime: ${await boatLifetime(node)}`);
+  log(`${node} lifetime: ${await boatLifetime(node, id)}`);
   if (problems.length) die(problems.join("\n"));
-  log(`done; next: devbox vpn use fr --node ${node} (Mac) or pick ${node} as the exit node on the iPhone`);
+  log(`done; next: devbox vpn use fr (Mac) or pick ${node} as the exit node on the iPhone`);
 }
 
 async function use(cfg: Config, choice: string | undefined, node: string): Promise<void> {
@@ -268,7 +344,7 @@ async function use(cfg: Config, choice: string | undefined, node: string): Promi
   const ts = cli(cfg);
   let target: string;
   if (choice === "fr") {
-    if (!findLocal(await localStatus(cfg), node)?.ExitNodeOption) die(`${node} is not an approved exit node yet; run devbox vpn setup --node ${node}`);
+    if (!findLocal(await localStatus(cfg), node)?.ExitNodeOption) die(`${node} is not an approved exit node yet; run devbox vpn setup${node === EXIT_NODE ? "" : ` --node ${node}`}`);
     target = node;
   } else if (choice === "us") {
     const mullvad = pickMullvad(await exitNodes(cfg), "us");
@@ -324,7 +400,7 @@ async function check(cfg: Config, node: string): Promise<void> {
 }
 
 export async function vpn(cfg: Config, args: string[]): Promise<void> {
-  let node = cfg.get("DEVBOX_VPN_NODE") ?? EXIT_NODE;
+  let node = vpnNode(cfg);
   const words: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const word = args[i] as string;
@@ -333,6 +409,7 @@ export async function vpn(cfg: Config, args: string[]): Promise<void> {
     else words.push(word);
   }
   if (!validNode(node)) die(`not a box name: '${node}'`);
+  if (reservedNode(cfg, node)) die(`'${node}' is reserved; vpn never touches it. The exit node is its own box (default ${EXIT_NODE})`);
   const [sub, ...rest] = words;
   switch (sub) {
     case "status": return status(cfg, node);
