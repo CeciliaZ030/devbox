@@ -145,3 +145,23 @@ test("sync works beside the unwritable legacy devbox state directory", () => {
     expect(lstatSync(legacy).mode & 0o777).toBe(0o555);
   } finally { chmodSync(legacy, 0o755); }
 });
+
+test("terminal key references follow env scope and reject plaintext before transfer or writes", () => {
+  const { source, dest } = fixture();
+  const path = ".config/1password-terminal/api-keys.env";
+  const refs = "ELEVEN_API_KEY=op://Employee/ELEVEN_API_KEY/credential\n";
+  put(source, path, refs);
+  expect(collect(cfg(source), selected(["--skills"])).files.some(f => f.path.startsWith("terminal/"))).toBe(false);
+  const payload = collect(cfg(source), selected(["--env"]));
+  expect(receiver(dest, payload, "dry").exitCode).toBe(0);
+  expect(readdirSync(dest)).not.toContain(".config");
+  expect(receiver(dest, payload).exitCode).toBe(0);
+  expect(readFileSync(join(dest, path), "utf8")).toBe(refs);
+  expect(lstatSync(join(dest, path)).mode & 0o777).toBe(0o600);
+  const invalid = "ELEVEN_API_KEY=fixture-plaintext\n";
+  put(source, path, invalid);
+  expect(() => collect(cfg(source), selected([]))).toThrow("only NAME=op:// references");
+  payload.files.find(f => f.path === "terminal/api-keys.env")!.data = Buffer.from(invalid).toString("base64");
+  expect(receiver(dest, payload).exitCode).not.toBe(0);
+  expect(readFileSync(join(dest, path), "utf8")).toBe(refs);
+});

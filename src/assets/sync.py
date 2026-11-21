@@ -26,27 +26,34 @@ def main():
     env_names = {'.env', '.env.local', '.env.dev', '.env.development', '.env.development.local'}
     env_paths = {f'env/{repo}/{name}' for repo in ('product-mono', 'aomi') for name in env_names}
     env_paths |= {'env/aomi/apps/portal/.env.local', 'env/aomi/apps/portal/.env.development.local'}
+    manifest = 'terminal/api-keys.env'
     files = {}
     for item in payload['files']:
         path = PurePosixPath(item['path'])
         if path.is_absolute() or '..' in path.parts or str(path) != item['path']:
             raise ValueError('invalid payload path')
         is_skill = len(path.parts) >= 3 and path.parts[0] == 'skills' and path.parts[1] in skills
-        if not is_skill and str(path) not in env_paths:
+        if not is_skill and str(path) not in env_paths and str(path) != manifest:
             raise ValueError('unexpected payload path')
         if str(path) in files:
             raise ValueError('duplicate payload path')
-        files[str(path)] = (base64.b64decode(item['data'], validate=True), item['executable'])
+        data = base64.b64decode(item['data'], validate=True)
+        if str(path) == manifest:
+            entry = r'[A-Z_][A-Z0-9_]*=op://[A-Za-z0-9_. -]+(?:/[A-Za-z0-9_. -]+){2,3}'
+            if any(line and not re.fullmatch(entry, line) for line in data.decode().replace('\r\n', '\n').split('\n')):
+                raise ValueError('api-keys.env must contain only NAME=op:// references')
+        files[str(path)] = (data, item['executable'])
     for name in skills:
         if f'skills/{name}/SKILL.md' not in files:
             raise ValueError('skill is missing SKILL.md')
     # A dry run performs validation and prints names only, with no mkdir/lock/write.
-    env_files = [path for path in files if path.startswith('env/')]
+    destinations = {path: home / 'code' / path.removeprefix('env/') for path in files if path in env_paths}
+    if manifest in files:
+        destinations[manifest] = home / '.config/1password-terminal/api-keys.env'
     for name in skills:
         print(f'{"WOULD SYNC" if mode == "dry" else "SYNC"} skill {name}')
-    for path in env_files:
-        dest = home / 'code' / path.removeprefix('env/')
-        if not dest.parent.is_dir():
+    for path, dest in destinations.items():
+        if path != manifest and not dest.parent.is_dir():
             raise ValueError(f'destination directory missing: {dest.parent}')
         print(f'{"WOULD SYNC" if mode == "dry" else "SYNC"} {dest}')
     if mode == 'dry':
@@ -101,8 +108,9 @@ def main():
                     shutil.copytree(current, batch / 'aomi-dev-previous', symlinks=True)
                 backup(home / '.local/bin/aomi-dev')
                 subprocess.run(['python3', str(installer)], check=True)
-        for path in env_files:
-            dest = home / 'code' / path.removeprefix('env/')
+        for path, dest in destinations.items():
+            if path == manifest:
+                dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             backup(dest)
             fd, temporary = tempfile.mkstemp(prefix='.devbox-sync-', dir=dest.parent)
             try:

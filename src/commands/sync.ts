@@ -88,6 +88,15 @@ export function collect(cfg: Config, selection: Selection): Payload {
     add(path, `skills/${name}`);
   }
   if (selection.env) {
+    const manifest = join(cfg.home, ".config/1password-terminal/api-keys.env");
+    if (existsSync(manifest)) {
+      const data = readFileSync(manifest);
+      const entry = /^[A-Z_][A-Z0-9_]*=op:\/\/[A-Za-z0-9_. -]+(?:\/[A-Za-z0-9_. -]+){2,3}$/;
+      if (data.toString("utf8").split(/\r?\n/).some(line => line !== "" && !entry.test(line))) {
+        die("api-keys.env must contain only NAME=op:// references");
+      }
+      payload.files.push({ path: "terminal/api-keys.env", data: data.toString("base64"), executable: false });
+    }
     for (const [root, prefix] of [[cfg.productMonoDir, "product-mono"], [cfg.frontendDir, "aomi"]] as const) {
       for (const rel of [".env", ".env.local", ".env.dev", ".env.development", ".env.development.local",
         ...(prefix === "aomi" ? ["apps/portal/.env.local", "apps/portal/.env.development.local"] : [])]) {
@@ -110,7 +119,7 @@ export async function syncExport(cfg: Config, args: string[]): Promise<void> {
 export async function sync(cfg: Config, args: string[]): Promise<void> {
   if (args.includes("--help") || args.includes("-h")) {
     say("usage: devbox sync <box> [--from <box>] [--skills | --skill <name> | --skill-path <dir>] [--env] [--dry-run]");
-    say("Default: all visible personal skills and existing development env files. No restart. Overwrites are backed up.");
+    say("Default: visible skills, development env files, and terminal API key references. No restart. Overwrites are backed up.");
     return;
   }
   const { selection, dry, from, target } = parseSelection(args);
