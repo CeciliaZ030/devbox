@@ -1,3 +1,4 @@
+import { enroll, revokeLedger } from "./personal";
 import { existsSync } from "node:fs";
 import { boxInfo, listBoxes, waitHydrated, waitStopped } from "../boat";
 import { boxHasKey, grantBoxKey, legacyBoxFor, resolveBox, revokeBoxKey, sshBox, sshOptions, tailnetHost, tailnetUrl, unlinkBox, waitSsh } from "../box";
@@ -61,6 +62,7 @@ export async function resume(cfg: Config, args: string[]): Promise<void> {
     if (!(await grantBoxKey(cfg, box))) die(`${box.name} has no working idle key; not ready`);
   }
   if (!(await sshBox(cfg, box.name, "devbox auth")).ok) die(`agent authentication failed on ${box.name}; run devbox auth there`);
+  await enroll(box.name, box.id);
   // A box whose stack was never started comes back without one.
   if (!(await sshBox(cfg, box.name, `[ ! -f "${STACK_OFF}" ]`, { stdout: "ignore", stderr: "ignore" })).ok) {
     log(`${box.name} ready in T3; its stack is not started: devbox stack ${box.name}`);
@@ -160,6 +162,8 @@ export async function done(cfg: Config, args: string[]): Promise<void> {
       die(`${box.name} is ${info.state}, so its work cannot be checked; run devbox resume ${box.name} first, or pass --force to delete it unchecked`);
     }
     log(`pushing work on ${box.name}`);
+    const ledger = await sshBox(cfg, box.name, 'd="$HOME/.local/share/cecilia-wallet-ledger/ledger"; [ ! -d "$d" ] || python3 "$d/ledger.py" sync');
+    if (!ledger.ok) die("ledger has unsynced work or is unreachable; nothing was deleted");
     const pushed = await sshBox(cfg, box.name, "devbox handoff", { stdout: "pipe", stderr: "pipe" });
     const report = [pushed.stdout, pushed.stderr].filter(Boolean).join("\n");
     if (!pushed.ok) die(`devbox handoff failed on ${box.name}; nothing was deleted:\n${report}`);
@@ -192,6 +196,7 @@ async function cleanup(cfg: Config, name: string): Promise<void> {
   // Independent steps: one failure must not prevent the other cleanup attempts.
   for (const [label, work] of [
     ["T3 environment", () => unlinkBox(cfg, name)],
+    ["Ledger key", () => revokeLedger(name)],
     ["Boat key", () => revokeBoxKey(name)],
     ["SSH host key", async () => {
       const knownHosts = `${cfg.home}/.ssh/known_hosts`;

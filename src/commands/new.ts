@@ -1,3 +1,4 @@
+import { enroll } from "./personal";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import setupTemplate from "../assets/new-setup.sh" with { type: "text" };
@@ -148,6 +149,7 @@ export async function create(cfg: Config, args: string[]): Promise<void> {
   if (!(await grantBoxKey(cfg, { id, name }))) {
     die(`${name} has no working idle key; not ready. Run devbox resume ${name} to repair it`);
   }
+  await enroll(name, id);
   if (!(await linkBox(cfg, name))) die(`T3 link failed; ${name} is not ready`);
   if (!(await pairApp(cfg, name)) && process.platform === "darwin") die(`T3 app pairing could not start; add ${name} under Settings > Connections`);
 
