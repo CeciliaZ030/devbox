@@ -72,9 +72,16 @@ async function pushFromMac(cfg: Config, sync: string, dry: boolean): Promise<voi
   const target = cfg.sshTarget;
   log(`pushing ~/.agents/{skills,sources,bin/skills-sync} to ${target}`);
   await must(["ssh", ...ssh, target, "mkdir -p ~/.agents/skills ~/.agents/sources ~/.agents/bin"]);
-  await must(["rsync", ...mirror, ...transport, `${cfg.home}/.agents/skills/`, `${target}:.agents/skills/`]);
+  const remote = await must(["ssh", ...ssh, target, 'for f in "$HOME"/code/agent-skills/skills/*/SKILL.md; do [ -f "$f" ] && basename "$(dirname "$f")"; done; true'], { stdout: "pipe" });
+  const local = `${cfg.home}/Code/agent-skills/skills`;
+  const managed = new Set([...remote.stdout.split("\n"), ...(existsSync(local) ? readdirSync(local) : [])]);
+  const filters = [...managed].filter(n => /^[\w.-]+$/.test(n)).flatMap(n => ["--exclude", `/${n}`]);
+  await must(["rsync", ...mirror, ...filters, ...transport, `${cfg.home}/.agents/skills/`, `${target}:.agents/skills/`]);
+  if (!remote.stdout && existsSync(local)) {
+    await must(["rsync", "-az", ...(dry ? ["-n"] : []), ...transport, `${local}/`, `${target}:.agents/skills/`]);
+  }
   await must(["rsync", ...mirror, ...transport, `${cfg.home}/.agents/sources/`, `${target}:.agents/sources/`]);
-  await must(["rsync", "-az", ...transport, sync, `${target}:.agents/bin/skills-sync`]);
+  if (!remote.stdout && !dry) await must(["rsync", "-azL", ...transport, sync, `${target}:.agents/bin/skills-sync`]);
   if (dry) return log("dry run: VM relink skipped");
   // The VM's installed devbox may be older than this one, so run this copy there.
   log("relinking on the VM");

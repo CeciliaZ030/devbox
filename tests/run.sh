@@ -259,7 +259,11 @@ case "$cmd" in
     if [ "${FAKE_EXTEND_FAIL:-0}" = 1 ]; then echo '{"error":"not signed in"}'; exit 1; fi
     echo '{"sandbox":{"id":"bx_self0001"}}'
     ;;
-  ssh) echo "ssh: $*" ;;
+  ssh) case "${*: -1}" in
+      *"devbox public") echo 'ssh-ed25519 QUJD fixture' ;;
+      *"devbox install") exit 0 ;;
+      *) echo "ssh: $*" ;;
+    esac ;;
   *) echo "fake boat: $*" >&2; exit 1 ;;
 esac
 EOF
@@ -292,6 +296,10 @@ EOF
 cat >"$TMP/pool/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 [ "$*" = "auth token" ] && { echo gho_FAKEGH0001; exit 0; }
+case "$*" in
+  "api --paginate --slurp repos/CeciliaZ030/wallet-ledger/keys") echo '[[]]'; exit 0 ;;
+  "api -X POST repos/CeciliaZ030/wallet-ledger/keys "*) exit 0 ;;
+esac
 echo "fake gh: $*" >&2; exit 1
 EOF
 cat >"$TMP/pool/bin/ssh" <<'EOF'

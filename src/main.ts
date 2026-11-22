@@ -1,3 +1,4 @@
+import { enrollNamed } from "./commands/personal";
 import { boot } from "./commands/boot";
 import { bootstrap } from "./commands/bootstrap";
 import { doctor } from "./commands/doctor";
@@ -29,6 +30,7 @@ const USAGE = `devbox: set up the boat.dev Rust build host and hand work between
   devbox doctor           run on the VM; checks what bootstrap set up
   devbox handoff [-n]     run on any host; commits WIP and pushes worktrees
   devbox op <args>        run on the VM; the 1Password CLI with the VM token
+  devbox enroll <box>    install personal skills and provision ledger access
   devbox sync <box>      sync local skills and env; --from <box> relays through here
   devbox skills [-n]      Mac: push every agent skill to the VM; VM: relink
   devbox warm [url]       run on the VM; loads the Portal until Vite is warm
@@ -52,6 +54,7 @@ type Command = (cfg: Config, args: string[]) => Promise<void> | void;
 
 /** Every command, the documented ones first, then the ones devbox runs on a box by itself. */
 const COMMANDS: Record<string, Command> = {
+  enroll: enrollNamed,
   bootstrap,
   doctor,
   handoff,

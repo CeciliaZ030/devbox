@@ -97,6 +97,9 @@ def main():
             os.replace(tmp, dest)
 
         for name in skills:
+            if (home / 'code/agent-skills/skills' / name / 'SKILL.md').is_file():
+                print(f'{name}: managed by agent-skills; refresh with skills-sync')
+                continue
             for agent in ('.agents', '.claude', '.codex'):
                 link(home / agent / 'skills' / name, stage / 'skills' / name)
         if 'aomi-workflow' in skills:

@@ -8,6 +8,7 @@ devbox turns a fresh boat.dev VM into Cecilia's Rust build host and hands work b
 | `devbox doctor` | VM | Checks each piece and exits non-zero when one fails. |
 | `devbox handoff [--dry-run]` | Mac or VM | Commits WIP and pushes dirty `cecilia/*` worktrees before you switch hosts. |
 | `devbox op <args>` | VM | Runs `op` with the VM's service account token. |
+| `devbox enroll <box>` | Controller | Give a running development box its own wallet-ledger deploy key and install personal skills from GitHub. New and resumed feature boxes do this automatically. |
 | `devbox sync <box> [--from <box>] [--skill <name>] [--env] [--dry-run]` | Mac or VM | Pushes local skills and development env files to a running feature box. `--from` relays another box through this controller. Backs up overwritten files; does not restart services. |
 | `devbox skills [--dry-run]` | Mac or VM | Mac: pushes `~/.agents` (personal skills, repo snapshots, `skills-sync`) to the VM and relinks there. VM: relinks `~/.claude/skills` and `~/.codex/skills` from the pushed home and hooks `skills-sync` into Claude's settings. |
 | `devbox warm [url]` | VM | Loads the Portal in headless Chrome until Vite's cold bundle is done. Run it after `aomi-dev up` on every create or resume, before handing out the URL. |
@@ -72,7 +73,9 @@ Local PostgreSQL data survives stop/resume with the VM disk. Deleting a box perm
 
 ## Skills
 
-Claude Code, Codex and T3 Code (which runs both) read `~/.claude/skills` and `~/.codex/skills`. On the Mac every entry is a symlink that `~/.agents/bin/skills-sync` resolves from one home, `~/.agents`. `devbox skills` on the Mac copies that home to the VM over rsync and runs the same script there, so both hosts see the same list. Repos not cloned on the VM (aomi-design, aomi-sdk) still serve skills from the pushed snapshot. The VM keeps its own `boat` skill and T3's `synced` bundle untouched. Settings: `DEVBOX_SSH_TARGET` (default `user@devbox.ratfish-drum.ts.net`), `DEVBOX_SSH_KEY` (default `~/.ssh/ascii_box_ed25519`).
+Claude Code, Codex and T3 Code (which runs both) read `~/.claude/skills` and `~/.codex/skills`. Personal skills are editable in the `CeciliaZ030/agent-skills` checkout. Commit and push there, then run `~/.agents/bin/skills-sync` on another enrolled host to pull. The ledger helper syncs its separate repo before access.
+
+On the Mac every entry is a symlink that `~/.agents/bin/skills-sync` resolves from one home, `~/.agents`. `devbox skills` on the Mac copies that home to the VM over rsync and runs the same script there, so both hosts see the same list. Repos not cloned on the VM (aomi-design, aomi-sdk) still serve skills from the pushed snapshot. The VM keeps its own `boat` skill and T3's `synced` bundle untouched. Settings: `DEVBOX_SSH_TARGET` (default `user@devbox.ratfish-drum.ts.net`), `DEVBOX_SSH_KEY` (default `~/.ssh/ascii_box_ed25519`).
 
 The `devbox` skill in `skills/devbox` tells agents how to create, use, close and account for boxes. On the Mac, `~/.claude/skills/devbox` and `~/.codex/skills/devbox` link to it in this checkout. `join` writes the same text onto every new box, so agents there have it too.
 
