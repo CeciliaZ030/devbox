@@ -24,6 +24,9 @@ export function stackScript(cfg: Config, portal: string): string {
     '[ ! -f "$HOME/.config/devbox/env" ] || . "$HOME/.config/devbox/env"',
     'set -a; . "${DEVBOX_OP_TOKEN_FILE:-$HOME/.config/devbox/op.env}"; set +a',
     'cd "${DEVBOX_PRODUCT_MONO_DIR:-${DEVBOX_CODE_DIR:-$HOME/code}/product-mono}"',
+    // Already-provisioned boxes retain the old template across resumes.
+    // Only repair the two retired reference prefixes, preserving local overrides.
+    `if grep -qE 'op://Aomi Dev/(Para Staging|Privy)/' .env.dev 2>/dev/null; then sed -i --follow-symlinks -e 's|op://Aomi Dev/Para Staging/|op://Aomi Dev/snazn7v2afgth73kgk2wcgzpxu/|g' -e 's|op://Aomi Dev/Privy/|op://Aomi Dev/nhus63c2tcyatfpugumjwilagi/|g' .env.dev; fi`,
     `aomi-dev plan --mode full --app portal --backend-target local --database shared ${expose} --llm env vm`,
     "devbox prime vm",
     "aomi-dev up vm --no-verify",

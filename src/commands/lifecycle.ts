@@ -3,12 +3,12 @@ import { existsSync } from "node:fs";
 import { boxInfo, listBoxes, waitHydrated, waitStopped } from "../boat";
 import { boxHasKey, grantBoxKey, legacyBoxFor, resolveBox, revokeBoxKey, sshBox, sshOptions, tailnetHost, tailnetUrl, unlinkBox, waitSsh } from "../box";
 import { removeTailnetDevice, tailnet } from "../tailscale";
-import type { Config } from "../core/config";
+import { T3_PORT, type Config } from "../core/config";
 import { die, Exit } from "../core/errors";
 import { withTempDir } from "../core/files";
 import { interactive, readLine } from "../core/host";
 import { ask, complain, log, say, warn } from "../core/out";
-import { must, run } from "../core/proc";
+import { must, pause, run, succeeds } from "../core/proc";
 import { selfArtifact } from "../core/self";
 import { STACK_OFF } from "./stack";
 import { vpnNode } from "./vpn";
@@ -62,7 +62,26 @@ export async function resume(cfg: Config, args: string[]): Promise<void> {
     if (!(await grantBoxKey(cfg, box))) die(`${box.name} has no working idle key; not ready`);
   }
   if (!(await sshBox(cfg, box.name, "devbox auth")).ok) die(`agent authentication failed on ${box.name}; run devbox auth there`);
+  if (!(await sshBox(cfg, box.name, "systemctl --user start t3code.service")).ok) {
+    die(`could not start T3 on ${box.name}`);
+  }
   await enroll(box.name, box.id);
+  if (process.platform === "darwin") {
+    log(`waiting for T3 desktop to reconnect to ${box.name}`);
+    const host = tailnetHost(cfg, box.name);
+    const socket = ["lsof", "-nP", "-a", "-c", "T3 Code", `-iTCP@${host}:${T3_PORT}`, "-sTCP:ESTABLISHED", "-Fc"];
+    // Check the owning process on the Mac. SSH, curl and the T3 CLI can
+    // all succeed while the desktop is still trying to reconnect.
+    let connected = false;
+    for (let attempt = 0; attempt < 30; attempt++) {
+      if (await succeeds(socket)) {
+        connected = true;
+        break;
+      }
+      await pause(2);
+    }
+    if (!connected) die(`T3 desktop did not reconnect to ${box.name}. Open T3 Code and check that the Mac proxy bypasses ${host}`);
+  }
   // A box whose stack was never started comes back without one.
   if (!(await sshBox(cfg, box.name, `[ ! -f "${STACK_OFF}" ]`, { stdout: "ignore", stderr: "ignore" })).ok) {
     log(`${box.name} ready in T3; its stack is not started: devbox stack ${box.name}`);
