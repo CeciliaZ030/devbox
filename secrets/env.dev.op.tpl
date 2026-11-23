@@ -30,10 +30,10 @@ AOMI_APP_SECRET_KEY="op://Aomi Dev/Backend Dev Keys/app_secret_key"
 
 # Para signing against the staging (beta) project.
 PARA_ENVIRONMENT=beta
-# PARA_SECRET_API_KEY="op://Aomi Dev/Para Staging/secret_api_key"
+# PARA_SECRET_API_KEY="op://Aomi Dev/snazn7v2afgth73kgk2wcgzpxu/secret_api_key"
 # Live AA test only (aomi/crates/sign/src/aa/tests.rs).
-# PARA_TEST_AGENT_WALLET_ID="op://Aomi Dev/Para Staging/test_agent_wallet_id"
-# PARA_TEST_AGENT_ADDRESS="op://Aomi Dev/Para Staging/test_agent_address"
+# PARA_TEST_AGENT_WALLET_ID="op://Aomi Dev/snazn7v2afgth73kgk2wcgzpxu/test_agent_wallet_id"
+# PARA_TEST_AGENT_ADDRESS="op://Aomi Dev/snazn7v2afgth73kgk2wcgzpxu/test_agent_address"
 
 # Commit Service bundler and paymaster on chains whose aa block says pimlico.
 # PIMLICO_API_KEY="op://Aomi Dev/Pimlico/credential"
@@ -48,10 +48,10 @@ PARA_ENVIRONMENT=beta
 # Sentry stays off in dev.
 SENTRY_DSN=
 
-# Account providers for the local Edges (wallet and Para sign-in). Staging values.
-PRIVY_APP_ID=op://Aomi Dev/Privy/app_id
-PRIVY_IDENTITY_JWT_VERIFICATION_KEY=op://Aomi Dev/Privy/identity_jwt_verification_key
-PARA_JWKS_URL=op://Aomi Dev/Para Staging/jwks_url
-PARA_JWT_AUDIENCE=op://Aomi Dev/Para Staging/jwt_audience
-NEXT_PUBLIC_PRIVY_APP_ID=op://Aomi Dev/Privy/app_id
-NEXT_PUBLIC_PARA_API_KEY=op://Aomi Dev/Para Staging/public_api_key
+# Account providers for the local Edges. Use item IDs because their titles contain colons.
+PRIVY_APP_ID=op://Aomi Dev/nhus63c2tcyatfpugumjwilagi/app_id
+PRIVY_IDENTITY_JWT_VERIFICATION_KEY=op://Aomi Dev/nhus63c2tcyatfpugumjwilagi/identity_jwt_verification_key
+PARA_JWKS_URL=op://Aomi Dev/snazn7v2afgth73kgk2wcgzpxu/jwks_url
+PARA_JWT_AUDIENCE=op://Aomi Dev/snazn7v2afgth73kgk2wcgzpxu/jwt_audience
+NEXT_PUBLIC_PRIVY_APP_ID=op://Aomi Dev/nhus63c2tcyatfpugumjwilagi/app_id
+NEXT_PUBLIC_PARA_API_KEY=op://Aomi Dev/snazn7v2afgth73kgk2wcgzpxu/public_api_key
