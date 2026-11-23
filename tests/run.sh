@@ -308,6 +308,9 @@ printf '%s\n' "$*" >>"${SSH_LOG:?}"
 if grep -q '^resume ' "$BOAT_LOG"; then
   [ "$(cat "${BOAT_LOG}.hydrated")" = true ] || exit 23
 fi
+case "${@: -1}" in
+  *'systemctl --user start t3code.service'*) exit 0 ;;
+esac
 if [ "${EXEC_REMOTE:-0}" = 1 ]; then
   command="${@: -1}"
   # Isolate login-shell host configuration while executing the generated command.
@@ -334,6 +337,11 @@ case "$*" in
     ;;
 esac
 exit 0
+EOF
+cat >"$TMP/pool/bin/lsof" <<'EOF'
+#!/usr/bin/env bash
+printf 'lsof %s\n' "$*" >>"$T3_LOG"
+exit "${FAKE_DESKTOP_EXIT:-0}"
 EOF
 cat >"$TMP/pool/bin/t3" <<'EOF'
 #!/usr/bin/env bash
@@ -421,6 +429,12 @@ if [ "$(grep -c '^--json --no-update info bx_slot10000$' "$BOAT_LOG")" -ge 2 ]; 
 expect "resume primes before startup then warms and verifies" "devbox.*prime.*vm.*aomi-dev.*up.*vm.*--no-build.*--no-verify.*devbox.*warm.*https://devbox-1.ratfish-drum.ts.net:3443.*aomi-dev.*verify.*vm" "$SSH_LOG"
 expect "resume installs the idle timer" 'devbox.*idle.*--install' "$SSH_LOG"
 expect_not "resume leaves a working box key alone" 'api-key create' "$BOAT_LOG"
+if [ "$(uname)" = Darwin ]; then
+  expect "resume waits for the desktop socket" 'lsof .*T3 Code .*devbox-1.ratfish-drum.ts.net:3773 .*ESTABLISHED' "$T3_LOG"
+  FAKE_DESKTOP_EXIT=1 pool "$TMP/resume-disconnected.out" resume old-feature
+  expect "resume reports desktop reconnect failure" 'T3 desktop did not reconnect' "$TMP/resume-disconnected.out"
+  expect_not "disconnected resume cannot report ready" 'ready in T3' "$TMP/resume-disconnected.out"
+fi
 FAKE_BOX_SIGNED_OUT=1 pool "$TMP/resume-nokey.out" resume old-feature
 expect "resume gives a box without a key its own key" '^--json --no-update api-key create devbox-devbox-1 --sandbox bx_slot10000 --actions sandbox.read,sandbox.update --ttl never$' "$BOAT_LOG"
 expect "resume reports the new key" 'devbox-1 can extend its own lifetime' "$TMP/resume-nokey.out"
@@ -610,7 +624,22 @@ PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG=
 expect "resume leaves a never-started stack alone" 'its stack is not started: devbox stack devbox-1' "$TMP/resume-nostack.out"
 expect_not "resume does not start a never-started stack" ' up vm' "$TMP/remote.log"
 echo "aomi-install: installed by new" >"$TMP/remote.log"
+# Existing Linux boxes can carry reference paths from the old snapshot.
+if [ "$(uname)" = Linux ]; then
+  fixture_env="$TMP/remote/repos/backend/.env.dev"
+  cat >"$fixture_env" <<'EOF'
+NEXT_PUBLIC_PARA_API_KEY=op://Aomi Dev/Para Staging/public_api_key
+NEXT_PUBLIC_PRIVY_APP_ID=op://Aomi Dev/Privy/app_id
+PRIVY_APP_ID=custom-override
+EOF
+fi
 PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" pool "$TMP/stack-ok.out" stack old-feature
+if [ "$(uname)" = Linux ]; then
+  for key in NEXT_PUBLIC_PARA_API_KEY NEXT_PUBLIC_PRIVY_APP_ID; do
+    grep -Fxq "$(grep "^$key=" "$REPO/secrets/env.dev.op.tpl")" "$fixture_env" || fail "stack migrates $key to the template reference"
+  done
+  expect "stack preserves explicit values" '^PRIVY_APP_ID=custom-override$' "$fixture_env"
+fi
 expect "stack runs on the box in order" '^verify-complete$' "$TMP/remote.log"
 expect "stack plans from the backend checkout" "^$TMP/remote/repos/backend plan " "$TMP/remote.log"
 if [ ! -f "$TMP/remote/.config/devbox/stack-off" ]; then pass "a started stack clears the not-started marker"; else fail "a started stack clears the not-started marker"; fi
