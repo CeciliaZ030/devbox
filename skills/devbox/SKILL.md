@@ -18,6 +18,7 @@ Check first, because the commands differ.
 | The Mac (Neo) | `uname` prints `Darwin` | Everything. This is the normal place to create and delete boxes. |
 | The original box, `devbox` | `hostname` or `~/.config/devbox/env` says `devbox` | `new`, `list`, `stop`, `resume`, `done` for other boxes. It cannot pair the Mac's T3 app or run `open`. |
 | A feature box | `~/.devbox-new/name` exists and holds the box name | Run `stack`, `handoff`, `doctor`, `warm` locally. Route requests to create or manage other boxes to the Mac using the workflow below. |
+| A cloud sandbox (Claude Code on the web, Codex cloud) | `uname` prints `Linux`, there is no `boat` or `~/.config/devbox`, and `CLAUDE_CODE_REMOTE` or `CODEX_*` is set | Edit and test this repository only. It has no boat, Tailscale or 1Password access, and none should be added. Run a lifecycle command on the Mac: a Remote Control session where your tools offer one, otherwise ask Cecilia to run it. |
 
 The original box named `devbox` is special. Every command refuses it as a target. Never stop, delete or rename it unless Cecilia says so in this conversation.
 
