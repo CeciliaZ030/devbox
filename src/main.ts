@@ -16,6 +16,7 @@ import { skills } from "./commands/skills";
 import { sync, syncExport } from "./commands/sync";
 import { stack } from "./commands/stack";
 import { vpn } from "./commands/vpn";
+import { gateway } from "./commands/gateway";
 import { warm } from "./commands/warm";
 import { auth } from "./commands/auth";
 import { checkActive } from "./commands/active";
@@ -48,6 +49,7 @@ const USAGE = `devbox: set up the boat.dev Rust build host and hand work between
   devbox auth             on the VM: repair agent logins and restart T3
   devbox idle [--install] run on the VM; keeps the box on while it is in use
   devbox vpn <sub>        china-vpn exit node: status, setup, use fr|us|off, check
+  devbox gateway <sub>    always-on T3 entry point: setup, connect, link, status
 
 Optional settings live in ~/.config/devbox/env (plain KEY=value lines).
 Runs on Bun, on the Mac and on every box.`;
@@ -77,6 +79,7 @@ const COMMANDS: Record<string, Command> = {
   down: done,
   auth,
   vpn,
+  gateway,
   "check-active": checkActive,
   idle,
   join: (cfg) => join(cfg),

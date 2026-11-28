@@ -158,6 +158,7 @@ export async function done(cfg: Config, args: string[]): Promise<void> {
   const found = boxes.find((b) => b.id === arg || b.name === arg || b.name === legacyBoxFor(cfg, arg));
   const name = found?.name ?? arg;
   if (name === "devbox") die("'devbox' is the original VM; these commands leave it alone");
+  if (name === "t3-gateway") die("'t3-gateway' is the always-on T3 appliance; use devbox gateway");
   if (!/^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$/.test(name) || name.startsWith("bx_")) die("use the feature name to retry cleanup after the box is gone");
   if (!found) {
     if (!yes) die(`box is already absent; rerun down ${name} --yes to remove its external resources`);

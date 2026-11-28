@@ -50,6 +50,7 @@ export async function resolveBox(cfg: Config, arg: string): Promise<Box> {
   }
   if (id === undefined) die(`no box for '${arg}' (try devbox list)`);
   if (name === "devbox") die("'devbox' is the original VM; these commands leave it alone");
+  if (name === "t3-gateway") die("'t3-gateway' is the always-on T3 appliance; use devbox gateway");
   return { id, name: name ?? "" };
 }
 
