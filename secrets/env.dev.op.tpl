@@ -49,9 +49,9 @@ PARA_ENVIRONMENT=beta
 SENTRY_DSN=
 
 # Account providers for the local Edges. Use item IDs because their titles contain colons.
-PRIVY_APP_ID=op://Routine/nhus63c2tcyatfpugumjwilagi/app_id
-PRIVY_IDENTITY_JWT_VERIFICATION_KEY=op://Routine/nhus63c2tcyatfpugumjwilagi/identity_jwt_verification_key
+PRIVY_APP_ID=op://Routine/5njxr4dntg7tomhwsaqljtvt6i/app_id
+PRIVY_IDENTITY_JWT_VERIFICATION_KEY=op://Routine/5njxr4dntg7tomhwsaqljtvt6i/identity_jwt_verification_key
 PARA_JWKS_URL=op://Routine/sdtwrrawzuekunpqjhxak3ukda/jwks_url
 PARA_JWT_AUDIENCE=op://Routine/sdtwrrawzuekunpqjhxak3ukda/jwt_audience
-NEXT_PUBLIC_PRIVY_APP_ID=op://Routine/nhus63c2tcyatfpugumjwilagi/app_id
+NEXT_PUBLIC_PRIVY_APP_ID=op://Routine/5njxr4dntg7tomhwsaqljtvt6i/app_id
 NEXT_PUBLIC_PARA_API_KEY=op://Routine/sdtwrrawzuekunpqjhxak3ukda/public_api_key
