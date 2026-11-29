@@ -576,6 +576,11 @@ if [ "$1" = 5 ] && [ "${RELEASE_HYDRATION_MARKER:-0}" = 1 ]; then
 fi
 exec /bin/sleep "$@"
 EOF
+cat >"$TMP/remote/bin/id" <<'EOF'
+#!/usr/bin/env bash
+# The fake box runs setup as its normal user even when the suite runs as root (cloud sandboxes).
+if [ "$*" = -u ]; then echo 1000; else exec /usr/bin/id "$@"; fi
+EOF
 chmod +x "$TMP/remote/bin/"*
 mkdir -p "$TMP/remote/.devbox-new"
 cp "${BOAT_LOG}.devbox" "$TMP/remote/.devbox-new/devbox"
@@ -854,6 +859,7 @@ cat >"$TMP/build-home/bin/aomi-dev" <<'EOF'
 printf '%s\n' "$*" >>"$WARM_BUILD_LOG"
 [ "${FAIL_WARM_BUILD:-0}" = 0 ] || exit 92
 EOF
+cp "$TMP/remote/bin/id" "$TMP/build-home/bin/id"
 chmod +x "$TMP/build-home/code/devbox/bin/devbox" "$TMP/build-home/bin/aomi-dev"
 HOME="$TMP/build-home" PATH="$TMP/build-home/bin:$PATH" WARM_BUILD_LOG="$TMP/build-warm.log" bash "$TMP/golden-setup.sh" || fail "golden warm build succeeds"
 expect "golden warm builds managed Rust service packages" "^cargo build -p backend -p api-server -p manager -p payment -p commit-service --bins$" "$TMP/build-warm.log"
