@@ -272,7 +272,7 @@ cat >"$TMP/pool/bin/op" <<'EOF'
 case "$*" in
   "read op://Employee/Tailscale API/credential") echo tskey-api-fixture ;;
   "read op://Employee/Claude Code subscription/credential") echo sk-ant-oat-fixture ;;
-  "read op://Aomi Dev/Tailscale devbox auth key/credential")
+  "read op://Routine/Tailscale devbox auth key/credential")
     if [ "${REQUIRE_OP_FILE:-0}" = 1 ]; then
       [ "${OP_SERVICE_ACCOUNT_TOKEN:-}" = ops_HOSTTOKEN0002 ] || exit 27
       printf 'tailscale: service-account\n' >>"$POOL_OP_LOG"
@@ -627,15 +627,17 @@ echo "aomi-install: installed by new" >"$TMP/remote.log"
 # Existing Linux boxes can carry reference paths from the old snapshot.
 if [ "$(uname)" = Linux ]; then
   fixture_env="$TMP/remote/repos/backend/.env.dev"
-  cat >"$fixture_env" <<'EOF'
-NEXT_PUBLIC_PARA_API_KEY=op://Aomi Dev/Para Staging/public_api_key
-NEXT_PUBLIC_PRIVY_APP_ID=op://Aomi Dev/Privy/app_id
+  legacy_vault='Aomi Dev'
+  cat >"$fixture_env" <<EOF
+NEXT_PUBLIC_PARA_API_KEY=op://$legacy_vault/Para Staging/public_api_key
+PARA_JWKS_URL=op://$legacy_vault/snazn7v2afgth73kgk2wcgzpxu/jwks_url
+NEXT_PUBLIC_PRIVY_APP_ID=op://$legacy_vault/Privy/app_id
 PRIVY_APP_ID=custom-override
 EOF
 fi
 PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" pool "$TMP/stack-ok.out" stack old-feature
 if [ "$(uname)" = Linux ]; then
-  for key in NEXT_PUBLIC_PARA_API_KEY NEXT_PUBLIC_PRIVY_APP_ID; do
+  for key in NEXT_PUBLIC_PARA_API_KEY PARA_JWKS_URL NEXT_PUBLIC_PRIVY_APP_ID; do
     grep -Fxq "$(grep "^$key=" "$REPO/secrets/env.dev.op.tpl")" "$fixture_env" || fail "stack migrates $key to the template reference"
   done
   expect "stack preserves explicit values" '^PRIVY_APP_ID=custom-override$' "$fixture_env"
@@ -909,7 +911,7 @@ cat >"$TMP/join/bin/op" <<'EOF'
 printf 'op: %s\n' "$*" >>"$JOIN_AUTH_LOG"
 [ "${FAIL_AGENT_KEY:-0}" = 0 ] || exit 17
 [ "$OP_SERVICE_ACCOUNT_TOKEN" = fixture-op ] || exit 18
-[ "$*" = 'read op://Aomi Dev/OpenAI/credential' ] || exit 19
+[ "$*" = 'read op://Routine/OpenAI/credential' ] || exit 19
 printf 'sk-fixture-agent-key\n'
 EOF
 cat >"$TMP/join/bin/codex" <<'EOF'

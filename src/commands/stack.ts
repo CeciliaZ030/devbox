@@ -25,8 +25,11 @@ export function stackScript(cfg: Config, portal: string): string {
     'set -a; . "${DEVBOX_OP_TOKEN_FILE:-$HOME/.config/devbox/op.env}"; set +a',
     'cd "${DEVBOX_PRODUCT_MONO_DIR:-${DEVBOX_CODE_DIR:-$HOME/code}/product-mono}"',
     // Already-provisioned boxes retain the old template across resumes.
-    // Only repair the two retired reference prefixes, preserving local overrides.
-    `if grep -qE 'op://Aomi Dev/(Para Staging|Privy)/' .env.dev 2>/dev/null; then sed -i --follow-symlinks -e 's|op://Aomi Dev/Para Staging/|op://Aomi Dev/snazn7v2afgth73kgk2wcgzpxu/|g' -e 's|op://Aomi Dev/Privy/|op://Aomi Dev/nhus63c2tcyatfpugumjwilagi/|g' .env.dev; fi`,
+    // Repair retired provider references while preserving explicit overrides.
+    "if grep -qE 'op://(Aomi[ ]Dev/(Para Staging|Privy|snazn7v2afgth73kgk2wcgzpxu|nhus63c2tcyatfpugumjwilagi)|Routine/(Para Staging|Privy|snazn7v2afgth73kgk2wcgzpxu))/' .env.dev 2>/dev/null; then " +
+      "sed -i --follow-symlinks -E " +
+      "-e 's#op://(Aomi[ ]Dev|Routine)/(Para Staging|snazn7v2afgth73kgk2wcgzpxu)/#op://Routine/sdtwrrawzuekunpqjhxak3ukda/#g' " +
+      "-e 's#op://((Aomi[ ]Dev|Routine)/Privy|Aomi[ ]Dev/nhus63c2tcyatfpugumjwilagi)/#op://Routine/nhus63c2tcyatfpugumjwilagi/#g' .env.dev; fi",
     `aomi-dev plan --mode full --app portal --backend-target local --database shared ${expose} --llm env vm`,
     "devbox prime vm",
     "aomi-dev up vm --no-verify",
