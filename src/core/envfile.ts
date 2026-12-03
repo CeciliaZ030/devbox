@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 
-export interface ParsedEnv {
+interface ParsedEnv {
   values: Record<string, string>;
   /** Names the file exports, so the commands devbox runs see them too. */
   exported: Set<string>;

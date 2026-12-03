@@ -1,7 +1,7 @@
 import { enroll, revokeLedger } from "./personal";
 import { existsSync } from "node:fs";
 import { boxInfo, listBoxes, waitHydrated, waitStopped } from "../boat";
-import { boxHasKey, grantBoxKey, legacyBoxFor, resolveBox, revokeBoxKey, sshBox, sshOptions, tailnetHost, tailnetUrl, unlinkBox, waitSsh } from "../box";
+import { boxHasKey, grantBoxKey, resolveBox, revokeBoxKey, sshBox, sshOptions, tailnetHost, tailnetUrl, unlinkBox, waitSsh } from "../box";
 import { removeTailnetDevice, tailnet } from "../tailscale";
 import { T3_PORT, type Config } from "../core/config";
 import { die, Exit } from "../core/errors";
@@ -18,7 +18,7 @@ const wantsHelp = (arg: string | undefined): boolean => arg === undefined || arg
 /** Snapshot a box. boat keeps its disk 14 days. */
 export async function stop(cfg: Config, args: string[]): Promise<void> {
   if (wantsHelp(args[0])) return say("usage: devbox stop <feature|name|id>");
-  const box = await resolveBox(cfg, args[0] as string);
+  const box = await resolveBox(args[0] as string);
   log(`stopping ${box.name} (${box.id}); the snapshot keeps its disk 14 days`);
   if (!(await sshBox(cfg, box.name, "devbox check-active")).ok) die("cannot stop while T3 work is active or its state cannot be checked");
   if (!(await sshBox(cfg, box.name, `[ -f "${STACK_OFF}" ] || aomi-dev down vm`)).ok) die(`stack shutdown failed on ${box.name}; box was not stopped`);
@@ -30,7 +30,7 @@ export async function stop(cfg: Config, args: string[]): Promise<void> {
 /** Bring a stopped box back, restart its stack and warm the Portal. */
 export async function resume(cfg: Config, args: string[]): Promise<void> {
   if (wantsHelp(args[0])) return say("usage: devbox resume <feature|name|id>");
-  const box = await resolveBox(cfg, args[0] as string);
+  const box = await resolveBox(args[0] as string);
   log(`resuming ${box.name} (${box.id})`);
   await must(["boat", "resume", box.id], { stdout: "ignore" });
   await waitHydrated(box.id);
@@ -43,22 +43,19 @@ export async function resume(cfg: Config, args: string[]): Promise<void> {
     });
     if (!refreshed.ok) throw new Exit(refreshed.code);
   });
-  if (!(await sshBox(cfg, box.name, "devbox idle --install", { stdout: "ignore" })).ok) {
-    die(`could not install the idle timer on ${box.name}; not ready`);
-  }
+  if (!(await sshBox(cfg, box.name, "devbox idle --install", { stdout: "ignore" })).ok) die(`could not install the idle timer on ${box.name}; not ready`);
   // A box made before box keys, or whose key was revoked, cannot extend itself.
   // Only the Mac can mint a replacement; a sibling resuming it says so instead.
   const fromSibling = isFeatureBox(cfg);
-  if (!(await boxHasKey(cfg, box)) && fromSibling) {
-    warn(`${box.name} has no working idle key; run devbox resume ${box.name} on the Mac to repair it`);
-  } else if (!(await boxHasKey(cfg, box))) {
-    await revokeBoxKey(box.name);
-    if (!(await grantBoxKey(cfg, box))) die(`${box.name} has no working idle key; not ready`);
+  if (!(await boxHasKey(cfg, box))) {
+    if (fromSibling) warn(`${box.name} has no working idle key; run devbox resume ${box.name} on the Mac to repair it`);
+    else {
+      await revokeBoxKey(box.name);
+      if (!(await grantBoxKey(cfg, box))) die(`${box.name} has no working idle key; not ready`);
+    }
   }
   if (!(await sshBox(cfg, box.name, "devbox auth")).ok) die(`agent authentication failed on ${box.name}; run devbox auth there`);
-  if (!(await sshBox(cfg, box.name, "systemctl --user start t3code.service")).ok) {
-    die(`could not start T3 on ${box.name}`);
-  }
+  if (!(await sshBox(cfg, box.name, "systemctl --user start t3code.service")).ok) die(`could not start T3 on ${box.name}`);
   if (fromSibling) {
     // Ledger enrollment needs the Mac's GitHub admin token; the box keeps what it had.
     try { await enroll(box.name, box.id); } catch { warn(`ledger enrollment skipped on ${box.name}; devbox enroll ${box.name} on the Mac repairs it`); }
@@ -73,15 +70,11 @@ export async function resume(cfg: Config, args: string[]): Promise<void> {
     const socket = ["lsof", "-nP", "-a", "-c", "T3 Code", `-iTCP@${host}:${T3_PORT}`, "-sTCP:ESTABLISHED", "-Fc"];
     // Check the owning process on the Mac. SSH, curl and the T3 CLI can
     // all succeed while the desktop is still trying to reconnect.
-    let connected = false;
-    for (let attempt = 0; attempt < 30; attempt++) {
-      if (await succeeds(socket)) {
-        connected = true;
-        break;
-      }
+    let attempt = 0;
+    while (!(await succeeds(socket))) {
+      if (++attempt >= 30) die(`T3 desktop did not reconnect to ${box.name}. Open T3 Code and check that the Mac proxy bypasses ${host}`);
       await pause(2);
     }
-    if (!connected) die(`T3 desktop did not reconnect to ${box.name}. Open T3 Code and check that the Mac proxy bypasses ${host}`);
   }
   // A box whose stack was never started comes back without one.
   if (!(await sshBox(cfg, box.name, `[ ! -f "${STACK_OFF}" ]`, { stdout: "ignore", stderr: "ignore" })).ok) {
@@ -107,7 +100,7 @@ export async function resume(cfg: Config, args: string[]): Promise<void> {
  */
 export async function open(cfg: Config, args: string[]): Promise<void> {
   if (wantsHelp(args[0])) return say("usage: devbox open <feature|name|id>");
-  const box = await resolveBox(cfg, args[0] as string);
+  const box = await resolveBox(args[0] as string);
   // The Portal address in the box's saved plan.
   const plan = await sshBox(
     cfg, box.name,
@@ -156,7 +149,7 @@ export async function done(cfg: Config, args: string[]): Promise<void> {
   if (arg === "") die(usage);
   const boxes = await listBoxes();
   if (!boxes) die("cannot list Boat boxes; nothing was deleted");
-  const found = boxes.find((b) => b.id === arg || b.name === arg || b.name === legacyBoxFor(cfg, arg));
+  const found = boxes.find((b) => b.id === arg || b.name === arg);
   const name = found?.name ?? arg;
   if (name === "devbox") die("'devbox' is the original VM; these commands leave it alone");
   if (!/^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$/.test(name) || name.startsWith("bx_")) die("use the feature name to retry cleanup after the box is gone");

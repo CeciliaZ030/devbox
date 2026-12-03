@@ -387,7 +387,6 @@ cat >"$TMP/pool/list.json" <<'EOF'
  {"id":"bx_other0000","name":"scratch","state":"idle","type":"small"}
 ]}
 EOF
-printf 'devbox-1 old-feature\n' >"$TMP/pool/home/.config/devbox/slots"
 printf 'OP_SERVICE_ACCOUNT_TOKEN=ops_HOSTTOKEN0002\n' >"$TMP/pool/home/.config/devbox/op.env"
 chmod 600 "$TMP/pool/home/.config/devbox/op.env"
 export BOAT_LOG="$TMP/pool/boat.log" BOAT_LIST="$TMP/pool/list.json" SSH_LOG="$TMP/pool/ssh.log" T3_LOG="$TMP/pool/t3.log"
@@ -402,11 +401,11 @@ pool() { # pool <out> <args...>
 
 pool "$TMP/list.out" list
 expect "pool inventory includes stopped boxes explicitly" '^--json --no-update list --all$' "$BOAT_LOG"
-expect "list maps an older devbox-N box to its feature" "^devbox-1 *bx_slot10000 *stopped *large *2.0 *0.14  old-feature" "$TMP/list.out"
-expect "list shows the original VM" "^devbox *bx_devbox000 *idle .* -$" "$TMP/list.out"
-expect "list shows every box, feature-named ones included" "^scratch *bx_other0000 *idle *small .* -$" "$TMP/list.out"
+expect "list shows stopped boxes with hours and cost" "^devbox-1 *bx_slot10000 *stopped *large *2.0 *0.14$" "$TMP/list.out"
+expect "list shows the original VM" "^devbox *bx_devbox000 *idle " "$TMP/list.out"
+expect "list shows every box" "^scratch *bx_other0000 *idle *small " "$TMP/list.out"
 
-pool "$TMP/stop.out" stop old-feature
+pool "$TMP/stop.out" stop devbox-1
 expect "feature lookup includes stopped boxes explicitly" '^--json --no-update list --all$' "$BOAT_LOG"
 expect "stop resolves a feature to its box id" "^stop bx_slot10000 --yes" "$BOAT_LOG"
 expect "stop waits for asynchronous stopped state" '^--json --no-update info bx_slot10000$' "$BOAT_LOG"
@@ -417,11 +416,11 @@ pool "$TMP/stop-devbox.out" stop devbox
 expect "stop refuses the original VM" "'devbox' is the original VM" "$TMP/stop-devbox.out"
 pool "$TMP/stop-none.out" stop nothing-here
 expect "stop fails on an unknown feature" "no box for 'nothing-here'" "$TMP/stop-none.out"
-FAKE_STOP_ERROR=1 pool "$TMP/stop-error.out" stop old-feature
+FAKE_STOP_ERROR=1 pool "$TMP/stop-error.out" stop devbox-1
 expect "stop fails on terminal Boat error" '^exit 1' "$TMP/stop-error.out"
 expect_not "failed stop never announces stopped" 'devbox-1 stopped' "$TMP/stop-error.out"
 
-pool "$TMP/resume.out" resume old-feature
+pool "$TMP/resume.out" resume devbox-1
 expect "resume can find a retained stopped feature" '^--json --no-update list --all$' "$BOAT_LOG"
 expect "resume calls boat" "^resume bx_slot10000" "$BOAT_LOG"
 expect "resume waits for parent-observed hydration" 'hydration: hydrating (27%)' "$TMP/resume.out"
@@ -431,18 +430,18 @@ expect "resume installs the idle timer" 'devbox.*idle.*--install' "$SSH_LOG"
 expect_not "resume leaves a working box key alone" 'api-key create' "$BOAT_LOG"
 if [ "$(uname)" = Darwin ]; then
   expect "resume waits for the desktop socket" 'lsof .*T3 Code .*devbox-1.ratfish-drum.ts.net:3773 .*ESTABLISHED' "$T3_LOG"
-  FAKE_DESKTOP_EXIT=1 pool "$TMP/resume-disconnected.out" resume old-feature
+  FAKE_DESKTOP_EXIT=1 pool "$TMP/resume-disconnected.out" resume devbox-1
   expect "resume reports desktop reconnect failure" 'T3 desktop did not reconnect' "$TMP/resume-disconnected.out"
   expect_not "disconnected resume cannot report ready" 'ready in T3' "$TMP/resume-disconnected.out"
 fi
-FAKE_BOX_SIGNED_OUT=1 pool "$TMP/resume-nokey.out" resume old-feature
+FAKE_BOX_SIGNED_OUT=1 pool "$TMP/resume-nokey.out" resume devbox-1
 expect "resume gives a box without a key its own key" '^--json --no-update api-key create devbox-devbox-1 --sandbox bx_slot10000 --actions sandbox.read,sandbox.update --ttl never$' "$BOAT_LOG"
 expect "resume reports the new key" 'devbox-1 can extend its own lifetime' "$TMP/resume-nokey.out"
 pool "$TMP/resume-id.out" resume bx_slot10000
 expect "id lookup includes stopped boxes explicitly" '^--json --no-update list --all$' "$BOAT_LOG"
 expect "resuming a stopped box id resolves its tailnet name" 'user@devbox-1.ratfish-drum.ts.net' "$SSH_LOG"
 expect "resuming a stopped box id reaches Boat" '^resume bx_slot10000$' "$BOAT_LOG"
-FAKE_HYDRATION_ERROR=1 pool "$TMP/resume-hydration-error.out" resume old-feature
+FAKE_HYDRATION_ERROR=1 pool "$TMP/resume-hydration-error.out" resume devbox-1
 expect "resume rejects hydration failure" '^exit 1' "$TMP/resume-hydration-error.out"
 expect_not "resume never connects to an unhydrated failed box" 'user@' "$SSH_LOG"
 
@@ -470,14 +469,13 @@ expect "new reports hydration progress" 'hydration: hydrating (27%)' "$TMP/new.o
 expect "new releases child only after successful hydration" '^--json --no-update exec bx_new00001 touch /home/user/.devbox-new/hydrated$' "$BOAT_LOG"
 if [ "$(uname)" = Darwin ]; then expect "new pairs the desktop app through the fake open" '^open t3code://pair' "$T3_LOG"; fi
 expect "new links the box through T3 LAN listener" "^environment link http://para-key.ratfish-drum.ts.net:3773 --pairing-code PAIRCODE1234 --access full-access" "$T3_LOG"
-expect_not "new writes no slot" "para-key" "$TMP/pool/home/.config/devbox/slots"
 expect "new points at devbox open and the fixed local address" "Portal:  after the stack, devbox open para-key, then http://localhost:8078" "$TMP/new.out"
 expect "new says the stack is a separate step" "Stack:   not started; run devbox stack para-key" "$TMP/new.out"
 expect_not "new setup does not plan the stack" 'aomi-dev plan' "${BOAT_LOG}.setup"
 expect_not "new setup does not start the stack" 'aomi-dev up' "${BOAT_LOG}.setup"
 expect "new setup marks the stack as not started" 'touch "$HOME/.config/devbox/stack-off"' "${BOAT_LOG}.setup"
 : >"$SSH_LOG"
-pool "$TMP/stack.out" stack old-feature
+pool "$TMP/stack.out" stack devbox-1
 expect "stack keeps the Portal on the box's loopback at the fixed port" 'aomi-dev plan .*--expose local --port portal_edge=8078 --llm env vm' "$SSH_LOG"
 expect "stack warms the fixed local address" 'devbox warm .*http://localhost:8078' "$SSH_LOG"
 expect "stack primes, starts, warms and verifies in order" "devbox.*prime.*vm.*aomi-dev.*up.*vm.*--no-verify.*devbox.*warm.*aomi-dev.*verify.*vm" "$SSH_LOG"
@@ -489,7 +487,7 @@ pool "$TMP/stack-here.out" stack
 expect "stack off a feature box asks for a name" "name one: devbox stack <feature>" "$TMP/stack-here.out"
 DEVBOX_EXPOSE=tailscale pool "$TMP/new-tailnet.out" new tailnet-box
 expect "tailscale exposure still publishes the box address" "Portal:  after the stack, https://tailnet-box.ratfish-drum.ts.net:3443" "$TMP/new-tailnet.out"
-DEVBOX_EXPOSE=tailscale pool "$TMP/stack-tailnet.out" stack old-feature
+DEVBOX_EXPOSE=tailscale pool "$TMP/stack-tailnet.out" stack devbox-1
 expect "tailscale exposure plans the HTTPS port" 'aomi-dev plan .*--expose tailscale --port https=3443 --llm env vm' "$SSH_LOG"
 DEVBOX_EXPOSE=wide pool "$TMP/new-badexpose.out" new bad-expose
 expect "an unknown exposure is rejected" "DEVBOX_EXPOSE must be local or tailscale" "$TMP/new-badexpose.out"
@@ -603,24 +601,24 @@ if HOME="$TMP/remote" PATH="$TMP/remote/bin:$PATH" REMOTE_LOG="$TMP/remote.log" 
 else pass "failed aomi-dev refresh blocks startup"; fi
 expect_not "plan never runs with stale aomi-dev after refresh failure" ' plan ' "$TMP/remote.log"
 echo "aomi-install: installed by new" >"$TMP/remote.log"
-PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_PRIME=1 pool "$TMP/stack-prime-failed.out" stack old-feature
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_PRIME=1 pool "$TMP/stack-prime-failed.out" stack devbox-1
 expect "stack propagates frontend prime failure" '^exit 110' "$TMP/stack-prime-failed.out"
 expect_not "stack never starts full stack after failed prime" ' up vm' "$TMP/remote.log"
 if [ -f "$TMP/remote/.config/devbox/stack-off" ]; then pass "failed stack keeps the not-started marker"; else fail "failed stack keeps the not-started marker"; fi
 echo "aomi-install: installed by new" >"$TMP/remote.log"
-PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_WARM=1 pool "$TMP/stack-warm-failed.out" stack old-feature
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_WARM=1 pool "$TMP/stack-warm-failed.out" stack devbox-1
 expect "stack propagates browser warm failure" '^exit 94' "$TMP/stack-warm-failed.out"
 expect_not "stack never verifies after failed warm" ' verify vm' "$TMP/remote.log"
 echo "aomi-install: installed by new" >"$TMP/remote.log"
-PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_VERIFY=1 pool "$TMP/stack-verify-failed.out" stack old-feature
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_VERIFY=1 pool "$TMP/stack-verify-failed.out" stack devbox-1
 expect "stack propagates verification failure" '^exit 106' "$TMP/stack-verify-failed.out"
 expect_not "failed stack verification never reports ready" 'stack ready' "$TMP/stack-verify-failed.out"
 echo "aomi-install: installed by new" >"$TMP/remote.log"
-PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_UP=1 pool "$TMP/stack-up-failed.out" stack old-feature
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_UP=1 pool "$TMP/stack-up-failed.out" stack devbox-1
 expect "stack propagates stack startup failure" '^exit 95' "$TMP/stack-up-failed.out"
 expect_not "stack does not warm before successful startup" "^warm:" "$TMP/remote.log"
 : >"$TMP/remote.log"
-PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" pool "$TMP/resume-nostack.out" resume old-feature
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" pool "$TMP/resume-nostack.out" resume devbox-1
 expect "resume leaves a never-started stack alone" 'its stack is not started: devbox stack devbox-1' "$TMP/resume-nostack.out"
 expect_not "resume does not start a never-started stack" ' up vm' "$TMP/remote.log"
 echo "aomi-install: installed by new" >"$TMP/remote.log"
@@ -635,7 +633,7 @@ NEXT_PUBLIC_PRIVY_APP_ID=op://$legacy_vault/Privy/app_id
 PRIVY_APP_ID=custom-override
 EOF
 fi
-PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" pool "$TMP/stack-ok.out" stack old-feature
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" pool "$TMP/stack-ok.out" stack devbox-1
 if [ "$(uname)" = Linux ]; then
   for key in NEXT_PUBLIC_PARA_API_KEY PARA_JWKS_URL NEXT_PUBLIC_PRIVY_APP_ID; do
     grep -Fxq "$(grep "^$key=" "$REPO/secrets/env.dev.op.tpl")" "$fixture_env" || fail "stack migrates $key to the template reference"
@@ -646,23 +644,23 @@ expect "stack runs on the box in order" '^verify-complete$' "$TMP/remote.log"
 expect "stack plans from the backend checkout" "^$TMP/remote/repos/backend plan " "$TMP/remote.log"
 if [ ! -f "$TMP/remote/.config/devbox/stack-off" ]; then pass "a started stack clears the not-started marker"; else fail "a started stack clears the not-started marker"; fi
 : >"$TMP/remote.log"
-PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_WARM=1 pool "$TMP/resume-warm-failed.out" resume old-feature
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_WARM=1 pool "$TMP/resume-warm-failed.out" resume devbox-1
 expect "resume propagates browser warm failure" "^exit 94" "$TMP/resume-warm-failed.out"
 expect_not "resume does not announce ready on warm failure" "ready:" "$TMP/resume-warm-failed.out"
 expect_not "resume never verifies after failed warm" ' verify vm' "$TMP/remote.log"
 : >"$TMP/remote.log"
-PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_VERIFY=1 pool "$TMP/resume-verify-failed.out" resume old-feature
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_VERIFY=1 pool "$TMP/resume-verify-failed.out" resume devbox-1
 expect "resume propagates verification failure" '^exit 106' "$TMP/resume-verify-failed.out"
 expect_not "resume does not announce ready on verification failure" 'ready:' "$TMP/resume-verify-failed.out"
 : >"$TMP/remote.log"
-PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" LEGACY_REMOTE_CLI=1 pool "$TMP/resume-ready.out" resume old-feature
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" LEGACY_REMOTE_CLI=1 pool "$TMP/resume-ready.out" resume devbox-1
 expect "resume verifies only after successful browser warm" '^verify-complete$' "$TMP/remote.log"
 expect "resume refreshes an older controller before prime" '^controller-refreshed$' "$TMP/remote.log"
 expect "resume announces ready after verification" 'ready:' "$TMP/resume-ready.out"
 expect_not "resume keeps the child token off SSH argv" 'fixture-child-op-token' "$SSH_LOG"
 expect_not "resume keeps the child token out of output" 'fixture-child-op-token' "$TMP/resume-ready.out"
 : >"$TMP/remote.log"
-PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_PRIME=1 pool "$TMP/resume-prime-failed.out" resume old-feature
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_PRIME=1 pool "$TMP/resume-prime-failed.out" resume devbox-1
 expect "resume propagates frontend prime failure" '^exit 110' "$TMP/resume-prime-failed.out"
 expect_not "resume never starts full stack after failed prime" ' up vm' "$TMP/remote.log"
 expect_not "resume never announces ready after failed prime" 'ready:' "$TMP/resume-prime-failed.out"
@@ -670,17 +668,17 @@ mkdir -p "$TMP/remote/credentials"
 mv "$TMP/remote/.config/devbox/op.env" "$TMP/remote/credentials/op.env"
 printf 'DEVBOX_OP_TOKEN_FILE=%s\n' "$TMP/remote/credentials/op.env" >>"$TMP/remote/.config/devbox/env"
 : >"$TMP/remote.log"
-PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" pool "$TMP/resume-custom-token.out" resume old-feature
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" pool "$TMP/resume-custom-token.out" resume devbox-1
 expect "resume loads the box's configured token path" 'ready:' "$TMP/resume-custom-token.out"
 mv "$TMP/remote/credentials/op.env" "$TMP/remote/credentials/op.saved"
 : >"$TMP/remote.log"
-PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" pool "$TMP/resume-missing-token.out" resume old-feature
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" pool "$TMP/resume-missing-token.out" resume devbox-1
 expect "missing child token blocks resume" '^exit 1' "$TMP/resume-missing-token.out"
 expect_not "missing child token never announces ready" 'ready:' "$TMP/resume-missing-token.out"
 expect_not "missing child token never starts the stack" ' up vm' "$TMP/remote.log"
 mv "$TMP/remote/credentials/op.saved" "$TMP/remote/credentials/op.env"
 : >"$TMP/remote.log"
-PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_UP=1 pool "$TMP/resume-up-failed.out" resume old-feature
+PATH="$TMP/remote/bin:$PATH" EXEC_REMOTE=1 REMOTE_HOME="$TMP/remote" REMOTE_LOG="$TMP/remote.log" FAIL_REMOTE_UP=1 pool "$TMP/resume-up-failed.out" resume devbox-1
 expect "resume propagates stack startup failure" "^exit 95" "$TMP/resume-up-failed.out"
 expect_not "resume does not warm after failed startup" "^warm:" "$TMP/remote.log"
 expect_not "resume does not announce ready on startup failure" "ready:" "$TMP/resume-up-failed.out"
@@ -688,9 +686,6 @@ pool "$TMP/new-dup.out" new scratch
 expect "new refuses a name that already has a box" "box 'scratch' already exists (bx_other0000" "$TMP/new-dup.out"
 expect "a duplicate name points at resume" "devbox resume scratch" "$TMP/new-dup.out"
 expect_not "a duplicate name creates nothing" '^--json --no-update new ' "$BOAT_LOG"
-pool "$TMP/new-dup-legacy.out" new old-feature
-expect "new refuses a feature held by a stopped older box" "already has box devbox-1" "$TMP/new-dup-legacy.out"
-expect_not "a duplicate feature creates nothing" '^--json --no-update new ' "$BOAT_LOG"
 pool "$TMP/new-bad.out" new "Bad Name"
 expect "new rejects a bad feature name" "feature must be a short lowercase name" "$TMP/new-bad.out"
 pool "$TMP/new-dot.out" new has.dot
@@ -723,7 +718,7 @@ expect_not "failed marker release never announces ready" 'ready for' "$TMP/new-r
 pool "$TMP/open.out" open scratch
 expect "open forwards the box's Portal port to this machine" '^-N -o ExitOnForwardFailure=yes .*-L 127.0.0.1:8078:127.0.0.1:8078 user@scratch.ratfish-drum.ts.net$' "$SSH_LOG"
 expect "open prints the fixed local address" 'scratch Portal: http://localhost:8078' "$TMP/open.out"
-FAKE_PORTAL=https://devbox-1.ratfish-drum.ts.net:3443 pool "$TMP/open-tailnet.out" open old-feature
+FAKE_PORTAL=https://devbox-1.ratfish-drum.ts.net:3443 pool "$TMP/open-tailnet.out" open devbox-1
 expect "open prints a tailnet Portal as is" 'Portal:  https://devbox-1.ratfish-drum.ts.net:3443' "$TMP/open-tailnet.out"
 expect_not "a tailnet Portal is not forwarded" '^-N ' "$SSH_LOG"
 FAKE_PORTAL= pool "$TMP/open-noplan.out" open scratch
@@ -748,10 +743,10 @@ expect_not "unpushed work keeps the key" 'api-key revoke' "$BOAT_LOG"
 FAKE_HANDOFF_FAIL=1 pool "$TMP/done-handoff-failed.out" done scratch --yes
 expect "a failed handoff blocks the delete" 'nothing was deleted' "$TMP/done-handoff-failed.out"
 expect_not "a failed handoff deletes nothing" '^delete ' "$BOAT_LOG"
-FAKE_STATE=stopped pool "$TMP/done-stopped.out" done old-feature --yes
+FAKE_STATE=stopped pool "$TMP/done-stopped.out" done devbox-1 --yes
 expect "done refuses a stopped box it cannot check" 'devbox-1 is stopped, so its work cannot be checked' "$TMP/done-stopped.out"
 expect_not "a stopped box is not deleted unchecked" '^delete ' "$BOAT_LOG"
-FAKE_STATE=stopped pool "$TMP/done-force.out" done old-feature --yes --force
+FAKE_STATE=stopped pool "$TMP/done-force.out" done devbox-1 --yes --force
 expect "--force deletes a stopped box" '^delete bx_slot10000 --yes$' "$BOAT_LOG"
 expect_not "--force on a stopped box does not SSH into it" 'user@' "$SSH_LOG"
 pool "$TMP/done-noconfirm.out" done scratch </dev/null

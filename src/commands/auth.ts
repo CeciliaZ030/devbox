@@ -7,7 +7,7 @@ import { have, must, probe, succeeds } from "../core/proc";
 import { log, say } from "../core/out";
 import { checkActive } from "./active";
 
-export const agentEnvFile = (cfg: Config): string => `${cfg.home}/.config/devbox/agents.env`;
+const agentEnvFile = (cfg: Config): string => `${cfg.home}/.config/devbox/agents.env`;
 
 export function subscriptionCache(text: string): boolean {
   try {
@@ -17,7 +17,7 @@ export function subscriptionCache(text: string): boolean {
   } catch { return false; }
 }
 
-export function agentEnv(cfg: Config): Record<string, string | undefined> {
+function agentEnv(cfg: Config): Record<string, string | undefined> {
   return {
     CLAUDE_CODE_OAUTH_TOKEN: undefined,
     ...(existsSync(agentEnvFile(cfg)) ? readEnvFile(agentEnvFile(cfg), () => undefined) : {}),

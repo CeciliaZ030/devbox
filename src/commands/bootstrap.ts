@@ -259,19 +259,13 @@ async function aomiDev(cfg: Config): Promise<void> {
     );
   }
 
-  log("aomi-dev host policy (cache_gib 60, reserve_gib 15, stop_free_gib 8, memory_reserve_gib 2, rust_worker_gib 3)");
+  log(`aomi-dev host policy (${Object.entries(POLICY).map(([k, v]) => `${k} ${v}`).join(", ")})`);
   // aomi-dev reads ~/.cache/aomi-dev/policy.json and has no other override.
   // boat snapshots drop ~/.cache, so that directory lives in ~/.local/state
   // and the boot unit links it back at every resume.
   const host = `${home}/.cache/aomi-dev`;
   const keep = `${home}/.local/state/aomi-dev`;
-  const isLink = (): boolean => {
-    try {
-      return lstatSync(host).isSymbolicLink();
-    } catch {
-      return false;
-    }
-  };
+  const isLink = (): boolean => existsSync(host) && lstatSync(host).isSymbolicLink();
   if (isDir(host) && !isLink()) {
     if (existsSync(keep)) die(`both ${host} and ${keep} exist; merge them by hand`);
     mkdirSync(dirname(keep), { recursive: true });

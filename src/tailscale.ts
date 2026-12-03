@@ -3,7 +3,7 @@ import type { Config } from "./core/config";
 import { die } from "./core/errors";
 import { capture } from "./core/proc";
 
-export interface Device { id: string; name: string }
+interface Device { id: string; name: string }
 
 export function devicesFor(devices: Device[], fqdn: string): Device[] {
   return devices.filter((device) => device.name.replace(/\.$/, "") === fqdn);

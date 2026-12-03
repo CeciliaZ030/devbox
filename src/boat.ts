@@ -8,7 +8,7 @@ import { now, pause, run } from "./core/proc";
 
 type Json = Record<string, unknown>;
 
-export interface BoatReply {
+interface BoatReply {
   ok: boolean;
   code: number;
   /** Parsed stdout, or undefined when boat printed something else. */
@@ -74,7 +74,7 @@ export async function boxIdByName(name: string): Promise<string | undefined> {
   return (await listBoxes())?.find((box) => box.name === name)?.id || undefined;
 }
 
-export interface BoxInfo {
+interface BoxInfo {
   reply: BoatReply;
   state: string;
   hydrated: boolean;

@@ -2,7 +2,7 @@ import { constants as osConstants } from "node:os";
 import { Exit } from "./errors";
 import { complain } from "./out";
 
-export type Sink = "inherit" | "pipe" | "ignore";
+type Sink = "inherit" | "pipe" | "ignore";
 
 export interface RunOptions {
   /** Text or bytes to feed the command, a file to read from, or where stdin comes from. */
@@ -38,7 +38,7 @@ export function killLive(signal: NodeJS.Signals): void {
   }
 }
 
-export function childEnv(extra: Record<string, string | undefined> = {}): Record<string, string> {
+function childEnv(extra: Record<string, string | undefined> = {}): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries({ ...process.env, ...extra })) {
     if (value !== undefined) env[key] = value;

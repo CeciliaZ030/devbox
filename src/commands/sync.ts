@@ -9,7 +9,7 @@ import { log, say } from "../core/out";
 import { shq } from "../core/proc";
 import { selfArtifact } from "../core/self";
 
-export interface Selection { skills: boolean; env: boolean; names: string[]; paths: string[]; }
+interface Selection { skills: boolean; env: boolean; names: string[]; paths: string[]; }
 interface PayloadFile { path: string; data: string; executable: boolean; }
 export interface Payload { version: 1; skills: string[]; files: PayloadFile[]; }
 const namePattern = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;

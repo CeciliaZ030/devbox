@@ -34,7 +34,7 @@ const USAGE = `devbox: set up the boat.dev Rust build host and hand work between
   devbox op <args>        run on the VM; the 1Password CLI with the VM token
   devbox enroll <box>    install personal skills and provision ledger access
   devbox sync <box>      sync local skills and env; --from <box> relays through here
-  devbox skills [-n]      Mac: push every agent skill to the VM; VM: relink
+  devbox skills [-n]      on a box: relink agent skills and hook skills-sync
   devbox warm [url]       run on the VM; loads the Portal until Vite is warm
   devbox prime [workspace] warm the saved Vite frontend alone before startup
   devbox list             every box: state, size, hours and cost
@@ -73,7 +73,7 @@ const COMMANDS: Record<string, Command> = {
   "sync-export": syncExport,
   warm,
   prime,
-  list: (cfg) => list(cfg),
+  list: () => list(),
   golden,
   new: create,
   stack,

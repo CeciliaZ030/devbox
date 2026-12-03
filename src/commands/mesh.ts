@@ -5,6 +5,7 @@ import { readText, writePrivate } from "../core/files";
 import { log, say, warn } from "../core/out";
 import { capture, probe, run, shq, succeeds } from "../core/proc";
 import { opWithToken } from "./op";
+import { pairingCodeFrom, pointsAt } from "../box";
 
 // Feature boxes reach each other two ways: SSH with one shared mesh key that
 // every box reads from 1Password at join, and T3 environment links in both
@@ -20,7 +21,7 @@ const RENEW_BEFORE_MS = 7 * 24 * 3600_000;
 /** How often the idle timer re-checks peer links. */
 const RELINK_EVERY_MS = 12 * 3600_000;
 
-export const meshKey = (cfg: Config): string => `${cfg.home}/.ssh/devbox_mesh_ed25519`;
+const meshKey = (cfg: Config): string => `${cfg.home}/.ssh/devbox_mesh_ed25519`;
 const meshKeyRef = (cfg: Config): string =>
   cfg.get("DEVBOX_MESH_KEY_REF") ?? `op://${cfg.opVault}/devbox mesh ssh key/private key?ssh-format=openssh`;
 const meshStamp = (cfg: Config): string => `${cfg.home}/.config/devbox/mesh-linked`;
@@ -53,11 +54,8 @@ export function linkFresh(environments: unknown, host: string, at = Date.now()):
   if (!Array.isArray(environments)) return false;
   return environments.some((raw) => {
     const env = raw as { urls?: unknown; expiresAt?: unknown };
-    const matches = Array.isArray(env.urls) && env.urls.some((url) => {
-      try { return typeof url === "string" && new URL(url).hostname === host; } catch { return false; }
-    });
     const expires = typeof env.expiresAt === "string" ? Date.parse(env.expiresAt) : NaN;
-    return matches && (Number.isNaN(expires) || expires - at > RENEW_BEFORE_MS);
+    return pointsAt(env.urls, host) && (Number.isNaN(expires) || expires - at > RENEW_BEFORE_MS);
   });
 }
 
@@ -93,26 +91,15 @@ async function t3Environments(): Promise<unknown> {
   try { return listed.ok ? JSON.parse(listed.stdout) : []; } catch { return []; }
 }
 
-async function mintLocal(): Promise<string | undefined> {
-  const created = await probe(["t3", "auth", "pairing", "create", "--ttl", "5m", "--json"]);
-  try {
-    const parsed = JSON.parse(created.stdout) as { credential?: unknown; token?: unknown };
-    const code = parsed.credential ?? parsed.token;
-    return typeof code === "string" && code !== "" ? code : undefined;
-  } catch { return undefined; }
-}
-
 const t3Url = (host: string): string => `http://${host}:${T3_PORT}`;
 
 /** Link this box and `peer` both ways in T3, renewing a link that is about to expire. */
-async function linkPeer(cfg: Config, self: { name: string }, peer: Peer, local: unknown): Promise<string> {
+async function linkPeer(cfg: Config, self: string, peer: Peer, local: unknown): Promise<string> {
   const peerHost = `${peer.name}.${cfg.tsDomain}`;
-  const selfHost = `${self.name}.${cfg.tsDomain}`;
+  const selfHost = `${self}.${cfg.tsDomain}`;
   const done: string[] = [];
   if (!linkFresh(local, peerHost)) {
-    const minted = await sshPeer(cfg, peer, "t3 auth pairing create --ttl 5m --json");
-    let code: string | undefined;
-    try { const p = JSON.parse(minted.stdout); code = p.credential ?? p.token; } catch {}
+    const code = pairingCodeFrom((await sshPeer(cfg, peer, "t3 auth pairing create --ttl 5m --json")).stdout);
     if (!code) return `${peer.name}: no pairing code (is T3 running there?)`;
     // T3 accepts plain http only to a Tailscale name, never to a bare IP.
     const linked = await run(["t3", "environment", "link", t3Url(peerHost),
@@ -124,7 +111,7 @@ async function linkPeer(cfg: Config, self: { name: string }, peer: Peer, local: 
   let theirs: unknown = [];
   try { theirs = JSON.parse(remote.stdout); } catch {}
   if (!linkFresh(theirs, selfHost)) {
-    const code = await mintLocal();
+    const code = pairingCodeFrom((await probe(["t3", "auth", "pairing", "create", "--ttl", "5m", "--json"])).stdout);
     if (!code) return `${peer.name}: cannot mint a local pairing code`;
     const back = await sshPeer(cfg, peer, `IFS= read -r code; t3 environment link ${shq(t3Url(selfHost))} --pairing-code "$code" --access full-access >/dev/null`, `${code}\n`);
     if (!back.ok) return `${peer.name}: link back failed (does ${peer.name} resolve ${selfHost}? MagicDNS must be on there)`;
@@ -133,18 +120,19 @@ async function linkPeer(cfg: Config, self: { name: string }, peer: Peer, local: 
   return `${peer.name}: ${done.length ? `linked ${done.join(", ")}` : "already linked"}`;
 }
 
-async function tailscaleStatus(): Promise<unknown> {
-  const status = await probe(["tailscale", "status", "--json"]);
-  try { return JSON.parse(status.stdout); } catch { return {}; }
+/** Tailscale status and this box's own tailnet name. */
+async function tailscaleStatus(cfg: Config): Promise<{ status: unknown; self: string }> {
+  let status: { Self?: { DNSName?: string } } = {};
+  try { status = JSON.parse((await probe(["tailscale", "status", "--json"])).stdout); } catch {}
+  return { status, self: (status.Self?.DNSName ?? "").split(".")[0] || cfg.tsHostname };
 }
 
 /** Every reachable feature box, linked with this one both ways in T3. */
 export async function linkPeers(cfg: Config): Promise<void> {
   if (!existsSync(meshKey(cfg))) die("no mesh SSH key on this box; run devbox mesh");
   if (!(await succeeds(["systemctl", "--user", "is-active", "--quiet", "t3code.service"]))) die("T3 is not running on this box");
-  const status = await tailscaleStatus() as { Self?: { DNSName?: string } };
-  const self = { name: (status.Self?.DNSName ?? "").split(".")[0] || cfg.tsHostname };
-  const peers = meshCandidates(status, self.name);
+  const { status, self } = await tailscaleStatus(cfg);
+  const peers = meshCandidates(status, self);
   // Only boxes that accept the mesh key and run devbox are peers.
   const reachable = (await Promise.all(peers.map(async (peer) =>
     (await sshPeer(cfg, peer, "test -x /usr/local/bin/devbox && command -v t3 >/dev/null")).ok ? peer : undefined)))
@@ -156,15 +144,14 @@ export async function linkPeers(cfg: Config): Promise<void> {
 }
 
 /** Remove every T3 link between this box and its peers, before the box is deleted. */
-export async function leaveMesh(cfg: Config): Promise<void> {
+async function leaveMesh(cfg: Config): Promise<void> {
   if (!existsSync(meshKey(cfg))) return;
-  const status = await tailscaleStatus();
-  const selfName = ((status as { Self?: { DNSName?: string } }).Self?.DNSName ?? "").split(".")[0] || cfg.tsHostname;
-  const selfHost = `${selfName}.${cfg.tsDomain}`;
+  const { status, self } = await tailscaleStatus(cfg);
+  const selfHost = `${self}.${cfg.tsDomain}`;
   const unlinkScript = `t3 environment list --json | python3 -c ${shq(
     "import json,sys,urllib.parse as u\nh=sys.argv[1]\nfor e in json.load(sys.stdin):\n  if any(u.urlsplit(x).hostname==h for x in e.get('urls',[])): print(e['environmentId'])",
   )} ${shq(selfHost)} | xargs -r -n1 t3 environment unlink`;
-  for (const peer of meshCandidates(status, selfName)) {
+  for (const peer of meshCandidates(status, self)) {
     const result = await sshPeer(cfg, peer, unlinkScript);
     if (result.ok) log(`mesh: ${peer.name} no longer links here`);
   }

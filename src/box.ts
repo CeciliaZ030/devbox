@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { boat, boxIdByName, listBoxes } from "./boat";
 import type { Config } from "./core/config";
 import { T3_PORT } from "./core/config";
@@ -9,32 +9,13 @@ import { have, now, pause, probe, run, shq, succeeds, type Result, type RunOptio
 // A box is a boat sandbox named after the feature it was made for and
 // reached over the tailnet as <name>.<tailnet>.
 
-export interface Box {
+interface Box {
   id: string;
   name: string;
 }
 
-// Boxes made before feature names were called devbox-1 .. devbox-6, and a
-// file on the host that made them maps each to its feature: "<name>
-// <feature>" lines. It is only read now, so those boxes still answer to
-// their feature.
-function legacySlots(cfg: Config): [name: string, feature: string][] {
-  const path = `${cfg.home}/.config/devbox/slots`;
-  if (!existsSync(path)) return [];
-  return readFileSync(path, "utf8")
-    .split("\n")
-    .map((line) => line.trim().split(/\s+/))
-    .filter((words): words is [string, string] => words.length >= 2 && words[0] !== "");
-}
-
-export const legacyBoxFor = (cfg: Config, feature: string): string | undefined =>
-  legacySlots(cfg).find(([, slotFeature]) => slotFeature === feature)?.[0];
-
-export const legacyFeatureOf = (cfg: Config, name: string): string | undefined =>
-  legacySlots(cfg).find(([slotName]) => slotName === name)?.[1];
-
-/** Find a box by feature, name or id. The original VM is never a match. */
-export async function resolveBox(cfg: Config, arg: string): Promise<Box> {
+/** Find a box by name (its feature) or id. The original VM is never a match. */
+export async function resolveBox(arg: string): Promise<Box> {
   let id: string | undefined;
   let name: string | undefined;
   if (arg.startsWith("bx_")) {
@@ -43,10 +24,6 @@ export async function resolveBox(cfg: Config, arg: string): Promise<Box> {
   } else {
     name = arg;
     id = await boxIdByName(arg);
-    if (id === undefined) {
-      name = legacyBoxFor(cfg, arg);
-      if (name !== undefined) id = await boxIdByName(name);
-    }
   }
   if (id === undefined) die(`no box for '${arg}' (try devbox list)`);
   if (name === "devbox") die("'devbox' is the original VM; these commands leave it alone");
@@ -143,16 +120,20 @@ export async function linkBox(cfg: Config, name: string): Promise<boolean> {
   return linked;
 }
 
-/** A one-time T3 pairing code minted on the box, or undefined. */
-async function pairingCode(cfg: Config, name: string): Promise<string | undefined> {
-  const created = await sshBox(cfg, name, "t3 auth pairing create --ttl 5m --json", { stdout: "pipe", stderr: "ignore" });
+/** The code in `t3 auth pairing create --json` output, or undefined. */
+export function pairingCodeFrom(json: string): string | undefined {
   try {
-    const parsed = JSON.parse(created.stdout) as { credential?: unknown; token?: unknown };
+    const parsed = JSON.parse(json) as { credential?: unknown; token?: unknown };
     const code = parsed.credential ?? parsed.token;
     return typeof code === "string" && code !== "" ? code : undefined;
   } catch {
     return undefined;
   }
+}
+
+/** A one-time T3 pairing code minted on the box, or undefined. */
+async function pairingCode(cfg: Config, name: string): Promise<string | undefined> {
+  return pairingCodeFrom((await sshBox(cfg, name, "t3 auth pairing create --ttl 5m --json", { stdout: "pipe", stderr: "ignore" })).stdout);
 }
 
 /**

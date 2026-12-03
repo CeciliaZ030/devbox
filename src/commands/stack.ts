@@ -14,7 +14,7 @@ import { run } from "../core/proc";
 export const STACK_OFF = "$HOME/.config/devbox/stack-off";
 
 /** Shell that builds, starts, warms and verifies the full stack on a box. */
-export function stackScript(cfg: Config, portal: string): string {
+function stackScript(cfg: Config, portal: string): string {
   const expose =
     cfg.expose === "local"
       ? `--expose local --port portal_edge=${cfg.localPort}`
@@ -64,7 +64,7 @@ export async function stack(cfg: Config, args: string[]): Promise<void> {
     log(`${name} stack ready`);
     return;
   }
-  const box = await resolveBox(cfg, arg);
+  const box = await resolveBox(arg);
   log(`${box.name}: building and starting the full stack`);
   const result = await sshBox(cfg, box.name, stackScript(cfg, boxUrl(cfg, box.name)));
   if (!result.ok) throw new Exit(result.code);
