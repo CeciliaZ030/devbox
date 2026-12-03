@@ -55,6 +55,8 @@ export async function resume(cfg: Config, args: string[]): Promise<void> {
     die(`could not start T3 on ${box.name}`);
   }
   await enroll(box.name, box.id);
+  // Re-link with the other boxes; links that expired while it was stopped are renewed.
+  if (!(await sshBox(cfg, box.name, "devbox mesh")).ok) warn(`mesh with other boxes incomplete on ${box.name}; run devbox mesh there`);
   if (process.platform === "darwin") {
     log(`waiting for T3 desktop to reconnect to ${box.name}`);
     const host = tailnetHost(cfg, box.name);
@@ -183,6 +185,9 @@ export async function done(cfg: Config, args: string[]): Promise<void> {
     ask(`Delete ${box.name} (${box.id}) and its disk for good? Type the box name to confirm: `);
     if ((await readLine()) !== box.name) die("not deleted");
   }
+
+  // Peers drop their T3 links to this box while it can still reach them.
+  if (!stopped && !(await sshBox(cfg, box.name, "devbox mesh --leave")).ok) warn(`peers may keep a stale T3 link to ${box.name}`);
 
   // Validate controller-side cleanup access before destroying the reachable VM.
   await (await tailnet(cfg)).devices();
