@@ -84,6 +84,17 @@ The installed T3 desktop version has no unpair CLI. Remove the box’s desktop b
 
 New boxes use Claude and ChatGPT subscriptions, with no API-key fallback. The controller supplies its Codex `auth.json` and the Claude setup-token stored at `op://Employee/Claude Code subscription/credential`. `devbox auth` checks credentials and reloads T3, refusing while work is active. Stop and delete also refuse active T3 runs. Local DB data survives stop/resume, but deletion discards DB data and non-Git files.
 
+To switch a running box to another Claude subscription, make a token with `claude setup-token` and install it with `devbox auth --claude-token -` on the box (pipe the token into stdin). Never copy `~/.claude/.credentials.json` between hosts: its refresh token rotates, so the copies log each other out. Put the token in the 1Password item above as well, so new boxes get it.
+
+## Boxes talking to each other
+
+Every feature box can SSH to every other one, and each pair is linked both ways in T3, so an agent on one box can delegate to another. `devbox join` (on `new`) and `devbox resume` run `devbox mesh` on the box. It does two things:
+
+- **SSH.** It installs the shared key from `op://Routine/devbox mesh ssh key` as `~/.ssh/devbox_mesh_ed25519`. `authorized_keys` accepts that key only from tailnet addresses. It reaches no more than a box can already reach, since every box shares the same 1Password service account, GitHub token and Tailscale key. From a box, run `ssh -i ~/.ssh/devbox_mesh_ed25519 user@<other>.ratfish-drum.ts.net`.
+- **T3 links.** It links this box with every online box tagged `tag:devbox` that accepts the key, in both directions. The idle timer renews links twice a day once they are within 7 days of expiry. `devbox done` runs `devbox mesh --leave` first, so peers drop their links to the deleted box.
+
+T3 links need MagicDNS (`<box>.ratfish-drum.ts.net`); T3 refuses plain http to a bare IP. Keep `accept-dns` on. The old `accept-dns=false` workaround for github.com is no longer needed, and it breaks the links. The mesh key is created once per fleet (`devbox mesh --create-key` needs write access to the Routine vault, which the boxes' service account lacks). Do that from the Mac.
+
 ## Bookkeeping
 
 Boat is the ledger. Do not keep a list of boxes in a file, a note or a repo; it goes stale the moment a box stops itself.

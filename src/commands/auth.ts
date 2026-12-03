@@ -4,7 +4,7 @@ import { die } from "../core/errors";
 import { readText, writePrivate } from "../core/files";
 import { readEnvFile } from "../core/envfile";
 import { have, must, probe, succeeds } from "../core/proc";
-import { log } from "../core/out";
+import { log, say } from "../core/out";
 import { checkActive } from "./active";
 
 export const agentEnvFile = (cfg: Config): string => `${cfg.home}/.config/devbox/agents.env`;
@@ -56,7 +56,7 @@ export async function authenticate(cfg: Config): Promise<void> {
   if (existsSync(`${inputs}/claude-token`)) {
     const token = readFileSync(`${inputs}/claude-token`, "utf8").trim();
     if (!token.startsWith("sk-ant-oat") || /[\s"\\]/.test(token)) die("invalid Claude subscription token");
-    writePrivate(agentEnvFile(cfg), `CLAUDE_CODE_OAUTH_TOKEN=${token}\n`);
+    writePrivate(agentEnvFile(cfg), withClaudeToken(readText(agentEnvFile(cfg)) ?? "", `CLAUDE_CODE_OAUTH_TOKEN=${token}`));
   }
   if (existsSync(`${cfg.codexHome}/auth.json`)) chmodSync(`${cfg.codexHome}/auth.json`, 0o600);
   const dropIn = `${cfg.home}/.config/systemd/user/t3code.service.d`;
@@ -72,9 +72,45 @@ export async function authenticate(cfg: Config): Promise<void> {
   log("Claude and Codex subscription credentials available");
 }
 
-export async function auth(cfg: Config): Promise<void> {
+/** A Claude setup-token as agents.env holds it, or a reason it is not one. */
+export function claudeTokenLine(token: string): string {
+  const value = token.trim();
+  if (!value.startsWith("sk-ant-oat") || /[\s"'\\$`]/.test(value)) die("not a Claude setup-token (expected sk-ant-oat..., from claude setup-token)");
+  return `CLAUDE_CODE_OAUTH_TOKEN=${value}`;
+}
+
+/** agents.env with its Claude token replaced and every other line kept. */
+export function withClaudeToken(current: string, line: string): string {
+  const kept = current.split("\n").filter((l) => l.trim() !== "" && !/^\s*#?\s*(export\s+)?CLAUDE_CODE_OAUTH_TOKEN=/.test(l));
+  return `${[...kept, line].join("\n")}\n`;
+}
+
+/**
+ * Install a new Claude setup-token on this box. The token comes from a file
+ * or stdin, never argv. Use a token made for boxes with claude setup-token;
+ * never copy ~/.claude/.credentials.json between hosts, because its refresh
+ * token rotates and the copies log each other out.
+ */
+async function installClaudeToken(cfg: Config, source: string): Promise<void> {
+  const text = source === "-" ? await new Response(Bun.stdin.stream()).text() : readFileSync(source, "utf8");
+  const line = claudeTokenLine(text);
+  writePrivate(agentEnvFile(cfg), withClaudeToken(readText(agentEnvFile(cfg)) ?? "", line));
+  log(`Claude setup-token installed in ${agentEnvFile(cfg)}`);
+}
+
+export async function auth(cfg: Config, args: string[] = []): Promise<void> {
+  if (args[0] === "-h" || args[0] === "--help") {
+    say("usage: devbox auth [--claude-token <file|->]");
+    say("Repairs agent logins and restarts T3 when no work is active. --claude-token installs a new");
+    say("token from claude setup-token (read from a file, or - for stdin) first.");
+    return;
+  }
+  let tokenSource: string | undefined;
+  if (args[0] === "--claude-token") tokenSource = args[1] ?? die("--claude-token needs a file, or - for stdin");
+  else if (args.length > 0) die(`unknown auth option: ${args[0]}`);
   const running = await succeeds(["systemctl", "--user", "is-active", "--quiet", "t3code.service"]);
   if (running) await checkActive(cfg);
+  if (tokenSource !== undefined) await installClaudeToken(cfg, tokenSource);
   await authenticate(cfg);
   if (running) {
     await must(["systemctl", "--user", "restart", "t3code.service"]);

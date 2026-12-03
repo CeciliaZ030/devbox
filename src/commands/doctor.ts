@@ -133,6 +133,7 @@ async function doctorGolden(cfg: Config): Promise<void> {
   await list.check("no default Codex auth file", !existsSync(`${home}/.codex/auth.json`));
   await list.check("no Claude auth file", !existsSync(`${home}/.claude/.credentials.json`));
   await list.check("no agent API environment", !existsSync(`${home}/.config/devbox/agents.env`));
+  await list.check("no mesh SSH key", !existsSync(`${home}/.ssh/devbox_mesh_ed25519`));
 
   log("golden: tools present");
   await list.check("aomi-dev on PATH", ["aomi-dev", "--help"]);

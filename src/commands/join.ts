@@ -11,6 +11,7 @@ import { bash, must, run, succeeds } from "../core/proc";
 import { tailscaleName } from "./warm";
 
 import { authenticate } from "./auth";
+import { installMeshKey, linkPeers } from "./mesh";
 
 /**
  * Peer registration is off by default, independently of LAN binding. Turn
@@ -121,6 +122,15 @@ export async function join(cfg: Config): Promise<void> {
     log("join: T3 with tailnet access");
     enableLinkedEnvironments(`${cfg.t3Home}/userdata/settings.json`);
     if (!(await succeeds(["t3", "up", "--lan", "--no-connect", "--yes"]))) await must(["t3", "up", "--lan", "--yes"]);
+
+    // Other boxes can reach this one, and it them, over SSH and in T3. A
+    // missing mesh key or an unreachable peer never fails the join.
+    log("join: mesh with the other boxes");
+    try {
+      if (await installMeshKey(cfg)) await linkPeers(cfg);
+    } catch (error) {
+      warn(`mesh setup incomplete: ${error instanceof Error ? error.message : String(error)}; run devbox mesh`);
+    }
 
     log(`join done: ${name}.${cfg.tsDomain}`);
   } finally {

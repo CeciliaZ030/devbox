@@ -7,6 +7,7 @@ import { readText } from "../core/files";
 import { osName, prependPath, userId, userName } from "../core/host";
 import { log, say, skip } from "../core/out";
 import { have, must, probe, succeeds } from "../core/proc";
+import { relinkIfDue } from "./mesh";
 
 // boat stops a box when its lifetime runs out, and the lifetime counts from
 // the last start, not from the last activity. A timer runs `devbox idle`
@@ -101,6 +102,8 @@ export async function idle(cfg: Config, args: string[]): Promise<void> {
   }
   if ((await osName()) !== "Linux") die("idle runs on the Linux VM only");
   prependPath(`${cfg.home}/.ascii/bin`, `${cfg.home}/.local/bin`);
+  // T3 links between boxes expire after about 30 days; renew them before then.
+  if (!dry) await relinkIfDue(cfg);
   const seen = (await activity(cfg)).join(" ");
   if (seen === "") {
     log("idle: no activity; boat stops this box when its time runs out");

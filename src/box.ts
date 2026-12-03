@@ -67,6 +67,8 @@ export function boxUrl(cfg: Config, name: string): string {
 export function sshOptions(cfg: Config): string[] {
   const options = ["-o", "ConnectTimeout=15", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new"];
   if (existsSync(cfg.sshKey)) options.push("-i", cfg.sshKey);
+  // A feature box has no controller key; it reaches other boxes with the mesh key.
+  else if (existsSync(`${cfg.home}/.ssh/devbox_mesh_ed25519`)) options.push("-i", `${cfg.home}/.ssh/devbox_mesh_ed25519`);
   return options;
 }
 
