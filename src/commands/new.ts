@@ -1,4 +1,5 @@
 import { enroll } from "./personal";
+import { refreshFleetAfter } from "./lifecycle";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import setupTemplate from "../assets/new-setup.sh" with { type: "text" };
@@ -145,6 +146,8 @@ export async function create(cfg: Config, args: string[]): Promise<void> {
   await enroll(name, id);
   if (!(await linkBox(cfg, name))) die(`T3 link failed; ${name} is not ready`);
   if (!(await pairApp(cfg, name)) && process.platform === "darwin") die(`T3 app pairing could not start; add ${name} under Settings > Connections`);
+  // The fleet key is scoped to named boxes, so mint one that covers this box too.
+  await refreshFleetAfter(cfg, `creating ${name}`);
 
   say();
   log(`${name} ready in T3; verify the requested desktop pairing`);

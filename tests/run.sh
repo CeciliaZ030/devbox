@@ -1021,9 +1021,10 @@ seed_join
 : >"$JOIN_SYSTEM_LOG"
 join_box join >"$TMP/join-again.out" 2>&1 || fail "repeat join succeeds"
 # The mesh SSH key is read at every join; no agent credential is.
-grep -v '^op: read op://Routine/devbox mesh ssh key/' "$JOIN_AUTH_LOG" >"$TMP/join-again-agent.log" || true
+grep -v '^op: read op://Routine/devbox \(mesh ssh key\|fleet boat key\)/' "$JOIN_AUTH_LOG" >"$TMP/join-again-agent.log" || true
 expect_not "repeat join preserves existing Codex auth" 'login --with-api-key\|^op:' "$TMP/join-again-agent.log"
 expect "join reads the mesh SSH key" '^op: read op://Routine/devbox mesh ssh key/' "$JOIN_AUTH_LOG"
+expect "join reads the fleet key" '^op: read op://Routine/devbox fleet boat key/' "$JOIN_AUTH_LOG"
 expect_not "repeat join preserves SSH identity for resume" 'ssh-keygen\|rm -rf.*ssh-host-keys' "$JOIN_SYSTEM_LOG"
 rm "$TMP/join/home/.codex/auth.json"
 seed_join
