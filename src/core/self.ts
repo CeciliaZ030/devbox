@@ -22,7 +22,7 @@ export function selfPath(): string {
 }
 
 /** The repository root when running from a checkout, else undefined. */
-export function checkoutRoot(): string | undefined {
+function checkoutRoot(): string | undefined {
   return fromSource ? resolve(dirname(import.meta.path), "../..") : undefined;
 }
 

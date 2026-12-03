@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import setupTemplate from "../assets/new-setup.sh" with { type: "text" };
 import { boat, boatError, boxIdByName, boxInfo, createdId, waitHydrated, waitSetup } from "../boat";
-import { boxUrl, grantBoxKey, legacyBoxFor, linkBox, pairApp, tailnetHost } from "../box";
+import { boxUrl, grantBoxKey, linkBox, pairApp, tailnetHost } from "../box";
 import type { Config } from "../core/config";
 import { die } from "../core/errors";
 import { hasContent, withTempDir, writePrivate } from "../core/files";
@@ -89,10 +89,6 @@ export async function create(cfg: Config, args: string[]): Promise<void> {
   if (!have("boat")) die("boat is not installed");
   // One box per feature, stopped boxes included: a second box with the same
   // name would make resume and done ambiguous.
-  const legacy = legacyBoxFor(cfg, feature);
-  if (legacy !== undefined && (await boxIdByName(legacy)) !== undefined) {
-    die(`feature '${feature}' already has box ${legacy}; run: devbox resume ${feature}`);
-  }
   const name = feature;
   const portal = boxUrl(cfg, name);
   const existing = await boxIdByName(name);

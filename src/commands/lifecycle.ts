@@ -1,7 +1,7 @@
 import { enroll, revokeLedger } from "./personal";
 import { existsSync } from "node:fs";
 import { boxInfo, listBoxes, waitHydrated, waitStopped } from "../boat";
-import { boxHasKey, grantBoxKey, legacyBoxFor, resolveBox, revokeBoxKey, sshBox, sshOptions, tailnetHost, tailnetUrl, unlinkBox, waitSsh } from "../box";
+import { boxHasKey, grantBoxKey, resolveBox, revokeBoxKey, sshBox, sshOptions, tailnetHost, tailnetUrl, unlinkBox, waitSsh } from "../box";
 import { removeTailnetDevice, tailnet } from "../tailscale";
 import { T3_PORT, type Config } from "../core/config";
 import { die, Exit } from "../core/errors";
@@ -18,7 +18,7 @@ const wantsHelp = (arg: string | undefined): boolean => arg === undefined || arg
 /** Snapshot a box. boat keeps its disk 14 days. */
 export async function stop(cfg: Config, args: string[]): Promise<void> {
   if (wantsHelp(args[0])) return say("usage: devbox stop <feature|name|id>");
-  const box = await resolveBox(cfg, args[0] as string);
+  const box = await resolveBox(args[0] as string);
   log(`stopping ${box.name} (${box.id}); the snapshot keeps its disk 14 days`);
   if (!(await sshBox(cfg, box.name, "devbox check-active")).ok) die("cannot stop while T3 work is active or its state cannot be checked");
   if (!(await sshBox(cfg, box.name, `[ -f "${STACK_OFF}" ] || aomi-dev down vm`)).ok) die(`stack shutdown failed on ${box.name}; box was not stopped`);
@@ -30,7 +30,7 @@ export async function stop(cfg: Config, args: string[]): Promise<void> {
 /** Bring a stopped box back, restart its stack and warm the Portal. */
 export async function resume(cfg: Config, args: string[]): Promise<void> {
   if (wantsHelp(args[0])) return say("usage: devbox resume <feature|name|id>");
-  const box = await resolveBox(cfg, args[0] as string);
+  const box = await resolveBox(args[0] as string);
   log(`resuming ${box.name} (${box.id})`);
   await must(["boat", "resume", box.id], { stdout: "ignore" });
   await waitHydrated(box.id);
@@ -107,7 +107,7 @@ export async function resume(cfg: Config, args: string[]): Promise<void> {
  */
 export async function open(cfg: Config, args: string[]): Promise<void> {
   if (wantsHelp(args[0])) return say("usage: devbox open <feature|name|id>");
-  const box = await resolveBox(cfg, args[0] as string);
+  const box = await resolveBox(args[0] as string);
   // The Portal address in the box's saved plan.
   const plan = await sshBox(
     cfg, box.name,
@@ -156,7 +156,7 @@ export async function done(cfg: Config, args: string[]): Promise<void> {
   if (arg === "") die(usage);
   const boxes = await listBoxes();
   if (!boxes) die("cannot list Boat boxes; nothing was deleted");
-  const found = boxes.find((b) => b.id === arg || b.name === arg || b.name === legacyBoxFor(cfg, arg));
+  const found = boxes.find((b) => b.id === arg || b.name === arg);
   const name = found?.name ?? arg;
   if (name === "devbox") die("'devbox' is the original VM; these commands leave it alone");
   if (!/^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$/.test(name) || name.startsWith("bx_")) die("use the feature name to retry cleanup after the box is gone");

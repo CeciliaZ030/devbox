@@ -20,7 +20,7 @@ const RENEW_BEFORE_MS = 7 * 24 * 3600_000;
 /** How often the idle timer re-checks peer links. */
 const RELINK_EVERY_MS = 12 * 3600_000;
 
-export const meshKey = (cfg: Config): string => `${cfg.home}/.ssh/devbox_mesh_ed25519`;
+const meshKey = (cfg: Config): string => `${cfg.home}/.ssh/devbox_mesh_ed25519`;
 const meshKeyRef = (cfg: Config): string =>
   cfg.get("DEVBOX_MESH_KEY_REF") ?? `op://${cfg.opVault}/devbox mesh ssh key/private key?ssh-format=openssh`;
 const meshStamp = (cfg: Config): string => `${cfg.home}/.config/devbox/mesh-linked`;
@@ -156,7 +156,7 @@ export async function linkPeers(cfg: Config): Promise<void> {
 }
 
 /** Remove every T3 link between this box and its peers, before the box is deleted. */
-export async function leaveMesh(cfg: Config): Promise<void> {
+async function leaveMesh(cfg: Config): Promise<void> {
   if (!existsSync(meshKey(cfg))) return;
   const status = await tailscaleStatus();
   const selfName = ((status as { Self?: { DNSName?: string } }).Self?.DNSName ?? "").split(".")[0] || cfg.tsHostname;

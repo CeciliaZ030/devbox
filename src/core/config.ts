@@ -21,7 +21,6 @@ export interface Config {
   /** op:// ref of the token a new box gets, or empty to copy this host's token file. */
   opTokenRef: string;
   tsAuthkeyRef: string;
-  sshTarget: string;
   sshKey: string;
   portalPort: string;
   /** "local" serves the Portal on the box's loopback; "tailscale" publishes it per box. */
@@ -42,8 +41,7 @@ export interface Config {
   t3Home: string;
 }
 
-export const DEFAULT_PRODUCT_MONO_URL = "https://github.com/aomi-labs/product-mono.git";
-export const DEVBOX_REPO_URL = "https://github.com/CeciliaZ030/devbox";
+const DEFAULT_PRODUCT_MONO_URL = "https://github.com/aomi-labs/product-mono.git";
 export const PG_MAJOR = "17";
 /** aomi-dev's shared database port (aomi_dev/database.py). */
 export const PG_PORT = "54322";
@@ -89,7 +87,6 @@ export function loadConfig(environment: Record<string, string | undefined> = pro
     opVault: or("DEVBOX_OP_VAULT", "Routine"),
     opTokenRef: or("DEVBOX_OP_TOKEN_REF", ""),
     tsAuthkeyRef: or("DEVBOX_TS_AUTHKEY_REF", "op://Routine/Tailscale devbox auth key/credential"),
-    sshTarget: or("DEVBOX_SSH_TARGET", "user@devbox.ratfish-drum.ts.net"),
     sshKey: or("DEVBOX_SSH_KEY", `${home}/.ssh/ascii_box_ed25519`),
     portalPort: or("DEVBOX_PORTAL_PORT", "3443"),
     expose: or("DEVBOX_EXPOSE", "local"),

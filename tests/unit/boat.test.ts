@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { boat, boatError, boxInfo, createdId, listBoxes, waitHydrated, waitSetup } from "../../src/boat";
 import { resolveBox } from "../../src/box";
-import { loadConfig } from "../../src/core/config";
 import { Fail } from "../../src/core/errors";
 
 // A fake boat on PATH that answers from FAKE_BOAT_<COMMAND> and fails when
@@ -33,7 +32,6 @@ afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-const cfg = loadConfig({ HOME: dir, DEVBOX_CONFIG: "/nonexistent" });
 
 test("JSON on stdout is parsed even when boat also writes to stderr", async () => {
   process.env.FAKE_BOAT_list = '{"sandboxes":[{"id":"bx_a","name":"alpha","state":"idle","type":"large"}]}';
@@ -80,9 +78,9 @@ test("waits end on the terminal states", async () => {
 test("a box is found by name or id, and the original VM is refused", async () => {
   process.env.FAKE_BOAT_list =
     '{"sandboxes":[{"id":"bx_a","name":"alpha","state":"idle","type":"large"},{"id":"bx_d","name":"devbox","state":"idle","type":"large"}]}';
-  expect(await resolveBox(cfg, "alpha")).toEqual({ id: "bx_a", name: "alpha" });
-  expect(await resolveBox(cfg, "bx_a")).toEqual({ id: "bx_a", name: "alpha" });
-  await expect(resolveBox(cfg, "missing")).rejects.toThrow("no box for 'missing'");
-  await expect(resolveBox(cfg, "devbox")).rejects.toThrow("original VM");
-  await expect(resolveBox(cfg, "bx_d")).rejects.toThrow("original VM");
+  expect(await resolveBox("alpha")).toEqual({ id: "bx_a", name: "alpha" });
+  expect(await resolveBox("bx_a")).toEqual({ id: "bx_a", name: "alpha" });
+  await expect(resolveBox("missing")).rejects.toThrow("no box for 'missing'");
+  await expect(resolveBox("devbox")).rejects.toThrow("original VM");
+  await expect(resolveBox("bx_d")).rejects.toThrow("original VM");
 });

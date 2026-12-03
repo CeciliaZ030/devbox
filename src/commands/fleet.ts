@@ -17,7 +17,7 @@ import { opWithToken } from "./op";
 // there. A box keeps its own key (lifetime extension) in boat's default
 // config, and the fleet key in a separate one, so neither replaces the other.
 
-export const FLEET_KEY_NAME = "devbox-fleet";
+const FLEET_KEY_NAME = "devbox-fleet";
 export const FLEET_ACTIONS = ["sandbox.read", "sandbox.resume", "sandbox.stop", "exec", "ssh"];
 /** Commands a feature box may run against its siblings with the fleet key. */
 export const FLEET_COMMANDS = new Set(["list", "stop", "resume", "open", "enroll"]);
