@@ -43,22 +43,19 @@ export async function resume(cfg: Config, args: string[]): Promise<void> {
     });
     if (!refreshed.ok) throw new Exit(refreshed.code);
   });
-  if (!(await sshBox(cfg, box.name, "devbox idle --install", { stdout: "ignore" })).ok) {
-    die(`could not install the idle timer on ${box.name}; not ready`);
-  }
+  if (!(await sshBox(cfg, box.name, "devbox idle --install", { stdout: "ignore" })).ok) die(`could not install the idle timer on ${box.name}; not ready`);
   // A box made before box keys, or whose key was revoked, cannot extend itself.
   // Only the Mac can mint a replacement; a sibling resuming it says so instead.
   const fromSibling = isFeatureBox(cfg);
-  if (!(await boxHasKey(cfg, box)) && fromSibling) {
-    warn(`${box.name} has no working idle key; run devbox resume ${box.name} on the Mac to repair it`);
-  } else if (!(await boxHasKey(cfg, box))) {
-    await revokeBoxKey(box.name);
-    if (!(await grantBoxKey(cfg, box))) die(`${box.name} has no working idle key; not ready`);
+  if (!(await boxHasKey(cfg, box))) {
+    if (fromSibling) warn(`${box.name} has no working idle key; run devbox resume ${box.name} on the Mac to repair it`);
+    else {
+      await revokeBoxKey(box.name);
+      if (!(await grantBoxKey(cfg, box))) die(`${box.name} has no working idle key; not ready`);
+    }
   }
   if (!(await sshBox(cfg, box.name, "devbox auth")).ok) die(`agent authentication failed on ${box.name}; run devbox auth there`);
-  if (!(await sshBox(cfg, box.name, "systemctl --user start t3code.service")).ok) {
-    die(`could not start T3 on ${box.name}`);
-  }
+  if (!(await sshBox(cfg, box.name, "systemctl --user start t3code.service")).ok) die(`could not start T3 on ${box.name}`);
   if (fromSibling) {
     // Ledger enrollment needs the Mac's GitHub admin token; the box keeps what it had.
     try { await enroll(box.name, box.id); } catch { warn(`ledger enrollment skipped on ${box.name}; devbox enroll ${box.name} on the Mac repairs it`); }
@@ -73,15 +70,11 @@ export async function resume(cfg: Config, args: string[]): Promise<void> {
     const socket = ["lsof", "-nP", "-a", "-c", "T3 Code", `-iTCP@${host}:${T3_PORT}`, "-sTCP:ESTABLISHED", "-Fc"];
     // Check the owning process on the Mac. SSH, curl and the T3 CLI can
     // all succeed while the desktop is still trying to reconnect.
-    let connected = false;
-    for (let attempt = 0; attempt < 30; attempt++) {
-      if (await succeeds(socket)) {
-        connected = true;
-        break;
-      }
+    let attempt = 0;
+    while (!(await succeeds(socket))) {
+      if (++attempt >= 30) die(`T3 desktop did not reconnect to ${box.name}. Open T3 Code and check that the Mac proxy bypasses ${host}`);
       await pause(2);
     }
-    if (!connected) die(`T3 desktop did not reconnect to ${box.name}. Open T3 Code and check that the Mac proxy bypasses ${host}`);
   }
   // A box whose stack was never started comes back without one.
   if (!(await sshBox(cfg, box.name, `[ ! -f "${STACK_OFF}" ]`, { stdout: "ignore", stderr: "ignore" })).ok) {

@@ -120,16 +120,20 @@ export async function linkBox(cfg: Config, name: string): Promise<boolean> {
   return linked;
 }
 
-/** A one-time T3 pairing code minted on the box, or undefined. */
-async function pairingCode(cfg: Config, name: string): Promise<string | undefined> {
-  const created = await sshBox(cfg, name, "t3 auth pairing create --ttl 5m --json", { stdout: "pipe", stderr: "ignore" });
+/** The code in `t3 auth pairing create --json` output, or undefined. */
+export function pairingCodeFrom(json: string): string | undefined {
   try {
-    const parsed = JSON.parse(created.stdout) as { credential?: unknown; token?: unknown };
+    const parsed = JSON.parse(json) as { credential?: unknown; token?: unknown };
     const code = parsed.credential ?? parsed.token;
     return typeof code === "string" && code !== "" ? code : undefined;
   } catch {
     return undefined;
   }
+}
+
+/** A one-time T3 pairing code minted on the box, or undefined. */
+async function pairingCode(cfg: Config, name: string): Promise<string | undefined> {
+  return pairingCodeFrom((await sshBox(cfg, name, "t3 auth pairing create --ttl 5m --json", { stdout: "pipe", stderr: "ignore" })).stdout);
 }
 
 /**
