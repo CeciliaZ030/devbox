@@ -17,7 +17,7 @@ Check first, because the commands differ.
 |---|---|---|
 | The Mac (Neo) | `uname` prints `Darwin` | Everything. This is the normal place to create and delete boxes. |
 | The original box, `devbox` | `hostname` or `~/.config/devbox/env` says `devbox` | `new`, `list`, `stop`, `resume`, `done` for other boxes. It cannot pair the Mac's T3 app or run `open`. |
-| A feature box | `~/.devbox-new/name` exists and holds the box name | Run `stack`, `handoff`, `doctor`, `warm` locally. Route requests to create or manage other boxes to the Mac using the workflow below. |
+| A feature box | `~/.devbox-new/name` exists and holds the box name | Run `stack`, `handoff`, `doctor`, `warm` locally. Run `list`, `stop`, `resume` and `open` on sibling boxes directly (fleet key, below). Route `new`, `done` and `golden` to the Mac using the workflow below; devbox refuses them on a box. |
 
 The original box named `devbox` is special. Every command refuses it as a target. Never stop, delete or rename it unless Cecilia says so in this conversation.
 
@@ -92,6 +92,12 @@ Every feature box can SSH to every other one, and each pair is linked both ways 
 
 - **SSH.** It installs the shared key from `op://Routine/devbox mesh ssh key` as `~/.ssh/devbox_mesh_ed25519`. `authorized_keys` accepts that key only from tailnet addresses. It reaches no more than a box can already reach, since every box shares the same 1Password service account, GitHub token and Tailscale key. From a box, run `ssh -i ~/.ssh/devbox_mesh_ed25519 user@<other>.ratfish-drum.ts.net`.
 - **T3 links.** It links this box with every online box tagged `tag:devbox` that accepts the key, in both directions. The idle timer renews links twice a day once they are within 7 days of expiry. `devbox done` runs `devbox mesh --leave` first, so peers drop their links to the deleted box.
+
+### Waking and stopping siblings
+
+Every feature box holds the fleet Boat key from `op://Routine/devbox fleet boat key`. It covers `sandbox.read`, `sandbox.resume`, `sandbox.stop`, `exec` and `ssh` on every feature box, and never create, delete, keys or billing. So on any box, `devbox list`, `devbox resume <sibling>`, `devbox stop <sibling>` and `devbox open <sibling>` work without the Mac. A box keeps its own Boat key for its idle timer; the fleet key lives in a separate boat config under `~/.config/devbox/fleet`, used only by those commands.
+
+The key is scoped to named boxes, so the Mac mints a fresh one after every `devbox new` and `devbox done` (or by hand with `devbox fleet --mint`), stores it in 1Password and revokes the old one. Boxes re-read it from 1Password before each sibling command; `devbox fleet` on a box installs it now. A resume started from a sibling cannot repair a missing idle key or ledger enrollment; it says so, and `devbox resume <box>` on the Mac fixes both.
 
 T3 links need MagicDNS (`<box>.ratfish-drum.ts.net`); T3 refuses plain http to a bare IP. Keep `accept-dns` on. The old `accept-dns=false` workaround for github.com is no longer needed, and it breaks the links. The mesh key is created once per fleet (`devbox mesh --create-key` needs write access to the Routine vault, which the boxes' service account lacks). Do that from the Mac.
 

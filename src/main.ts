@@ -18,6 +18,7 @@ import { stack } from "./commands/stack";
 import { warm } from "./commands/warm";
 import { auth } from "./commands/auth";
 import { mesh } from "./commands/mesh";
+import { CONTROLLER_COMMANDS, FLEET_COMMANDS, fleet, isFeatureBox, useFleet } from "./commands/fleet";
 import { checkActive } from "./commands/active";
 import { loadConfig, type Config } from "./core/config";
 import { die, Exit, Fail } from "./core/errors";
@@ -51,6 +52,8 @@ const USAGE = `devbox: set up the boat.dev Rust build host and hand work between
   devbox mesh [--links|--leave|--create-key]
                           on the VM: shared SSH key and two-way T3 links with every
                           other running box
+  devbox fleet [--mint]   box: install the fleet key so list|stop|resume|open work on
+                          sibling boxes; Mac: --mint a key covering every feature box
   devbox idle [--install] run on the VM; keeps the box on while it is in use
 
 Optional settings live in ~/.config/devbox/env (plain KEY=value lines).
@@ -81,6 +84,7 @@ const COMMANDS: Record<string, Command> = {
   down: done,
   auth,
   mesh,
+  fleet,
   "check-active": checkActive,
   idle,
   join: (cfg) => join(cfg),
@@ -105,7 +109,13 @@ export async function main(argv: string[]): Promise<number> {
       return 0;
     }
     const command = (Object.hasOwn(COMMANDS, name) ? COMMANDS[name] : undefined) ?? die(`unknown command: ${name} (try devbox --help)`);
-    await command(loadConfig(), args);
+    const cfg = loadConfig();
+    // On a feature box, sibling commands use the fleet key; admin ones stay on the Mac.
+    if (isFeatureBox(cfg)) {
+      if (CONTROLLER_COMMANDS.has(name)) die(`devbox ${name} needs the Mac's admin credentials; run it on the Mac`);
+      if (FLEET_COMMANDS.has(name)) await useFleet(cfg);
+    }
+    await command(cfg, args);
     return 0;
   } catch (error) {
     if (error instanceof Exit) return error.code;

@@ -12,6 +12,7 @@ import { tailscaleName } from "./warm";
 
 import { authenticate } from "./auth";
 import { installMeshKey, linkPeers } from "./mesh";
+import { installFleetKey } from "./fleet";
 
 /**
  * Peer registration is off by default, independently of LAN binding. Turn
@@ -131,6 +132,9 @@ export async function join(cfg: Config): Promise<void> {
     } catch (error) {
       warn(`mesh setup incomplete: ${error instanceof Error ? error.message : String(error)}; run devbox mesh`);
     }
+
+    // The fleet key lets this box resume and stop its siblings. Missing is not fatal.
+    try { await installFleetKey(cfg); } catch (error) { warn(`fleet key not installed: ${error instanceof Error ? error.message : String(error)}`); }
 
     log(`join done: ${name}.${cfg.tsDomain}`);
   } finally {
