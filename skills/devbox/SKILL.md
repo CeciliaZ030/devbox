@@ -98,7 +98,7 @@ Every feature box holds the fleet Boat key from `op://Routine/devbox fleet boat 
 
 The key is scoped to named boxes, so the Mac mints a fresh one after every `devbox new` and `devbox done` (or by hand with `devbox fleet --mint`), stores it in 1Password and revokes the old one. Boxes re-read it from 1Password before each sibling command; `devbox fleet` on a box installs it now. A resume started from a sibling cannot repair a missing idle key or ledger enrollment; it says so, and `devbox resume <box>` on the Mac fixes both.
 
-T3 links need MagicDNS (`<box>.ratfish-drum.ts.net`); T3 refuses plain http to a bare IP. Keep `accept-dns` on. The old `accept-dns=false` workaround for github.com is no longer needed, and it breaks the links. The mesh key is created once per fleet (`devbox mesh --create-key` needs write access to the Routine vault, which the boxes' service account lacks). Do that from the Mac.
+T3 links need MagicDNS (`<box>.ratfish-drum.ts.net`); T3 refuses plain http to a bare IP. Keep `accept-dns` on. The old `accept-dns=false` workaround for github.com is no longer needed, and it breaks the links. The mesh key is created once per fleet (`devbox mesh --create-key` and `devbox fleet --mint` use your own 1Password sign-in, since the service account cannot write to Routine). Do that from the Mac.
 
 ## Bookkeeping
 

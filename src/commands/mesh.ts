@@ -4,7 +4,7 @@ import { die } from "../core/errors";
 import { readText, writePrivate } from "../core/files";
 import { log, say, warn } from "../core/out";
 import { capture, probe, run, shq, succeeds } from "../core/proc";
-import { opWithToken } from "./op";
+import { opAsUser, opWithToken } from "./op";
 import { pairingCodeFrom, pointsAt } from "../box";
 
 // Feature boxes reach each other two ways: SSH with one shared mesh key that
@@ -170,9 +170,9 @@ export async function relinkIfDue(cfg: Config): Promise<void> {
 
 /** Generate the shared mesh key and store it in 1Password, once for the whole fleet. */
 async function createKey(cfg: Config): Promise<void> {
-  const existing = await opWithToken(cfg, ["read", meshKeyRef(cfg)], { stdout: "ignore", stderr: "ignore" });
+  const existing = await opAsUser(["read", meshKeyRef(cfg)], { stdout: "ignore", stderr: "ignore" });
   if (existing.ok) die(`a mesh key already exists at ${meshKeyRef(cfg)}; delete it in 1Password first to replace it`);
-  const created = await opWithToken(cfg, ["item", "create", "--category", "SSH Key", "--vault", cfg.opVault,
+  const created = await opAsUser(["item", "create", "--category", "SSH Key", "--vault", cfg.opVault,
     "--title", "devbox mesh ssh key", "--ssh-generate-key", "ed25519"], { stdout: "ignore" });
   if (!created.ok) die(`could not create the mesh key in vault ${cfg.opVault}; create an Ed25519 SSH Key item named 'devbox mesh ssh key' there`);
   log(`mesh: key created in 1Password vault ${cfg.opVault}`);

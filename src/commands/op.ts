@@ -12,6 +12,12 @@ export function opWithToken(cfg: Config, args: string[], options: RunOptions = {
   return run(["op", ...args], { ...options, env: { ...token, ...options.env } });
 }
 
+/** The 1Password CLI as the person signed in on this host (the Mac's app or `op signin`), for writes the service account cannot make. */
+export function opAsUser(args: string[], options: RunOptions = {}): Promise<Result> {
+  if (!have("op")) die("op is not installed");
+  return run(["op", ...args], { ...options, env: { OP_SERVICE_ACCOUNT_TOKEN: undefined, ...options.env } });
+}
+
 export async function op(cfg: Config, args: string[]): Promise<void> {
   const result = await opWithToken(cfg, args);
   if (!result.ok) throw new Exit(result.code);

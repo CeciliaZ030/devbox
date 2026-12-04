@@ -8,7 +8,7 @@ import { withTempDir, writePrivate } from "../core/files";
 import { prependPath } from "../core/host";
 import { log, say, warn } from "../core/out";
 import { run, which } from "../core/proc";
-import { opWithToken } from "./op";
+import { opAsUser, opWithToken } from "./op";
 
 // The fleet key lets any feature box read, resume, stop, exec into and SSH
 // into every other feature box. It cannot create or delete a box, mint keys
@@ -102,6 +102,9 @@ export async function useFleet(cfg: Config): Promise<void> {
  */
 export async function mintFleetKey(cfg: Config): Promise<void> {
   if (isFeatureBox(cfg)) die("mint the fleet key on the Mac; feature boxes cannot create keys");
+  if (!(await opAsUser(["whoami"], { stdout: "ignore", stderr: "ignore" })).ok) {
+    die("sign in to 1Password first (enable the app's CLI integration, or run: eval $(op signin)); nothing was minted");
+  }
   const boxes = (await listBoxes()) ?? die("boat list failed; run boat login");
   const members = fleetMembers(cfg, boxes);
   if (members.length === 0) die("no feature boxes to cover");
@@ -120,11 +123,11 @@ export async function mintFleetKey(cfg: Config): Promise<void> {
         { id: "notesPlain", label: "notesPlain", type: "STRING", purpose: "NOTES",
           value: `Boat key ${FLEET_KEY_NAME}: ${FLEET_ACTIONS.join(", ")} on ${members.map((b) => b.name).join(", ")}. Minted by devbox fleet --mint.` }],
     }));
-    const exists = await opWithToken(cfg, ["item", "get", fleetItem(cfg), "--vault", cfg.opVault], { stdout: "ignore", stderr: "ignore" });
-    if (exists.ok && !(await opWithToken(cfg, ["item", "delete", fleetItem(cfg), "--vault", cfg.opVault], { stdout: "ignore" })).ok) {
+    const exists = await opAsUser(["item", "get", fleetItem(cfg), "--vault", cfg.opVault], { stdout: "ignore", stderr: "ignore" });
+    if (exists.ok && !(await opAsUser(["item", "delete", fleetItem(cfg), "--vault", cfg.opVault], { stdout: "ignore" })).ok) {
       die(`could not replace ${fleetItem(cfg)} in vault ${cfg.opVault}; the new Boat key is live but not stored`);
     }
-    const stored = await opWithToken(cfg, ["item", "create", "--vault", cfg.opVault, "--template", template], { stdout: "ignore" });
+    const stored = await opAsUser(["item", "create", "--vault", cfg.opVault, "--template", template], { stdout: "ignore" });
     if (!stored.ok) die(`could not store the fleet key in vault ${cfg.opVault}; it needs write access there`);
   });
   for (const id of old) {
