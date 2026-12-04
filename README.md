@@ -24,7 +24,7 @@ This file covers what a maintainer needs on top of that.
 
 ## The original `devbox` VM
 
-The first VM, named `devbox`, was set up by hand, and every lifecycle command refuses it. To rebuild one: `boat new --type large --ttl 7200 --name devbox`, then on it `gh auth login`, clone this repo to `~/code/devbox` and run `bin/devbox bootstrap` (it asks for the 1Password service account token, which reads the Routine vault only, and prints the Tailscale login URL). Disable key expiry for it in Tailscale, then run `devbox doctor`.
+The first VM, named `devbox`, is retired; devbox no longer sets it up. Every lifecycle command still refuses a box with that name, so it is never stopped or deleted by accident.
 
 ## Settings
 
@@ -35,6 +35,6 @@ Overrides go in `~/.config/devbox/env`: `KEY=value` lines, read and not executed
 TypeScript on [Bun](https://bun.sh) with no runtime dependencies. Every boat image ships Bun.
 
 - **Run.** `bin/devbox` runs `src/` straight from a checkout.
-- **One file on a box.** `new`, `resume`, `prime`, `sync` and `bootstrap` build a single-file copy of the tool and install it on the other host, so a box never needs this repository. `bun run build` writes it to `dist/devbox`.
+- **One file on a box.** `new`, `resume`, `prime` and `sync` build a single-file copy of the tool and install it on the other host, so a box never needs this repository. `bun run build` writes it to `dist/devbox`.
 - **Layout.** `src/main.ts` maps each command to a file in `src/commands/`. `src/boat.ts` is every call to the boat CLI, `src/box.ts` finds and reaches a box, and `src/core/` holds settings, the process runner, files and output. Scripts that run on a box live in `src/assets/` and are bundled as text.
 - **Checks.** `bun run typecheck`, `bun test tests/unit`, and `bash tests/run.sh` on Linux (the real CLI against fake `boat`, `ssh`, `op`, `gh` and `t3` on `PATH`).
