@@ -18,8 +18,8 @@ export async function tailnet(cfg: Config): Promise<{
   const ref = cfg.get("DEVBOX_TS_API_TOKEN_REF") ?? "op://Employee/Tailscale API/credential";
   let token = file ? readFileSync(file, "utf8").trim() : "";
   if (!token) {
-    const result = await capture(["op", "read", ref], { stderr: "ignore", env: { OP_SERVICE_ACCOUNT_TOKEN: undefined } });
-    if (!result.ok || !result.stdout) die("Tailscale cleanup needs a device-management API token: set DEVBOX_TS_API_TOKEN_REF or DEVBOX_TS_API_TOKEN_FILE on the controller");
+    const result = await capture(["op", "read", ref], { stderr: "pipe", env: { OP_SERVICE_ACCOUNT_TOKEN: undefined } });
+    if (!result.ok || !result.stdout) die(`Tailscale cleanup could not read ${ref} (${result.stderr.trim() || "empty"}); sign in to op or set DEVBOX_TS_API_TOKEN_REF or DEVBOX_TS_API_TOKEN_FILE`);
     token = result.stdout;
   }
   const request = async (path: string, method = "GET"): Promise<string> => {

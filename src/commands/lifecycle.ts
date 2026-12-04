@@ -168,6 +168,9 @@ export async function done(cfg: Config, args: string[]): Promise<void> {
   const stopped = info.state === "stopped" || info.state === "stopping";
   if (!stopped && !(await sshBox(cfg, box.name, "devbox check-active")).ok) die("active T3 work or unreadable state; nothing was deleted");
 
+  // Check controller-side cleanup access before touching the box or its peers.
+  await (await tailnet(cfg)).devices();
+
   if (force) {
     warn(`--force: not checking ${box.name} for unpushed work`);
   } else {
@@ -196,8 +199,6 @@ export async function done(cfg: Config, args: string[]): Promise<void> {
   // Peers drop their T3 links to this box while it can still reach them.
   if (!stopped && !(await sshBox(cfg, box.name, "devbox mesh --leave")).ok) warn(`peers may keep a stale T3 link to ${box.name}`);
 
-  // Validate controller-side cleanup access before destroying the reachable VM.
-  await (await tailnet(cfg)).devices();
   if (!(await run(["boat", "delete", box.id, "--yes"], { stdout: "ignore" })).ok) {
     die(`boat delete failed for ${box.name} (${box.id})`);
   }
