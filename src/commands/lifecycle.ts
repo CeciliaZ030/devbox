@@ -12,6 +12,7 @@ import { must, pause, run, succeeds } from "../core/proc";
 import { selfArtifact } from "../core/self";
 import { STACK_OFF } from "./stack";
 import { isFeatureBox, mintFleetKey } from "./fleet";
+import { trustMeshOn } from "./mesh";
 
 const wantsHelp = (arg: string | undefined): boolean => arg === undefined || arg === "" || arg === "-h" || arg === "--help";
 
@@ -19,10 +20,11 @@ const wantsHelp = (arg: string | undefined): boolean => arg === undefined || arg
 export async function stop(cfg: Config, args: string[]): Promise<void> {
   if (wantsHelp(args[0])) return say("usage: devbox stop <feature|name|id>");
   const box = await resolveBox(args[0] as string);
+  if (isFeatureBox(cfg)) await trustMeshOn(cfg, box.id);
   log(`stopping ${box.name} (${box.id}); the snapshot keeps its disk 14 days`);
   if (!(await sshBox(cfg, box.name, "devbox check-active")).ok) die("cannot stop while T3 work is active or its state cannot be checked");
   if (!(await sshBox(cfg, box.name, `[ -f "${STACK_OFF}" ] || aomi-dev down vm`)).ok) die(`stack shutdown failed on ${box.name}; box was not stopped`);
-  await must(["boat", "stop", box.id, "--yes"]);
+  await must(["boat", "stop", box.id, "--yes"], { stdout: "ignore" });
   await waitStopped(box.id);
   log(`${box.name} stopped`);
 }
@@ -34,6 +36,7 @@ export async function resume(cfg: Config, args: string[]): Promise<void> {
   log(`resuming ${box.name} (${box.id})`);
   await must(["boat", "resume", box.id], { stdout: "ignore" });
   await waitHydrated(box.id);
+  if (isFeatureBox(cfg)) await trustMeshOn(cfg, box.id);
   log(`waiting for ${tailnetHost(cfg, box.name)} over SSH`);
   await waitSsh(cfg, box.name, 900);
   log(`refreshing the installed devbox controller on ${box.name}`);
@@ -101,6 +104,7 @@ export async function resume(cfg: Config, args: string[]): Promise<void> {
 export async function open(cfg: Config, args: string[]): Promise<void> {
   if (wantsHelp(args[0])) return say("usage: devbox open <feature|name|id>");
   const box = await resolveBox(args[0] as string);
+  if (isFeatureBox(cfg)) await trustMeshOn(cfg, box.id);
   // The Portal address in the box's saved plan.
   const plan = await sshBox(
     cfg, box.name,
