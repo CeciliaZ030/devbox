@@ -3,15 +3,15 @@ import { dirname } from "node:path";
 import envTemplate from "../../secrets/env.dev.op.tpl" with { type: "text" };
 import { BOOT_UNIT, INSTALLED, PG_MAJOR, PG_PORT, type Config } from "../core/config";
 import { die, Exit } from "../core/errors";
-import { hasContent, isDir, isFile, readText, withTempDir, writePrivate } from "../core/files";
-import { interactive, osName, prependPath, userId, userName } from "../core/host";
+import { hasContent, isDir, isFile, readText, withTempDir } from "../core/files";
+import { osName, prependPath, userId, userName } from "../core/host";
 import { log, say, skip, warn } from "../core/out";
 import { bash, capture, have, must, probe, run, succeeds, which } from "../core/proc";
 import { selfArtifact, selfPath } from "../core/self";
 import { hasTun } from "./boot";
 import { installIdleTimer, installSystemFile } from "./idle";
 
-// bootstrap turns a fresh boat VM into a build host. Every step checks what
+// bootstrap turns a fresh boat VM into the golden build host. Every step checks what
 // is already there first, so running it again only fills what is missing.
 
 /** A bash pipeline whose failure ends bootstrap with the same status. */
@@ -80,7 +80,7 @@ WantedBy=multi-user.target`;
   await installIdleTimer();
 }
 
-async function github(cfg: Config, golden: boolean): Promise<void> {
+async function github(cfg: Config): Promise<void> {
   const home = cfg.home;
   log("gh CLI");
   if (have("gh")) {
@@ -125,11 +125,8 @@ async function github(cfg: Config, golden: boolean): Promise<void> {
     await must(["gh", "auth", "login", "--hostname", "github.com", "--git-protocol", "https", "--with-token"], {
       stdin: { file: tokenFile },
     });
-  } else if (golden) {
-    die("golden needs DEVBOX_GH_TOKEN_FILE to clone the repositories");
   } else {
-    log("gh sign-in (interactive)");
-    await must(["gh", "auth", "login", "--hostname", "github.com", "--git-protocol", "https", "--web", "--scopes", "repo,read:org,workflow"]);
+    die("bootstrap needs DEVBOX_GH_TOKEN_FILE to clone the repositories");
   }
   const helper = "credential.https://github.com.helper";
   await run(["git", "config", "--global", "--unset-all", helper]);
@@ -137,7 +134,7 @@ async function github(cfg: Config, golden: boolean): Promise<void> {
   await must(["git", "config", "--global", "--add", helper, `!env -u GITHUB_TOKEN GH_CONFIG_DIR=${ghDir} gh auth git-credential`]);
 }
 
-async function onePassword(cfg: Config, golden: boolean): Promise<void> {
+async function onePassword(): Promise<void> {
   log("1Password CLI");
   if (have("op")) {
     skip(`op ${(await capture(["op", "--version"])).stdout}`);
@@ -149,15 +146,6 @@ async function onePassword(cfg: Config, golden: boolean): Promise<void> {
       "1password-cli",
     );
   }
-  if (golden) return skip("golden: no service account token");
-  if (hasContent(cfg.opTokenFile)) return skip("service account token present");
-  if (!interactive()) return warn(`no token at ${cfg.opTokenFile}; rerun bootstrap in a terminal to paste it`);
-  log(`paste the service account token for the "${cfg.opVault}" vault (input hidden)`);
-  // bash reads the line so the terminal does not echo it.
-  const token = (await capture(["bash", "-c", 'IFS= read -rs token; printf %s "$token"'])).stdout;
-  say();
-  if (token === "") die("empty token");
-  writePrivate(cfg.opTokenFile, `OP_SERVICE_ACCOUNT_TOKEN=${token}\n`);
 }
 
 async function postgres(): Promise<void> {
@@ -287,7 +275,7 @@ async function aomiDev(cfg: Config): Promise<void> {
   }
 }
 
-async function tailscale(cfg: Config, golden: boolean, user: string): Promise<void> {
+async function tailscale(): Promise<void> {
   log("Tailscale");
   if (have("tailscale")) skip(`tailscale ${(await capture(["tailscale", "version"])).stdout.split("\n")[0]}`);
   else await shell("curl -fsSL https://tailscale.com/install.sh | sh");
@@ -305,17 +293,7 @@ async function tailscale(cfg: Config, golden: boolean, user: string): Promise<vo
     await must(["sudo", "systemctl", "restart", "tailscaled"]);
   }
   await must(["sudo", "systemctl", "enable", "--quiet", "tailscaled"]);
-  if (golden) {
-    skip("golden: tailscale stays logged out; devbox join signs each box in");
-  } else {
-    if (await succeeds(["tailscale", "status"])) skip("tailscale is up");
-    else {
-      // A fixed --hostname keeps the MagicDNS name stable; boat resets the OS
-      // hostname at every resume. --operator lets aomi-dev run `tailscale serve`.
-      await must(["sudo", "tailscale", "up", `--hostname=${cfg.tsHostname}`, `--operator=${user}`]);
-    }
-    await must(["sudo", "tailscale", "set", `--hostname=${cfg.tsHostname}`, `--operator=${user}`]);
-  }
+  skip("tailscale stays logged out; devbox join signs each box in");
   await must(["sudo", "systemctl", "start", "devbox-boot.service"]);
 }
 
@@ -330,7 +308,7 @@ async function chrome(): Promise<void> {
   );
 }
 
-async function t3(cfg: Config, golden: boolean): Promise<void> {
+async function t3(cfg: Config): Promise<void> {
   log("T3 Code (headless)");
   prependPath(`${cfg.home}/.local/bin`);
   if (have("t3")) skip("t3 installed");
@@ -338,26 +316,16 @@ async function t3(cfg: Config, golden: boolean): Promise<void> {
     await shell("curl -fsSL https://t3.codes/install.sh | sh");
     if (!have("t3")) die("t3 installed but not on PATH; open a new shell and rerun bootstrap");
   }
-  if (golden) {
-    skip("golden: no T3 account; devbox join starts the service with tailnet access");
-  } else if (await succeeds(["sh", "-c", "systemctl --user list-units --all --no-legend 't3*' 2>/dev/null | grep -q ' active '"])) {
-    skip("t3 user service active");
-  } else {
-    await must(["t3", "up", "--connect", "--yes"]);
-  }
 }
 
 export async function bootstrap(cfg: Config, args: string[]): Promise<void> {
-  // --golden builds the snapshot every box starts from: tools, checkouts and
-  // caches, but no 1Password token, no Tailscale identity and no GitHub
-  // login. DEVBOX_GH_TOKEN_FILE lends a token for the clones; `devbox scrub`
-  // removes it afterwards.
-  let golden = false;
-  for (const arg of args) {
-    if (arg === "--golden") golden = true;
-    else if (arg === "-h" || arg === "--help") return say("usage: devbox bootstrap [--golden]");
-    else die(`unknown bootstrap option: ${arg}`);
-  }
+  // Builds the snapshot every box starts from: tools, checkouts and caches,
+  // but no 1Password token, no Tailscale identity and no GitHub login.
+  // DEVBOX_GH_TOKEN_FILE lends a token for the clones; `devbox scrub`
+  // removes it afterwards. `devbox golden` runs it on a fresh build box.
+  const arg = args[0];
+  if (arg === "-h" || arg === "--help") return say("usage: devbox bootstrap   (on the golden build box)");
+  if (arg !== undefined) die(`unknown bootstrap option: ${arg}`);
   if ((await osName()) !== "Linux") die("bootstrap runs on the Linux VM only");
   if ((await userId()) === "0") die("run bootstrap as the normal user; it uses sudo where needed");
   if (!(await succeeds(["sudo", "-n", "true"]))) die("bootstrap needs passwordless sudo");
@@ -370,22 +338,16 @@ export async function bootstrap(cfg: Config, args: string[]): Promise<void> {
   );
   await bunForRoot();
   await installSelf(user);
-  await github(cfg, golden);
-  await onePassword(cfg, golden);
+  await github(cfg);
+  await onePassword();
   await postgres();
   await checkouts(cfg);
   await rust(cfg);
   await aomiDev(cfg);
-  await tailscale(cfg, golden, user);
+  await tailscale();
   await chrome();
-  await t3(cfg, golden);
+  await t3(cfg);
 
   say();
-  if (golden) {
-    log("golden bootstrap done. Run: devbox scrub, then devbox doctor --golden");
-    return;
-  }
-  log("bootstrap done. Next:");
-  say(`    - Disable key expiry for '${cfg.tsHostname}' in the Tailscale admin console (Machines > ... > Disable key expiry).`);
-  say("    - Run: devbox doctor");
+  log("bootstrap done. Run: devbox scrub, then devbox doctor --golden");
 }

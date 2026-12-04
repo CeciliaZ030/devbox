@@ -16,7 +16,7 @@ if [ ! -d "$HOME/code/devbox/.git" ]; then
 fi
 # Keep the lent token's user out of the saved remote; boxes sign in with gh.
 git -C "$HOME/code/devbox" remote set-url origin https://github.com/CeciliaZ030/devbox 2>/dev/null || true
-DEVBOX_GH_TOKEN_FILE="$HOME/.devbox-golden/gh-token" "$HOME/code/devbox/bin/devbox" bootstrap --golden
+DEVBOX_GH_TOKEN_FILE="$HOME/.devbox-golden/gh-token" "$HOME/code/devbox/bin/devbox" bootstrap
 if [ -f "$HOME/.devbox-golden/warm" ]; then
   export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
   cd "$HOME/code/product-mono"

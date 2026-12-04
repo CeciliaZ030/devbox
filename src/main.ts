@@ -28,8 +28,8 @@ import { killLive } from "./core/proc";
 
 const USAGE = `devbox: set up the boat.dev Rust build host and hand work between hosts.
 
-  devbox bootstrap        run on the VM; installs and configures everything
-  devbox doctor           run on the VM; checks what bootstrap set up
+  devbox bootstrap        golden build box: install every tool (devbox golden runs it)
+  devbox doctor           on a box: check tools, Tailscale, T3 and 1Password
   devbox handoff [-n]     run on any host; commits WIP and pushes worktrees
   devbox op <args>        run on the VM; the 1Password CLI with the VM token
   devbox enroll <box>    install personal skills and provision ledger access

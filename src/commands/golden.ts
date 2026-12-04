@@ -16,7 +16,7 @@ export async function golden(cfg: Config, args: string[]): Promise<void> {
     if (arg === "--warm") warm = true;
     else if (arg === "-h" || arg === "--help") {
       say("usage: devbox golden [--warm]");
-      say(`Builds a fresh ${cfg.boxType} box with devbox bootstrap --golden, scrubs it, checks it, and saves it as snapshot '${cfg.golden}'.`);
+      say(`Builds a fresh ${cfg.boxType} box with devbox bootstrap, scrubs it, checks it, and saves it as snapshot '${cfg.golden}'.`);
       say("--warm also builds product-mono and the frontend once so the caches are hot.");
       return;
     } else die(`unknown golden option: ${arg}`);
