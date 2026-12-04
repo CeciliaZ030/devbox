@@ -6,6 +6,7 @@ import { log, say, warn } from "../core/out";
 import { capture, probe, run, shq, succeeds } from "../core/proc";
 import { opAsUser, opWithToken } from "./op";
 import { pairingCodeFrom, pointsAt } from "../box";
+import { boat } from "../boat";
 
 // Feature boxes reach each other two ways: SSH with one shared mesh key that
 // every box reads from 1Password at join, and T3 environment links in both
@@ -84,6 +85,19 @@ export async function installMeshKey(cfg: Config): Promise<boolean> {
   writePrivate(authorized, withMeshLine(readText(authorized) ?? "", pub.stdout));
   log("mesh: this box trusts the shared mesh key from tailnet addresses");
   return true;
+}
+
+/**
+ * From a feature box, before reaching a sibling over SSH: make the sibling
+ * trust the mesh key through Boat exec (the fleet key allows it). Boxes made
+ * before the mesh never installed the key, so SSH to them would hang.
+ */
+export async function trustMeshOn(cfg: Config, id: string): Promise<void> {
+  const pub = readText(`${meshKey(cfg)}.pub`);
+  if (!pub) return;
+  const line = withMeshLine("", pub).trim();
+  const script = `mkdir -p ~/.ssh && chmod 700 ~/.ssh && { grep -qF ${shq(line)} ~/.ssh/authorized_keys 2>/dev/null || echo ${shq(line)} >>~/.ssh/authorized_keys; }`;
+  if (!(await boat(["exec", id, "--", "sh", "-c", script])).ok) warn(`could not add the mesh key on ${id} through Boat; SSH to it may fail`);
 }
 
 async function t3Environments(): Promise<unknown> {
