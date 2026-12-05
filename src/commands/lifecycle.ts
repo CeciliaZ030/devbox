@@ -159,7 +159,7 @@ export async function done(cfg: Config, args: string[]): Promise<void> {
   if (!/^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$/.test(name) || name.startsWith("bx_")) die("use the feature name to retry cleanup after the box is gone");
   if (!found) {
     if (!yes) die(`box is already absent; rerun down ${name} --yes to remove its external resources`);
-    await cleanup(cfg, name);
+    try { await cleanup(cfg, name); } finally { await refreshFleetAfter(cfg, `cleaning up ${name}`); }
     return;
   }
   const box = found;
@@ -205,8 +205,7 @@ export async function done(cfg: Config, args: string[]): Promise<void> {
   const remaining = await listBoxes();
   if (!remaining || remaining.some((b) => b.id === box.id)) die(`Boat deletion is not confirmed; retry devbox down ${box.name} --yes`);
   log(`${box.name} VM deleted; cleaning external resources`);
-  await cleanup(cfg, box.name);
-  await refreshFleetAfter(cfg, `deleting ${box.name}`);
+  try { await cleanup(cfg, box.name); } finally { await refreshFleetAfter(cfg, `deleting ${box.name}`); }
 }
 
 async function cleanup(cfg: Config, name: string): Promise<void> {
@@ -218,7 +217,10 @@ async function cleanup(cfg: Config, name: string): Promise<void> {
     ["Boat key", () => revokeBoxKey(name)],
     ["SSH host key", async () => {
       const knownHosts = `${cfg.home}/.ssh/known_hosts`;
-      if (existsSync(knownHosts)) await must(["ssh-keygen", "-R", tailnetHost(cfg, name), "-f", knownHosts], { stdout: "ignore", stderr: "ignore" });
+      if (!existsSync(knownHosts)) return;
+      // Cosmetic: a stale entry only costs a host-key prompt, so a bad known_hosts must not fail cleanup.
+      const removed = await run(["ssh-keygen", "-R", tailnetHost(cfg, name), "-f", knownHosts], { stdout: "ignore", stderr: "pipe" });
+      if (!removed.ok) warn(`left ${tailnetHost(cfg, name)} in ${knownHosts}: ${removed.stderr.split("\n")[0] || `exit ${removed.code}`}`);
     }],
     ["Tailscale device", () => removeTailnetDevice(cfg, name)],
   ] as const) {
