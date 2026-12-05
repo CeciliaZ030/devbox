@@ -34,10 +34,10 @@ const fleetItem = (cfg: Config): string => cfg.get("DEVBOX_FLEET_KEY_ITEM") ?? "
 export const isFeatureBox = (cfg: Config): boolean =>
   process.platform === "linux" && existsSync(`${cfg.home}/.devbox-new/name`);
 
-/** Boxes the fleet key covers: every feature box, not the snapshot builder, the VPN appliance or the original devbox. */
+/** Boxes the fleet key covers: every feature box, not the snapshot builder, the appliances (VPN, T3 relay) or the original devbox. */
 export function fleetMembers(cfg: Config, boxes: Sandbox[]): Sandbox[] {
-  const vpn = cfg.get("DEVBOX_VPN_NODE") ?? "china-vpn";
-  return boxes.filter((box) => box.id !== "" && box.name !== "" && box.name !== "devbox" && box.name !== vpn
+  const appliances = new Set(["devbox", "t3-gateway", cfg.get("DEVBOX_VPN_NODE") ?? "china-vpn"]);
+  return boxes.filter((box) => box.id !== "" && box.name !== "" && !appliances.has(box.name)
     && !box.name.startsWith(`${cfg.golden}-`) && !box.name.startsWith("archive-"));
 }
 
