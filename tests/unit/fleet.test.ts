@@ -7,7 +7,7 @@ const box = (name: string, id = `bx_${name}`) => ({ id, name, state: "idle", typ
 
 describe("fleet members", () => {
   test("covers feature boxes only", () => {
-    const boxes = [box("fix-login"), box("devbox"), box("china-vpn"), box("golden-build"), box("archive-devbox-1"), box("flash-verify"), box("", "bx_x"), box("nameless", "")];
+    const boxes = [box("fix-login"), box("devbox"), box("china-vpn"), box("t3-gateway"), box("golden-build"), box("archive-devbox-1"), box("flash-verify"), box("", "bx_x"), box("nameless", "")];
     expect(fleetMembers(cfg, boxes).map((b) => b.name)).toEqual(["fix-login", "flash-verify"]);
   });
 });

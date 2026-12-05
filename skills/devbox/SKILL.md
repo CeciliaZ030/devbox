@@ -94,7 +94,7 @@ Every feature box can SSH to every other one, and each pair is linked both ways 
 
 ### Waking and stopping siblings
 
-Every feature box holds the fleet Boat key from `op://Routine/devbox fleet boat key`. It covers `sandbox.read`, `sandbox.resume`, `sandbox.stop`, `exec` and `ssh` on every feature box, and never create, delete, keys or billing. So on any box, `devbox list`, `devbox resume <sibling>`, `devbox stop <sibling>` and `devbox open <sibling>` work without the Mac. A box keeps its own Boat key for its idle timer; the fleet key lives in a separate boat config under `~/.config/devbox/fleet`, used only by those commands.
+Every feature box holds the fleet Boat key from `op://Routine/devbox fleet boat key`. It covers `sandbox.read`, `sandbox.resume`, `sandbox.stop`, `exec` and `ssh` on every feature box (not `t3-gateway`, `china-vpn` or `golden-build`), and never create, delete, keys or billing. So on any box, `devbox list`, `devbox resume <sibling>`, `devbox stop <sibling>` and `devbox open <sibling>` work without the Mac. A box keeps its own Boat key for its idle timer; the fleet key lives in a separate boat config under `~/.config/devbox/fleet`, used only by those commands.
 
 The key is scoped to named boxes, so the Mac mints a fresh one after every `devbox new` and `devbox done` (or by hand with `devbox fleet --mint`), stores it in 1Password and revokes the old one. Boxes re-read it from 1Password before each sibling command; `devbox fleet` on a box installs it now. A resume started from a sibling cannot repair a missing idle key or ledger enrollment; it says so, and `devbox resume <box>` on the Mac fixes both.
 
