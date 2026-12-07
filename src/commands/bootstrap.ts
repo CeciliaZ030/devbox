@@ -311,7 +311,9 @@ async function chrome(): Promise<void> {
 async function t3(cfg: Config): Promise<void> {
   log("T3 Code (headless)");
   prependPath(`${cfg.home}/.local/bin`);
-  if (have("t3")) skip("t3 installed");
+  // An installed t3 may be the base image's old copy; boxes inherit whatever
+  // the golden snapshot holds, so bring it up to date.
+  if (have("t3")) await shell("t3 update");
   else {
     await shell("curl -fsSL https://t3.codes/install.sh | sh");
     if (!have("t3")) die("t3 installed but not on PATH; open a new shell and rerun bootstrap");
