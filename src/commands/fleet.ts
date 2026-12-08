@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { boat, listBoxes, type Sandbox } from "../boat";
+import { boat, createBoatKey, listBoxes, type Sandbox } from "../boat";
 import type { Config } from "../core/config";
 import { die } from "../core/errors";
 import { withTempDir, writePrivate } from "../core/files";
@@ -112,7 +112,7 @@ export async function mintFleetKey(cfg: Config): Promise<void> {
   const old = Array.isArray(before.data?.apiKeys)
     ? (before.data.apiKeys as { id?: unknown; name?: unknown }[]).filter((k) => k?.name === FLEET_KEY_NAME && typeof k.id === "string").map((k) => k.id as string)
     : [];
-  const created = await boat(mintArgs(members));
+  const created = await createBoatKey(mintArgs(members));
   const secret = created.data?.secret;
   if (!created.ok || typeof secret !== "string" || secret === "") die(`boat could not mint the fleet key: ${created.text}`);
   await withTempDir(async (tmp) => {

@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { boat, boxIdByName, listBoxes } from "./boat";
+import { boat, createBoatKey, boxIdByName, listBoxes } from "./boat";
 import type { Config } from "./core/config";
 import { T3_PORT } from "./core/config";
 import { die } from "./core/errors";
@@ -73,7 +73,7 @@ const keyName = (name: string): string => `devbox-${name}`;
  * on stdin over SSH, never on argv. False when the box ends up without a key.
  */
 export async function grantBoxKey(cfg: Config, box: Box): Promise<boolean> {
-  const reply = await boat([
+  const reply = await createBoatKey([
     "api-key", "create", keyName(box.name),
     "--sandbox", box.id, "--actions", "sandbox.read,sandbox.update", "--ttl", "never",
   ]);
