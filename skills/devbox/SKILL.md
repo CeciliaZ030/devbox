@@ -9,27 +9,15 @@ A devbox is a boat.dev VM with both Aomi repos checked out, ready in T3, and the
 
 `devbox` is the only tool for this. Do not reach for raw `boat new`, `boat delete` or `boat extend` on a box: they skip the steps below that keep keys, T3 links and git work straight. Read-only `boat` commands (`boat list --all`, `boat billing`) are fine.
 
-## Where you are
+## Gateway controller and Mac dashboard
 
-Check first, because the commands differ.
+Run VM lifecycle commands on the always-on `t3-gateway` as the Linux user `devbox-controller`. Run development and builds on the selected feature box. The Mac displays the project and can forward a local Portal port.
 
-| You are on | How to tell | What you may run |
-|---|---|---|
-| The Mac (Neo) | `uname` prints `Darwin` | Everything. This is the normal place to create and delete boxes. |
-| A feature box | `~/.devbox-new/name` exists and holds the box name | Run `stack`, `handoff`, `doctor`, `warm` locally. Run `list`, `stop`, `resume` and `open` on sibling boxes directly (fleet key, below). Route `new`, `done` and `golden` to the Mac using the workflow below; devbox refuses them on a box. |
-
-The original box named `devbox` is retired. Every command refuses it as a target. Never stop, delete or rename it unless Cecilia says so in this conversation.
-
-## Request another box from this thread
-
-`$devbox` works from a feature-box thread too. The agent routes the request through T3; a bare `devbox new` in the feature box's shell still runs locally and cannot provision another box.
-
-1. Identify the current host and feature name. On the Mac, run the lifecycle command directly. On a feature box, use the connected **T3 Mac** tools to read the Mac environment identity. If those tools are unavailable, use `t3_environment_links` and select Cecilia's Mac (Neo) by its returned identity, retaining its `environmentId`. Do not assume that the Mac linking A also gives A a link back to the Mac.
-2. Use that controller's `orchestrator_capabilities`, then `delegate_task` with `mode: "wait"`, `isolation: "shared"`, and the verified Mac `environmentId` in `target`. Keep the current provider/model and permissions; if unavailable, report the constraint. This skill explicitly authorizes one controller delegate for the requested lifecycle action. Keep this conversation on A; provisioning B does not move this thread or start a development thread on B.
-3. Give the delegate the exact requested feature name and action, current box A's name, and any user constraints. For creation: read the controller's devbox skill, run `devbox list`, create B with `devbox new B` if absent, resume it if stopped, or return the existing running box. For other actions, run only the requested lifecycle command on the named target. Do not stop or delete A as part of creating B. Keep Boat, 1Password and Tailscale management credentials on the controller.
-4. Ask the delegate to return the command outcome, B's name, SSH address, T3 connection/project details, and any remaining desktop pairing step. Follow the task's returned wait/continuation instructions and report the completed result in this thread. An accepted task or opened pairing URL alone is not completion. After a timeout or uncertain result, recover the existing task before submitting another create request.
-
-If the Mac is not linked, use `t3_environment_link` with hint `Cecilia's Mac (Neo)` to present the connection card. If it is offline, tell Cecilia to wake it and make T3 reachable. Resume after the connection is available. Do not silently switch controllers or install management credentials on A.
+1. Use T3 Gateway's `t3_environment_read` and `t3_environment_links` for gateway identity and linked environments. Use the gateway controller's `devbox list` for VM power state.
+2. Use an authorized gateway shell for provisioning. For example, in a gateway admin shell run `cd /tmp && sudo -Hu devbox-controller env PATH=/opt/devbox-controller/bin:/usr/local/bin:/usr/bin:/bin devbox list`. Use the same command prefix for `new <feature>`, `stop <feature>` and `resume <feature>`. If the client exposes only environment links, report that it needs a gateway command execution route.
+3. Create an absent target, resume an existing stopped target, or reuse a running target. After an interruption, check inventory before retrying. Keep provisioning credentials on the controller.
+4. Creation links the environment to the gateway and registers its VM ID for Mac desktop pairing. The Mac job checks every 90 seconds while T3 Code (Beta) is open. It requests fresh pairing codes when the Mac is online. Desktop pairing can therefore finish after VM creation. The Mac job logs successful connections in `~/Library/Logs/devbox-desktop-pairing.log`. Verify the exact environment or project when reporting desktop readiness.
+5. If provisioning finished but link registration failed, run `devbox register-t3 <feature>` on the controller. Keep the existing VM. Run `devbox stop <feature>` to snapshot and stop it. Check the result in `devbox list`.
 
 For a controller with a separate GitHub identity, set `DEVBOX_GH_TOKEN_FILE` to the private file containing the credential intended for feature boxes. Both `new` and `golden` use that file. The controller's own `gh` login handles repository enrollment. A missing or empty configured file stops creation before a VM is allocated.
 
