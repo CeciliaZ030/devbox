@@ -1,3 +1,4 @@
+import { resolveBox } from "./box";
 import { enrollNamed } from "./commands/personal";
 import { boot } from "./commands/boot";
 import { bootstrap } from "./commands/bootstrap";
@@ -8,7 +9,7 @@ import { idle } from "./commands/idle";
 import { join } from "./commands/join";
 import { done, open, resume, stop } from "./commands/lifecycle";
 import { list } from "./commands/list";
-import { create } from "./commands/new";
+import { create, registerConnections } from "./commands/new";
 import { op } from "./commands/op";
 import { prime } from "./commands/prime";
 import { scrub } from "./commands/scrub";
@@ -76,6 +77,11 @@ const COMMANDS: Record<string, Command> = {
   list: () => list(),
   golden,
   new: create,
+  "register-t3": async (cfg, args) => {
+    if (args.length !== 1 || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(args[0] ?? "")) die("usage: devbox register-t3 <feature>");
+    const box = await resolveBox(args[0]!);
+    await registerConnections(cfg, box.name, box.id);
+  },
   stack,
   stop,
   resume,

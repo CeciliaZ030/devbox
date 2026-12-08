@@ -1,0 +1,27 @@
+#!/usr/bin/python3 -I
+"""Read gateway registrations, or mint a short-lived code for a registered VM."""
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+home = Path.home()
+queue = home / ".config/devbox/desktop-pairings"
+entries = {}
+for path in queue.glob("*"):
+    if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", path.name):
+        vm = path.read_text().strip()
+        if re.fullmatch(r"bx_[a-z0-9]+", vm):
+            entries[path.name] = vm
+if sys.argv[1:] == ["list"]:
+    print(json.dumps(entries))
+elif len(sys.argv) == 3 and entries.get(sys.argv[1]) == sys.argv[2]:
+    name, vm = sys.argv[1:]
+    command = ("grep -Fxq DEVBOX_BOX_ID=" + vm + " ~/.config/devbox/env && "
+               "exec ~/.local/bin/t3 auth pairing create --ttl 5m --json")
+    subprocess.run(["ssh", "-oBatchMode=yes", "-oConnectTimeout=5", "-oStrictHostKeyChecking=yes",
+                    "-i", str(home / ".ssh/ascii_box_ed25519"),
+                    "user@" + name + ".ratfish-drum.ts.net", command], check=True)
+else:
+    sys.exit("Unknown desktop pairing registration")

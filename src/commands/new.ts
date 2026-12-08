@@ -147,8 +147,7 @@ export async function create(cfg: Config, args: string[]): Promise<void> {
     die(`${name} has no working idle key; not ready. Run devbox resume ${name} to repair it`);
   }
   await enroll(name, id);
-  if (!(await linkBox(cfg, name))) die(`T3 link failed; ${name} is not ready`);
-  if (!(await pairApp(cfg, name)) && process.platform === "darwin") die(`T3 app pairing could not start; add ${name} under Settings > Connections`);
+  await registerConnections(cfg, name, id);
   // The fleet key is scoped to named boxes, so mint one that covers this box too.
   await refreshFleetAfter(cfg, `creating ${name}`);
 
@@ -159,4 +158,9 @@ export async function create(cfg: Config, args: string[]): Promise<void> {
   say(`    SSH:     ssh user@${tailnetHost(cfg, name)}`);
   say(`    Branch:  ${cfg.branchPrefix}/${feature}`);
   say("    Log:     ~/.devbox-new/setup.log on the box");
+}
+
+export async function registerConnections(cfg: Config, name: string, id: string): Promise<void> {
+  if (!(await linkBox(cfg, name))) die(`T3 link failed; ${name} is not ready`);
+  if (!(await pairApp(cfg, name, id)) && (process.platform === "darwin" || cfg.get("DEVBOX_DESKTOP_QUEUE"))) die(`T3 app pairing could not start; add ${name} under Settings > Connections`);
 }

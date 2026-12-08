@@ -1,7 +1,8 @@
-import { existsSync } from "node:fs";
+import { existsSync, renameSync } from "node:fs";
 import { boat, createBoatKey, boxIdByName, listBoxes } from "./boat";
 import type { Config } from "./core/config";
 import { T3_PORT } from "./core/config";
+import { writePrivate } from "./core/files";
 import { die } from "./core/errors";
 import { log } from "./core/out";
 import { have, now, pause, probe, run, shq, succeeds, type Result, type RunOptions } from "./core/proc";
@@ -142,8 +143,18 @@ async function pairingCode(cfg: Config, name: string): Promise<string | undefine
  * only lets agents here delegate to the box; the app's project picker lists
  * backends the app itself is paired with.
  */
-export async function pairApp(cfg: Config, name: string): Promise<boolean> {
+export async function pairApp(cfg: Config, name: string, id: string): Promise<boolean> {
   if (!(await sshBox(cfg, name, `t3 project add --title ${shq(name)} /home/user/code`, { stdout: "ignore", stderr: "ignore" })).ok) return false;
+  const queue = cfg.get("DEVBOX_DESKTOP_QUEUE");
+  if (queue) {
+    if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(name) || !/^bx_[a-z0-9]+$/.test(id)) die("invalid desktop pairing target");
+    const path = `${queue}/${name}`;
+    const tmp = `${path}.${process.pid}.tmp`;
+    writePrivate(tmp, id);
+    renameSync(tmp, path);
+    log(`T3 desktop: ${name} registered for pairing when the Mac is online`);
+    return true;
+  }
   if (process.platform !== "darwin" || !have("open")) return false;
   const code = await pairingCode(cfg, name);
   if (code === undefined) return false;

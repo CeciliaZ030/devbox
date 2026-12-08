@@ -1,5 +1,5 @@
 import { enroll, revokeLedger } from "./personal";
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { boxInfo, listBoxes, waitHydrated, waitStopped } from "../boat";
 import { boxHasKey, grantBoxKey, resolveBox, revokeBoxKey, sshBox, sshOptions, tailnetHost, tailnetUrl, unlinkBox, waitSsh } from "../box";
 import { removeTailnetDevice, tailnet } from "../tailscale";
@@ -210,6 +210,8 @@ export async function done(cfg: Config, args: string[]): Promise<void> {
 
 async function cleanup(cfg: Config, name: string): Promise<void> {
   const failed: string[] = [];
+  const queue = cfg.get("DEVBOX_DESKTOP_QUEUE");
+  if (queue && /^[a-z0-9][a-z0-9-]{0,39}$/.test(name)) rmSync(`${queue}/${name}`, { force: true });
   // Independent steps: one failure must not prevent the other cleanup attempts.
   for (const [label, work] of [
     ["T3 environment", () => unlinkBox(cfg, name)],
