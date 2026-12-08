@@ -31,7 +31,7 @@ def sync(name, vm):
     output([cli, "environment", "link", "--from", "-", "--access", "full-access"],
            input=url + " " + code() + "\n")
     link = "t3code://pair?" + urlencode({"pairingUrl": url + "/pair#token=" + code()})
-    subprocess.run(["/usr/bin/open", "-a", "T3 Code (Beta)", link], check=True)
+    subprocess.run(["/usr/bin/open", "-g", "-a", "T3 Code (Beta)", link], check=True)
     for _ in range(15):
         connected = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-c", "T3 Code",
                                     "-iTCP@" + name + ".ratfish-drum.ts.net:3773", "-sTCP:ESTABLISHED"],
