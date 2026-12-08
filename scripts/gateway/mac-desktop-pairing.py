@@ -44,7 +44,7 @@ def sync(name, vm):
     raise RuntimeError("Desktop connection still pending")
 
 if __name__ == "__main__":
-    if subprocess.run(["/usr/bin/pgrep", "-x", "T3 Code (Beta)"], stdout=subprocess.DEVNULL).returncode:
+    if subprocess.run(["/usr/bin/pgrep", "-fx", r"/Applications/T3 Code \(Beta\)\.app/Contents/MacOS/T3 Code \(Beta\)"], stdout=subprocess.DEVNULL).returncode:
         sys.exit(0)
     state.mkdir(parents=True, mode=0o700, exist_ok=True)
     for name, vm in json.loads(output([*gateway, "list"])).items():
