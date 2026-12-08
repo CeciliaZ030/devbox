@@ -9,6 +9,12 @@ A devbox is a boat.dev VM with both Aomi repos checked out, ready in T3, and the
 
 `devbox` is the only tool for this. Do not reach for raw `boat new`, `boat delete` or `boat extend` on a box: they skip the steps below that keep keys, T3 links and git work straight. Read-only `boat` commands (`boat list --all`, `boat billing`) are fine.
 
+## When T3 Desktop says a box is reconnecting
+
+1. Run `devbox list` for the named box. If stopped, run `devbox resume <feature>` once. If already starting, follow the existing resume through snapshot restoration and startup.
+2. On a running box, check the T3 service locally and test its tailnet hostname from the Mac. If the local service answers but the Mac times out, inspect Tailscale routing and the active macOS proxy exceptions.
+3. Verify T3 Desktop itself has reconnected. On the Mac, `resume` checks for an established socket owned by T3 Code. A successful SSH session or HTTP probe alone leaves the desktop connection unverified. From a sibling, report desktop status as unverified unless you can check the Mac.
+
 ## Where you are
 
 Check first, because the commands differ.
@@ -36,7 +42,7 @@ If the Mac is not linked, use `t3_environment_link` with hint `Cecilia's Mac (Ne
 ```
 devbox new <feature>      # box, code, branches, T3 link, T3 app project; no stack
 devbox stack [<feature>]  # build, start, warm and verify the full stack
-devbox open <feature>     # Mac only; Portal at http://localhost:8078 until Ctrl-C
+devbox open <feature>     # forward the Portal to the calling host until Ctrl-C
 devbox stop <feature>     # snapshot and stop; costs nothing while stopped
 devbox resume <feature>   # about 2 min; restarts the stack only if it was started
 devbox done <feature>     # pushes work, then deletes the box
@@ -51,7 +57,7 @@ devbox list               # every box: state, hours, cost
 
 **Working on it.** In T3, pick the project named `<feature>`. Over SSH: `ssh -i ~/.ssh/ascii_box_ed25519 user@<feature>.ratfish-drum.ts.net`. Code is in `~/code/product-mono` and `~/code/aomi`. Use the `aomi-workflow` skill for the stack itself.
 
-**The Portal.** Every box serves it on its own `http://localhost:8078`. It exists only after `devbox stack`. `devbox open <feature>` forwards it to the Mac, one box at a time. Privy, Para and Better Auth all accept that one address, so no box needs its own registration. Do not switch a box to a tailnet URL to work around a sign-in problem; that address is not registered anywhere.
+**The Portal.** Every box serves it on its own `http://localhost:8078`. It exists only after `devbox stack`. `devbox open <feature>` forwards it to the calling host. Run it on the Mac for a Mac browser, or on a sibling for clients on that sibling. Privy, Para and Better Auth all accept that one address, so no box needs its own registration. Do not switch a box to a tailnet URL to work around a sign-in problem; that address is not registered anywhere.
 
 ## Sync local changes into an ongoing box
 
@@ -117,7 +123,7 @@ Boxes named `devbox-2`, `devbox-4`, `golden-build` and `archive-…` predate thi
 
 ## When something is off
 
-- **T3 says a box is "reconnecting".** The box most likely stopped itself. Check `devbox list`; if it is stopped, `devbox resume <feature>`.
+- For a reconnecting desktop, follow the recovery steps at the top of this guide.
 - **`new` or `join` fails with "joined the tailnet as `<name>`-1".** An old machine still holds the name in Tailscale. Remove it in the admin console, or pick another name.
 - **`stack` fails.** The box is still usable in T3. Read the error, fix the cause, and run `devbox stack` again; `resume` leaves the stack alone until one run succeeds.
 - **`new` fails partway.** The box stays up for inspection. Read `~/.devbox-new/setup.log` on it, then `devbox done <feature>` once you have what you need, and say so.
