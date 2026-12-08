@@ -19,14 +19,27 @@ until [ -f "$HOME/.devbox-new/hydrated" ]; do
 done
 devbox join
 devbox idle --install
+# No stack has been started. Keep stop safe even if repository setup fails.
+mkdir -p "$HOME/.config/devbox"
+touch "$HOME/.config/devbox/stack-off"
 unset GITHUB_TOKEN
 export GH_CONFIG_DIR="$HOME/.config/gh-devbox"
+# Tailnet DNS can take a few seconds to converge immediately after join.
+fetch_origin() {
+  local repo=$1 delay
+  shift
+  for delay in 2 4 8 16; do
+    git -C "$repo" fetch -q origin "$@" && return 0
+    sleep "$delay"
+  done
+  git -C "$repo" fetch -q origin "$@"
+}
 # The golden image's devbox checkout was cloned through a lent token: its URL
 # names a user with no password and it has no remote refs, so handoff would
 # count every commit as unpushed and devbox done would refuse to delete.
 if [ -d "$HOME/code/devbox/.git" ]; then
   git -C "$HOME/code/devbox" remote set-url origin https://github.com/CeciliaZ030/devbox
-  git -C "$HOME/code/devbox" fetch -q origin || true
+  fetch_origin "$HOME/code/devbox" || true
 fi
 # Resolve paths on the box, not on the Mac or VM that created it.
 [ ! -f "$HOME/.config/devbox/env" ] || . "$HOME/.config/devbox/env"
@@ -35,13 +48,9 @@ box_backend="${DEVBOX_PRODUCT_MONO_DIR:-$box_code_dir/product-mono}"
 box_frontend="${DEVBOX_FRONTEND_DIR:-$box_code_dir/aomi}"
 set -a; . "${DEVBOX_OP_TOKEN_FILE:-$HOME/.config/devbox/op.env}"; set +a
 for repo in "$box_backend" "$box_frontend"; do
-  git -C "$repo" fetch -q origin main
+  fetch_origin "$repo" main
   git -C "$repo" checkout -q -B "@@BRANCH@@" origin/main
 done
 cd "$box_backend"
 python3 "$box_backend/.agents/skills/aomi-workflow/scripts/install"
-# The full stack is a separate step: devbox stack. Until it runs, resume and
-# stop leave the stack alone.
-mkdir -p "$HOME/.config/devbox"
-touch "$HOME/.config/devbox/stack-off"
 echo "=== new setup done $(date -u +%FT%TZ)"
