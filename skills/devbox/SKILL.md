@@ -31,6 +31,8 @@ The original box named `devbox` is retired. Every command refuses it as a target
 
 If the Mac is not linked, use `t3_environment_link` with hint `Cecilia's Mac (Neo)` to present the connection card. If it is offline, tell Cecilia to wake it and make T3 reachable. Resume after the connection is available. Do not silently switch controllers or install management credentials on A.
 
+For a controller with a separate GitHub identity, set `DEVBOX_GH_TOKEN_FILE` to the private file containing the credential intended for feature boxes. Both `new` and `golden` use that file. The controller's own `gh` login handles repository enrollment. A missing or empty configured file stops creation before a VM is allocated.
+
 ## Lifecycle
 
 ```

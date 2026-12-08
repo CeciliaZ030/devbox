@@ -15,8 +15,15 @@ import { opWithToken } from "./op";
 import { subscriptionCache } from "./auth";
 import { devicesFor, tailnet } from "../tailscale";
 
-/** A gh token for this host: the devbox login first, then gh's default login. */
+/** Credential installed on feature boxes and temporarily used by golden builds. */
 export async function ghToken(cfg: Config): Promise<string> {
+  const file = cfg.get("DEVBOX_GH_TOKEN_FILE");
+  if (file) {
+    if (!hasContent(file)) die("DEVBOX_GH_TOKEN_FILE must point to a nonempty feature-box GitHub credential");
+    const token = readFileSync(file, "utf8").trim();
+    if (!token || /\s/.test(token)) die("invalid feature-box GitHub credential file");
+    return token;
+  }
   const own = await probe(["gh", "auth", "token"], { env: { GITHUB_TOKEN: undefined, GH_CONFIG_DIR: cfg.ghConfigDir } });
   if (own.ok && own.stdout !== "") return own.stdout;
   const fallback = await capture(["gh", "auth", "token"]);
