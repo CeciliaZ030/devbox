@@ -86,3 +86,10 @@ export function readEnvFile(path: string, lookup: Lookup): Record<string, string
   if (!existsSync(path)) return {};
   return parseEnv(readFileSync(path, "utf8"), lookup, path).values;
 }
+
+/** Settings text with `name` set to `value` once, every other line kept and any earlier `name` lines dropped. */
+export function withSetting(text: string, name: string, value: string): string {
+  const assigns = new RegExp(`^\\s*#?\\s*(export\\s+)?${name}=`);
+  const kept = text.split("\n").filter((line) => line.trim() !== "" && !assigns.test(line));
+  return `${[...kept, `${name}=${value}`].join("\n")}\n`;
+}

@@ -1,9 +1,9 @@
 import { existsSync } from "node:fs";
-import { boat, boxIdByName, listBoxes } from "./boat";
+import { boat, boatError, boxIdByName, listBoxes } from "./boat";
 import type { Config } from "./core/config";
 import { T3_PORT } from "./core/config";
 import { die } from "./core/errors";
-import { log } from "./core/out";
+import { log, warn } from "./core/out";
 import { have, now, pause, probe, run, shq, succeeds, type Result, type RunOptions } from "./core/proc";
 
 // A box is a boat sandbox named after the feature it was made for and
@@ -40,13 +40,14 @@ export function boxUrl(cfg: Config, name: string): string {
   die(`DEVBOX_EXPOSE must be local or tailscale, not '${cfg.expose}'`);
 }
 
-/** ssh options for a tailnet connection to a box. */
+/**
+ * ssh options for a tailnet connection. ssh tries each key: the host's own
+ * key, which boxes it created trust, then the mesh key, which every box
+ * trusts from tailnet addresses and the controller's gate accepts.
+ */
 export function sshOptions(cfg: Config): string[] {
-  const options = ["-o", "ConnectTimeout=15", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new"];
-  if (existsSync(cfg.sshKey)) options.push("-i", cfg.sshKey);
-  // A feature box has no controller key; it reaches other boxes with the mesh key.
-  else if (existsSync(`${cfg.home}/.ssh/devbox_mesh_ed25519`)) options.push("-i", `${cfg.home}/.ssh/devbox_mesh_ed25519`);
-  return options;
+  const keys = [cfg.sshKey, `${cfg.home}/.ssh/devbox_mesh_ed25519`].filter((key) => existsSync(key));
+  return ["-o", "ConnectTimeout=15", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", ...keys.flatMap((key) => ["-i", key])];
 }
 
 /** Run a command on a box through the tailnet, in a login shell. */
@@ -64,13 +65,15 @@ export async function waitSsh(cfg: Config, name: string, budget = 600): Promise<
 
 const BOX_PATH = 'export PATH="$HOME/.ascii/bin:$PATH"; ';
 
-const keyName = (name: string): string => `devbox-${name}`;
+export const keyName = (name: string): string => `devbox-${name}`;
 
 /**
  * Boxes are created with no Boat login, so the idle timer could not extend
  * its own box. This makes a key that can read and update that one box and
- * nothing else, and signs the box's boat CLI in with it. The secret travels
- * on stdin over SSH, never on argv. False when the box ends up without a key.
+ * nothing else, and signs the box's boat CLI in with it. It never expires,
+ * which Boat allows only when the controller's own key never expires. The
+ * secret travels on stdin over SSH, never on argv. False when the box ends
+ * up without a key.
  */
 export async function grantBoxKey(cfg: Config, box: Box): Promise<boolean> {
   const reply = await boat([
@@ -78,7 +81,10 @@ export async function grantBoxKey(cfg: Config, box: Box): Promise<boolean> {
     "--sandbox", box.id, "--actions", "sandbox.read,sandbox.update", "--ttl", "never",
   ]);
   const secret = reply.data?.secret;
-  if (!reply.ok || typeof secret !== "string" || secret === "") return false;
+  if (!reply.ok || typeof secret !== "string" || secret === "") {
+    warn(`boat would not make a key for ${box.name}: ${boatError(reply)}`);
+    return false;
+  }
   const install =
     `${BOX_PATH}boat --no-update login --key-stdin >/dev/null && mkdir -p "$HOME/.config/devbox" && ` +
     `{ grep -v '^DEVBOX_BOX_ID=' "$HOME/.config/devbox/env" 2>/dev/null; echo 'DEVBOX_BOX_ID=${box.id}'; } ` +
@@ -105,8 +111,9 @@ export function boxHasKey(cfg: Config, box: Box): Promise<boolean> {
 }
 
 /**
- * Pair this host's T3 with the box, so threads here can delegate work
- * there. The pairing code moves over SSH and is used at once.
+ * Link the controller's T3 (the gateway that ChatGPT and Claude reach) with
+ * the box, so threads there can run work here. The pairing code moves over
+ * SSH and is used at once.
  */
 export async function linkBox(cfg: Config, name: string): Promise<boolean> {
   if (!have("t3")) return false;
@@ -132,25 +139,9 @@ export function pairingCodeFrom(json: string): string | undefined {
 }
 
 /** A one-time T3 pairing code minted on the box, or undefined. */
-async function pairingCode(cfg: Config, name: string): Promise<string | undefined> {
-  return pairingCodeFrom((await sshBox(cfg, name, "t3 auth pairing create --ttl 5m --json", { stdout: "pipe", stderr: "ignore" })).stdout);
-}
-
-/**
- * Make the box show up in the T3 desktop app on this Mac: give it a project
- * named after the feature, then hand the app a pairing link. Linking alone
- * only lets agents here delegate to the box; the app's project picker lists
- * backends the app itself is paired with.
- */
-export async function pairApp(cfg: Config, name: string): Promise<boolean> {
-  if (!(await sshBox(cfg, name, `t3 project add --title ${shq(name)} /home/user/code`, { stdout: "ignore", stderr: "ignore" })).ok) return false;
-  if (process.platform !== "darwin" || !have("open")) return false;
-  const code = await pairingCode(cfg, name);
-  if (code === undefined) return false;
-  const pairingUrl = `http://${tailnetHost(cfg, name)}:${T3_PORT}/pair#token=${code}`;
-  const opened = await succeeds(["open", `t3code://pair?pairingUrl=${encodeURIComponent(pairingUrl)}`]);
-  if (opened) log(`T3 app: pairing requested for ${name}; complete the pairing in the app`);
-  return opened;
+export async function pairingCode(cfg: Config, name: string): Promise<string | undefined> {
+  const command = "t3 auth pairing create --ttl 5m --json";
+  return pairingCodeFrom((await sshBox(cfg, name, command, { stdout: "pipe", stderr: "ignore", timeoutMs: 30_000 })).stdout);
 }
 
 /** Unlink every T3 environment on this host that points at the box. */

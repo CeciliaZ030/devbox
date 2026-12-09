@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { linkFresh, meshCandidates, withMeshLine } from "../../src/commands/mesh";
-import { claudeTokenLine, withClaudeToken } from "../../src/commands/auth";
+import { claudeToken } from "../../src/commands/auth";
+import { withSetting } from "../../src/core/envfile";
 
 const PUB = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixtureFixtureFixtureFixtureFixtureFixture";
 
@@ -49,11 +50,11 @@ describe("mesh link renewal", () => {
 
 describe("claude setup-token", () => {
   test("accepts setup-tokens only", () => {
-    expect(claudeTokenLine(" sk-ant-oat01-abc_DEF-123\n")).toBe("CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-abc_DEF-123");
-    for (const bad of ["sk-ant-api03-key", "sk-ant-oat01-a b", "sk-ant-oat01-$(x)"]) expect(() => claudeTokenLine(bad)).toThrow();
+    expect(claudeToken(" sk-ant-oat01-abc_DEF-123\n")).toBe("sk-ant-oat01-abc_DEF-123");
+    for (const bad of ["sk-ant-api03-key", "sk-ant-oat01-a b", "sk-ant-oat01-$(x)"]) expect(() => claudeToken(bad)).toThrow();
   });
   test("replaces the old token, commented or exported, and keeps other settings", () => {
     const current = "FOO=1\n# CLAUDE_CODE_OAUTH_TOKEN=old\nexport CLAUDE_CODE_OAUTH_TOKEN=older\n";
-    expect(withClaudeToken(current, "CLAUDE_CODE_OAUTH_TOKEN=new")).toBe("FOO=1\nCLAUDE_CODE_OAUTH_TOKEN=new\n");
+    expect(withSetting(current, "CLAUDE_CODE_OAUTH_TOKEN", "new")).toBe("FOO=1\nCLAUDE_CODE_OAUTH_TOKEN=new\n");
   });
 });

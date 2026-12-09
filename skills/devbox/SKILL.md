@@ -9,32 +9,22 @@ A devbox is a boat.dev VM with both Aomi repos checked out, ready in T3, and the
 
 `devbox` is the only tool for this. Do not reach for raw `boat new`, `boat delete` or `boat extend` on a box: they skip the steps below that keep keys, T3 links and git work straight. Read-only `boat` commands (`boat list --all`, `boat billing`) are fine.
 
-## Where you are
+## The controller
 
-Check first, because the commands differ.
+The always-on `t3-gateway` VM is the controller. It holds the credentials that make and delete boxes, and it is the only host that runs `new`, `done`, `down` and `golden`. Run those commands anywhere: on the Mac or a feature box, `devbox` forwards them over SSH to the controller's `devbox gate` and prints its output. Nothing about a box depends on the Mac.
 
-| You are on | How to tell | What you may run |
-|---|---|---|
-| The Mac (Neo) | `uname` prints `Darwin` | Everything. This is the normal place to create and delete boxes. |
-| A feature box | `~/.devbox-new/name` exists and holds the box name | Run `stack`, `handoff`, `doctor`, `warm` locally. Run `list`, `stop`, `resume` and `open` on sibling boxes directly (fleet key, below). Route `new`, `done` and `golden` to the Mac using the workflow below; devbox refuses them on a box. |
+- **Where commands run.** `new`, `done`, `down`, `golden`: always on the controller. `list`, `stop`, `resume`, `enroll`: on a feature box with its fleet key, otherwise on the controller. `open`: on the Mac. `stack`, `handoff`, `auth`: on the box itself.
+- **The gate** allows only those verbs on a feature name. It refuses `devbox`, `t3-gateway`, `china-vpn` and `golden-build`. A box may `done` another box; the handoff check still runs, and `--force` never passes the gate.
+- **Reconcile.** Every five minutes the controller re-grants missing or expiring box keys, gives each box the fleet key, renews its T3 link to each box and drops links to boxes deleted elsewhere. A box made or repaired anywhere is whole within five minutes; `devbox reconcile` on the controller does it at once.
+- **Desktop.** Run `devbox desktop --install` once on each Mac. While T3 Code (Beta) is open, it asks the controller every minute for pairing codes for boxes that Mac is not paired with, and opens them in T3 Code. A new box appears on the desktop within a minute, wherever it was made. Its log is `~/Library/Logs/devbox-desktop.log`.
+- **Skills and env** come from GitHub and 1Password, never from the Mac. If a box lacks a skill or a key, fix its source (the skill's repo, or a `Routine` vault item), not the box.
 
-The original box named `devbox` is retired. Every command refuses it as a target. Never stop, delete or rename it unless Cecilia says so in this conversation.
-
-## Request another box from this thread
-
-`$devbox` works from a feature-box thread too. The agent routes the request through T3; a bare `devbox new` in the feature box's shell still runs locally and cannot provision another box.
-
-1. Identify the current host and feature name. On the Mac, run the lifecycle command directly. On a feature box, use the connected **T3 Mac** tools to read the Mac environment identity. If those tools are unavailable, use `t3_environment_links` and select Cecilia's Mac (Neo) by its returned identity, retaining its `environmentId`. Do not assume that the Mac linking A also gives A a link back to the Mac.
-2. Use that controller's `orchestrator_capabilities`, then `delegate_task` with `mode: "wait"`, `isolation: "shared"`, and the verified Mac `environmentId` in `target`. Keep the current provider/model and permissions; if unavailable, report the constraint. This skill explicitly authorizes one controller delegate for the requested lifecycle action. Keep this conversation on A; provisioning B does not move this thread or start a development thread on B.
-3. Give the delegate the exact requested feature name and action, current box A's name, and any user constraints. For creation: read the controller's devbox skill, run `devbox list`, create B with `devbox new B` if absent, resume it if stopped, or return the existing running box. For other actions, run only the requested lifecycle command on the named target. Do not stop or delete A as part of creating B. Keep Boat, 1Password and Tailscale management credentials on the controller.
-4. Ask the delegate to return the command outcome, B's name, SSH address, T3 connection/project details, and any remaining desktop pairing step. Follow the task's returned wait/continuation instructions and report the completed result in this thread. An accepted task or opened pairing URL alone is not completion. After a timeout or uncertain result, recover the existing task before submitting another create request.
-
-If the Mac is not linked, use `t3_environment_link` with hint `Cecilia's Mac (Neo)` to present the connection card. If it is offline, tell Cecilia to wake it and make T3 reachable. Resume after the connection is available. Do not silently switch controllers or install management credentials on A.
+For a controller with a separate GitHub identity, set `DEVBOX_GH_TOKEN_FILE` to the private file holding the credential meant for feature boxes. Both `new` and `golden` use it, and a missing or empty file stops creation before a VM is allocated.
 
 ## Lifecycle
 
 ```
-devbox new <feature>      # box, code, branches, T3 link, T3 app project; no stack
+devbox new <feature>      # box, code, branches, T3 link and project; no stack
 devbox stack [<feature>]  # build, start, warm and verify the full stack
 devbox open <feature>     # Mac only; Portal at http://localhost:8078 until Ctrl-C
 devbox stop <feature>     # snapshot and stop; costs nothing while stopped
@@ -53,16 +43,6 @@ devbox list               # every box: state, hours, cost
 
 **The Portal.** Every box serves it on its own `http://localhost:8078`. It exists only after `devbox stack`. `devbox open <feature>` forwards it to the Mac, one box at a time. Privy, Para and Better Auth all accept that one address, so no box needs its own registration. Do not switch a box to a tailnet URL to work around a sign-in problem; that address is not registered anywhere.
 
-## Sync local changes into an ongoing box
-
-`devbox sync <feature>` pushes the current machine's visible skills and development env files to a running feature box. Use `--skill aomi-workflow` for one installed skill, `--skill-path <directory>` for a locally edited checkout skill, `--skills` for skills only, `--env` for env only, or `--dry-run` to preview. Repeated `--skill`/`--skill-path` flags select multiple skills. Sync does not restart the stack or T3.
-
-Default sync and `--env` also copy the variable-to-1Password reference map at `~/.config/1password-terminal/api-keys.env` when it exists. The box resolves individual keys with its own 1Password access. Sync reads the current map each time you run it.
-
-Run directly on the Mac or a box with SSH access to the destination. When working in A without SSH access to B, route one controller delegate using the connection workflow above and ask it to run `devbox sync B --from A` with the requested scope. This reads A's actual files through the controller; do not sync the Mac's copies in their place. No controller credentials should be installed on A. This skill authorizes that controller delegate for sync and its verification against existing boxes.
-
-Sync follows source skill symlinks and installs snapshots into all three agent directories. For duplicate names Codex takes precedence, then Claude, then `.agents`. `aomi-workflow` runs its installer so `aomi-dev` also updates. Env sync includes only conventional development files in the two repos and Portal, not box configuration or login credentials. Existing values are copied verbatim. Check paths when crossing Mac/Linux. Backups and received skill snapshots are kept in the printed `~/.local/state/devbox-sync/` directory; do not delete a snapshot while skill links point to it. Other skills and source-absent env files are preserved. Report the sync scope, target, checks and any required service restart; remove temporary test skills after verification.
-
 ## Idle stop
 
 A box stops by itself two hours after its last use. A timer on the box checks every five minutes for a connected T3 client, a recent agent turn or an open SSH session, and pushes the stop time out while any is present. So:
@@ -73,13 +53,13 @@ A box stops by itself two hours after its last use. A timer on the box checks ev
 
 ## Closing a box
 
-`devbox done <feature>` is the only way to delete one. It runs `devbox handoff` on the box and refuses if anything is unpushed, then deletes the VM and removes its Tailscale registration, local T3 environment link and Boat key. Add `--yes` to skip typing the name. Use `--force` only for a box that is stopped and whose work you have confirmed is already on GitHub.
+`devbox done <feature>` is the only way to delete one. It runs `devbox handoff` on the box and refuses if anything is unpushed, then deletes the VM and removes its Tailscale registration, the controller's T3 link and the Boat key. Add `--yes` to skip typing the name. Use `--force` only for a box that is stopped and whose work you have confirmed is already on GitHub.
 
 If `done` refuses, read its `REPORT` lines. Each names a checkout it would not push. Fix that checkout (commit on a `cecilia/*` branch, or discard what is disposable), then run `done` again. Never delete the box another way to get past a refusal.
 
-`down` is an alias for `done`. Cleanup removes the exact Tailscale device, Boat key and local T3 environment link. If a step fails, rerun `devbox down <feature> --yes` by name, even when the VM is already gone. The controller needs `op://Employee/Tailscale API/credential` (or `DEVBOX_TS_API_TOKEN_REF` / `DEVBOX_TS_API_TOKEN_FILE`); this management token never goes into boxes.
+`down` is an alias for `done`. If a step fails, rerun `devbox down <feature> --yes` by name, even when the VM is already gone. The controller needs `op://Employee/Tailscale API/credential` (or `DEVBOX_TS_API_TOKEN_REF` / `DEVBOX_TS_API_TOKEN_FILE`); this management token never goes into boxes.
 
-The installed T3 desktop version has no unpair CLI. Remove the box’s desktop backend under Settings → Connections; report this remaining step explicitly. A local environment unlink does not remove a desktop connection.
+T3 desktop has no unpair command. Remove the box's desktop connection under Settings → Connections and report this remaining step explicitly.
 
 New boxes use Claude and ChatGPT subscriptions, with no API-key fallback. The controller supplies its Codex `auth.json` and the Claude setup-token stored at `op://Employee/Claude Code subscription/credential`. `devbox auth` checks credentials and reloads T3, refusing while work is active. Stop and delete also refuse active T3 runs. Local DB data survives stop/resume, but deletion discards DB data and non-Git files.
 
@@ -94,11 +74,11 @@ Every feature box can SSH to every other one, and each pair is linked both ways 
 
 ### Waking and stopping siblings
 
-Every feature box holds the fleet Boat key from `op://Routine/devbox fleet boat key`. It covers `sandbox.read`, `sandbox.resume`, `sandbox.stop`, `exec` and `ssh` on every feature box (not `t3-gateway`, `china-vpn` or `golden-build`), and never create, delete, keys or billing. So on any box, `devbox list`, `devbox resume <sibling>`, `devbox stop <sibling>` and `devbox open <sibling>` work without the Mac. A box keeps its own Boat key for its idle timer; the fleet key lives in a separate boat config under `~/.config/devbox/fleet`, used only by those commands.
+Every feature box holds the fleet Boat key as `DEVBOX_FLEET_KEY` in `~/.config/devbox/env`; the controller delivers it. It covers `sandbox.read`, `sandbox.resume`, `sandbox.stop`, `exec` and `ssh` on the Boat environment `devbox` (every feature box), and never create, delete, keys or billing. So on any box, `devbox list`, `devbox resume <sibling>`, `devbox stop <sibling>` and `devbox open <sibling>` run directly. A box keeps its own Boat key for its idle timer; the fleet key is used only by those commands, through a separate boat config under `~/.config/devbox/fleet`.
 
-The key is scoped to named boxes, so the Mac mints a fresh one after every `devbox new` and `devbox done` (or by hand with `devbox fleet --mint`), stores it in 1Password and revokes the old one. Boxes re-read it from 1Password before each sibling command; `devbox fleet` on a box installs it now. A resume started from a sibling cannot repair a missing idle key or ledger enrollment; it says so, and `devbox resume <box>` on the Mac fixes both.
+The fleet key does not expire. `devbox fleet --mint` on the controller replaces it and revokes the old one; reconcile then hands the new one to every box.
 
-T3 links need MagicDNS (`<box>.ratfish-drum.ts.net`); T3 refuses plain http to a bare IP. Keep `accept-dns` on. The old `accept-dns=false` workaround for github.com is no longer needed, and it breaks the links. The mesh key is created once per fleet (`devbox mesh --create-key` and `devbox fleet --mint` use your own 1Password sign-in, since the service account cannot write to Routine). Do that from the Mac.
+T3 links need MagicDNS (`<box>.ratfish-drum.ts.net`); T3 refuses plain http to a bare IP. Keep `accept-dns` on. The old `accept-dns=false` workaround for github.com is no longer needed, and it breaks the links. The mesh key is created once per fleet with `devbox mesh --create-key`, which needs a 1Password sign-in that can write to Routine.
 
 ## Bookkeeping
 
@@ -107,7 +87,7 @@ Boat is the ledger. Do not keep a list of boxes in a file, a note or a repo; it 
 - **What exists:** `devbox list` shows every box with state, hours and cost this month. `boat list --all` is the raw version; plain `boat list` hides stopped boxes.
 - **What it costs:** a `large` box is about 0.072 USD an hour while on and nothing while stopped. The plan covers about 278 large-box hours a month. `boat billing` and `boat usage` show the balance.
 - **Whose box:** the name is the feature, and the branch `cecilia/claude/<feature>` on GitHub holds its work. That is the whole record.
-- **Keys:** each box has one Boat key named `devbox-<feature>`, limited to that box. `boat api-key list` should show one per live box and none for deleted ones. A leftover `devbox-<name>` key with no box is safe to revoke.
+- **Keys:** each box has one Boat key named `devbox-<feature>`, limited to that box and never expiring. `boat api-key list` should show one per live box and none for deleted ones. A leftover `devbox-<name>` key with no box is safe to revoke.
 
 When asked for a status, report from `devbox list` run just now, not from memory or an earlier message.
 
@@ -122,7 +102,9 @@ Boxes named `devbox-2`, `devbox-4`, `golden-build` and `archive-…` predate thi
 - **`stack` fails.** The box is still usable in T3. Read the error, fix the cause, and run `devbox stack` again; `resume` leaves the stack alone until one run succeeds.
 - **`new` fails partway.** The box stays up for inspection. Read `~/.devbox-new/setup.log` on it, then `devbox done <feature>` once you have what you need, and say so.
 - **Port 8078 is busy on the Mac.** Another `devbox open` is running. Only one box's Portal can be open at a time; stop the other with Ctrl-C.
-- **A box has no Boat key** (`new` fails readiness). Its idle timer cannot extend it, so it stops two hours after each start even while in use. `devbox resume <feature>` grants the key again.
+- **A box has no Boat key** (`new` fails readiness). Its idle timer cannot extend it, so it stops two hours after each start even while in use. Reconcile grants it again within five minutes.
+- **"cannot reach the devbox controller".** `t3-gateway` is stopped or off the tailnet. Check `boat list --all`; resume it with `boat resume t3-gateway` (the one raw `boat` write allowed here).
+- **A box never shows up on the desktop.** Check `~/Library/Logs/devbox-desktop.log` on the Mac and that T3 Code (Beta) is open. `devbox desktop --install` reinstalls the agent.
 
 ## What not to do
 
