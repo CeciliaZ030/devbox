@@ -92,7 +92,7 @@ const COMMANDS: Record<string, Command> = {
   idle,
   join: (cfg) => join(cfg),
   scrub: (cfg) => scrub(cfg),
-  boot: (_cfg, args) => boot(args),
+  boot: (cfg, args) => boot(args, cfg.tsDomain),
 };
 
 /** Run one devbox command and return the status to exit with. */

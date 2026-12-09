@@ -78,7 +78,7 @@ Every feature box holds the fleet Boat key as `DEVBOX_FLEET_KEY` in `~/.config/d
 
 The fleet key does not expire. `devbox fleet --mint` on the controller replaces it and revokes the old one; reconcile then hands the new one to every box.
 
-T3 links need MagicDNS (`<box>.ratfish-drum.ts.net`); T3 refuses plain http to a bare IP. Keep `accept-dns` on. The old `accept-dns=false` workaround for github.com is no longer needed, and it breaks the links. The mesh key is created once per fleet with `devbox mesh --create-key`, which needs a 1Password sign-in that can write to Routine.
+T3 links need MagicDNS names (`<box>.ratfish-drum.ts.net`); T3 refuses plain http to a bare IP. MagicDNS sometimes refuses public names, so boxes run Tailscale with `accept-dns=false` and send only `ratfish-drum.ts.net` names to it (`devbox boot` sets this up on every start, and tailscaled reapplies it). If a box cannot resolve github.com or a peer, run `sudo /usr/local/lib/devbox/tailnet-dns` on it. The mesh key is created once per fleet with `devbox mesh --create-key`, which needs a 1Password sign-in that can write to Routine.
 
 ## Bookkeeping
 
