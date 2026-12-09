@@ -2,7 +2,7 @@
 
 devbox makes and runs Cecilia's on-demand boat.dev development boxes: one box per feature, made from a `golden` snapshot, joined to the tailnet and to T3, deleted when the work is pushed. aomi-dev runs the stacks; its stack shapes are in product-mono `.agents/skills/aomi-workflow/references/runtime.md`.
 
-- **Using it:** [`skills/devbox/SKILL.md`](skills/devbox/SKILL.md) is the user and agent guide (the controller, lifecycle, naming, idle stop, closing, the mesh and fleet keys, troubleshooting). `join` installs it on every box, and the Mac links it from this checkout.
+- **Using it:** [`skills/devbox/SKILL.md`](skills/devbox/SKILL.md) is the user and agent guide (the controller, lifecycle, naming, idle stop, closing, the mesh and fleet keys, troubleshooting). agent-skills' `skills-sync` installs it from GitHub on every host.
 - **Commands:** `devbox help`, and `devbox <command> --help` for each one's options and settings.
 
 This file covers what a maintainer needs on top of that.
