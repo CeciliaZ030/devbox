@@ -65,6 +65,8 @@ New boxes use Claude and ChatGPT subscriptions, with no API-key fallback. The co
 
 To switch a running box to another Claude subscription, make a token with `claude setup-token` and install it with `devbox auth --claude-token -` on the box (pipe the token into stdin). Never copy `~/.claude/.credentials.json` between hosts: its refresh token rotates, so the copies log each other out. Put the token in the 1Password item above as well, so new boxes get it.
 
+Gemini in T3 (the Antigravity provider) uses one Google login, kept at `op://Routine/Antigravity/credential`. Joining a box installs it once into T3's Antigravity profile, and T3 refreshes it there afterwards. To change the account, sign in from T3 settings on any box, then replace the 1Password field with that box's `~/.t3/userdata/providers/antigravity/<sha256 of "antigravity">/antigravity-acp/antigravity-oauth-token`.
+
 ## Boxes talking to each other
 
 Every feature box can SSH to every other one, and each pair is linked both ways in T3, so an agent on one box can delegate to another. `devbox join` (on `new`) and `devbox resume` run `devbox mesh` on the box. It does two things:

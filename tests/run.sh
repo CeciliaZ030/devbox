@@ -954,6 +954,7 @@ cat >"$TMP/join/bin/op" <<'EOF'
 printf 'op: %s\n' "$*" >>"$JOIN_AUTH_LOG"
 [ "${FAIL_AGENT_KEY:-0}" = 0 ] || exit 17
 [ "$OP_SERVICE_ACCOUNT_TOKEN" = fixture-op ] || exit 18
+if [ "$*" = 'read op://Routine/Antigravity/credential' ]; then printf '{"fixture":"gemini"}\n'; exit 0; fi
 [ "$*" = 'read op://Routine/OpenAI/credential' ] || exit 19
 printf 'sk-fixture-agent-key\n'
 EOF
@@ -1064,6 +1065,10 @@ else fail "interactive shell hook loads the Claude subscription"; fi
 expect "Codex subscription status is checked" '^codex: login status$' "$JOIN_AUTH_LOG"
 expect_not "agent key is absent from setup output" 'sk-fixture-agent-key' "$TMP/join-first.out"
 expect_not "agent key is absent from command arguments" 'sk-fixture-agent-key' "$JOIN_AUTH_LOG"
+gemini="$TMP/join/home/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/antigravity-oauth-token"
+if [ "$(cat "$gemini" 2>/dev/null)" = '{"fixture":"gemini"}' ] && [ "$(stat -c '%a' "$gemini")" = 600 ]; then
+  pass "join installs the Gemini login from Routine, private"
+else fail "join installs the Gemini login from Routine, private"; fi
 if [ "$(stat -c '%a' "$TMP/join/home/.codex")" = 700 ] && [ "$(stat -c '%a' "$TMP/join/home/.codex/auth.json")" = 600 ]; then
   pass "Codex auth directory and file are private"
 else fail "Codex auth directory and file are private"; fi
