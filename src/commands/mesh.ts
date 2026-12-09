@@ -100,7 +100,8 @@ export async function trustMeshOn(cfg: Config, id: string): Promise<void> {
   if (!(await boat(["exec", id, "--", "sh", "-c", script])).ok) warn(`could not add the mesh key on ${id} through Boat; SSH to it may fail`);
 }
 
-async function t3Environments(): Promise<unknown> {
+/** This host's T3 environment links, or an empty list. */
+export async function t3Environments(): Promise<unknown> {
   const listed = await probe(["t3", "environment", "list", "--json"]);
   try { return listed.ok ? JSON.parse(listed.stdout) : []; } catch { return []; }
 }

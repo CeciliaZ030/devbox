@@ -1,38 +1,42 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { boat, createBoatKey, listBoxes, type Sandbox } from "../boat";
+import { boat, boatError, listBoxes, type Sandbox } from "../boat";
+import { sshBox } from "../box";
 import type { Config } from "../core/config";
+import { withSetting } from "../core/envfile";
 import { die } from "../core/errors";
-import { withTempDir, writePrivate } from "../core/files";
+import { readText, writePrivate } from "../core/files";
 import { prependPath } from "../core/host";
 import { log, say, warn } from "../core/out";
 import { run, which } from "../core/proc";
-import { opAsUser, opWithToken } from "./op";
 
 // The fleet key lets any feature box read, resume, stop, exec into and SSH
 // into every other feature box. It cannot create or delete a box, mint keys
-// or touch billing; those stay with the Mac. The Mac mints it, scoped to the
-// current feature boxes, and stores it in 1Password; each box reads it from
-// there. A box keeps its own key (lifetime extension) in boat's default
-// config, and the fleet key in a separate one, so neither replaces the other.
+// or touch billing; those stay with the controller. The controller mints it
+// once. It never expires and covers the Boat environment every new box is
+// created in, plus the boxes made before that, so it never needs re-minting.
+// Each box keeps it as DEVBOX_FLEET_KEY in its settings file and signs a
+// separate boat config in with it, so its own key (lifetime extension) stays.
 
 const FLEET_KEY_NAME = "devbox-fleet";
+/** The Boat environment feature boxes are created in. It holds nothing; it only groups them. */
+export const BOAT_ENVIRONMENT = "devbox";
 export const FLEET_ACTIONS = ["sandbox.read", "sandbox.resume", "sandbox.stop", "exec", "ssh"];
-/** Commands a feature box may run against its siblings with the fleet key. */
+/** Commands a feature box runs against its siblings itself, with the fleet key. */
 export const FLEET_COMMANDS = new Set(["list", "stop", "resume", "open", "enroll"]);
-/** Commands that need the Mac's admin credentials. */
+/** Commands only the controller runs; every other host sends them to it. */
 export const CONTROLLER_COMMANDS = new Set(["new", "done", "down", "golden"]);
 
 const fleetDir = (cfg: Config): string => `${cfg.home}/.config/devbox/fleet`;
 const fleetBin = (cfg: Config): string => `${fleetDir(cfg)}/bin`;
-const fleetKeyRef = (cfg: Config): string =>
-  cfg.get("DEVBOX_FLEET_KEY_REF") ?? `op://${cfg.opVault}/devbox fleet boat key/credential`;
-const fleetItem = (cfg: Config): string => cfg.get("DEVBOX_FLEET_KEY_ITEM") ?? "devbox fleet boat key";
 
-/** A feature box: made by devbox new, so it carries its name. The Mac and the original devbox never do. */
+/** A feature box: made by devbox new, so it carries its name. */
 export const isFeatureBox = (cfg: Config): boolean =>
   process.platform === "linux" && existsSync(`${cfg.home}/.devbox-new/name`);
+
+/** The always-on gateway VM, the one host that creates, deletes and repairs boxes. */
+export const isController = (cfg: Config): boolean => cfg.get("DEVBOX_ROLE") === "controller";
 
 /** Boxes the fleet key covers: every feature box, not the snapshot builder, the appliances (VPN, T3 relay) or the original devbox. */
 export function fleetMembers(cfg: Config, boxes: Sandbox[]): Sandbox[] {
@@ -41,10 +45,10 @@ export function fleetMembers(cfg: Config, boxes: Sandbox[]): Sandbox[] {
     && !box.name.startsWith(`${cfg.golden}-`) && !box.name.startsWith("archive-"));
 }
 
-/** The boat arguments that mint a fleet key for `members`. */
-export function mintArgs(members: Sandbox[], ttl = "365d"): string[] {
-  return ["api-key", "create", FLEET_KEY_NAME, "--ttl", ttl, "--actions", FLEET_ACTIONS.join(","),
-    ...members.flatMap((box) => ["--sandbox", box.id])];
+/** The boat arguments that mint the fleet key: the environment for new boxes, `members` for older ones. */
+export function mintArgs(environment: string, members: Sandbox[]): string[] {
+  return ["api-key", "create", FLEET_KEY_NAME, "--ttl", "never", "--actions", FLEET_ACTIONS.join(","),
+    "--env", environment, ...members.flatMap((box) => ["--sandbox", box.id])];
 }
 
 /** A shell shim that runs boat with the fleet key's config instead of the box's own. */
@@ -54,15 +58,11 @@ export function shim(boatPath: string, dir: string): string {
 
 const digest = (text: string): string => createHash("sha256").update(text).digest("hex");
 
-/**
- * On a feature box: read the fleet key from 1Password and sign the fleet
- * config in with it, when it changed. False when there is no key yet.
- */
+/** On a feature box: sign the fleet config in with the key from settings, when it changed. False when there is none. */
 export async function installFleetKey(cfg: Config, quiet = false): Promise<boolean> {
-  const read = await opWithToken(cfg, ["read", fleetKeyRef(cfg)], { stdout: "pipe", stderr: "pipe" });
-  const key = read.ok ? read.stdout.trim() : "";
+  const key = cfg.get("DEVBOX_FLEET_KEY") ?? "";
   if (key === "") {
-    if (!quiet) warn(`no fleet key at ${fleetKeyRef(cfg)}; run devbox fleet --mint on the Mac`);
+    if (!quiet) warn("no fleet key on this box yet; the controller adds it within five minutes");
     return false;
   }
   const dir = fleetDir(cfg);
@@ -83,66 +83,59 @@ export async function installFleetKey(cfg: Config, quiet = false): Promise<boole
   return true;
 }
 
-/**
- * Before a sibling command on a feature box: refresh the fleet key and make
- * `boat` in this process mean the fleet one. Dies with a clear next step
- * when the box has no key.
- */
+/** Before a sibling command on a feature box: make `boat` in this process mean the fleet one. */
 export async function useFleet(cfg: Config): Promise<void> {
-  if (!(await installFleetKey(cfg, true)) && !existsSync(join(fleetDir(cfg), "key.sha256"))) {
-    die(`this box has no fleet key yet; run devbox fleet --mint on the Mac, then devbox fleet here`);
-  }
+  if (!(await installFleetKey(cfg, true))) die("this box has no fleet key yet; the controller adds it within five minutes");
   prependPath(fleetBin(cfg));
 }
 
+/** From the controller: put the fleet key in a box's settings file. The key travels on stdin. */
+export async function deliverFleetKey(cfg: Config, name: string, key: string): Promise<boolean> {
+  const script = 'IFS= read -r k; f="$HOME/.config/devbox/env"; mkdir -p "${f%/*}"; ' +
+    `{ grep -v '^DEVBOX_FLEET_KEY=' "$f" 2>/dev/null; printf 'DEVBOX_FLEET_KEY=%s\\n' "$k"; } >"$f.tmp" && chmod 600 "$f.tmp" && mv "$f.tmp" "$f"`;
+  return (await sshBox(cfg, name, script, { stdin: `${key}\n`, stdout: "ignore", stderr: "ignore" })).ok;
+}
+
+/** The id of the Boat environment new boxes are created in. */
+async function environmentId(): Promise<string> {
+  const reply = await boat(["env", "list"]);
+  let listed: unknown = reply.data;
+  if (listed === undefined) try { listed = JSON.parse(reply.text); } catch {}
+  const all = Array.isArray(listed) ? listed : Object.values(listed ?? {}).flatMap((value) => (Array.isArray(value) ? value : []));
+  const found = all.find((env) => (env as { name?: unknown })?.name === BOAT_ENVIRONMENT) as { id?: unknown } | undefined;
+  if (typeof found?.id !== "string") die(`no Boat environment '${BOAT_ENVIRONMENT}'; create it once: boat env new ${BOAT_ENVIRONMENT}`);
+  return found.id;
+}
+
 /**
- * On the Mac: mint a fleet key that covers every current feature box,
- * store it in 1Password, then revoke the keys it replaces. Boxes pick the
- * new key up the next time they act on a sibling.
+ * On the controller, once: mint a fleet key that never expires, keep it in
+ * this host's settings, and revoke the keys it replaces. Running boxes get
+ * it from the next reconcile, new boxes when they are created.
  */
 export async function mintFleetKey(cfg: Config): Promise<void> {
-  if (isFeatureBox(cfg)) die("mint the fleet key on the Mac; feature boxes cannot create keys");
-  if (!(await opAsUser(["whoami"], { stdout: "ignore", stderr: "ignore" })).ok) {
-    die("sign in to 1Password first (enable the app's CLI integration, or run: eval $(op signin)); nothing was minted");
-  }
+  if (!isController(cfg)) die("the controller mints the fleet key");
   const boxes = (await listBoxes()) ?? die("boat list failed; run boat login");
-  const members = fleetMembers(cfg, boxes);
-  if (members.length === 0) die("no feature boxes to cover");
   const before = await boat(["api-key", "list"]);
   const old = Array.isArray(before.data?.apiKeys)
     ? (before.data.apiKeys as { id?: unknown; name?: unknown }[]).filter((k) => k?.name === FLEET_KEY_NAME && typeof k.id === "string").map((k) => k.id as string)
     : [];
-  const created = await createBoatKey(mintArgs(members));
+  const members = fleetMembers(cfg, boxes);
+  const created = await boat(mintArgs(await environmentId(), members));
   const secret = created.data?.secret;
-  if (!created.ok || typeof secret !== "string" || secret === "") die(`boat could not mint the fleet key: ${created.text}`);
-  await withTempDir(async (tmp) => {
-    const template = join(tmp, "item.json");
-    writePrivate(template, JSON.stringify({
-      title: fleetItem(cfg), category: "API_CREDENTIAL",
-      fields: [{ id: "credential", label: "credential", type: "CONCEALED", value: secret },
-        { id: "notesPlain", label: "notesPlain", type: "STRING", purpose: "NOTES",
-          value: `Boat key ${FLEET_KEY_NAME}: ${FLEET_ACTIONS.join(", ")} on ${members.map((b) => b.name).join(", ")}. Minted by devbox fleet --mint.` }],
-    }));
-    const exists = await opAsUser(["item", "get", fleetItem(cfg), "--vault", cfg.opVault], { stdout: "ignore", stderr: "ignore" });
-    if (exists.ok && !(await opAsUser(["item", "delete", fleetItem(cfg), "--vault", cfg.opVault], { stdout: "ignore" })).ok) {
-      die(`could not replace ${fleetItem(cfg)} in vault ${cfg.opVault}; the new Boat key is live but not stored`);
-    }
-    const stored = await opAsUser(["item", "create", "--vault", cfg.opVault, "--template", template], { stdout: "ignore" });
-    if (!stored.ok) die(`could not store the fleet key in vault ${cfg.opVault}; it needs write access there`);
-  });
+  if (!created.ok || typeof secret !== "string" || secret === "") die(`boat could not mint the fleet key: ${boatError(created)}`);
+  writePrivate(cfg.configFile, withSetting(readText(cfg.configFile) ?? "", "DEVBOX_FLEET_KEY", secret));
   for (const id of old) {
     if (!(await boat(["api-key", "revoke", id])).ok) warn(`could not revoke the old fleet key ${id}`);
   }
-  log(`fleet key covers ${members.length} boxes: ${members.map((b) => b.name).join(", ")}`);
+  log(`fleet key covers environment ${BOAT_ENVIRONMENT} and ${members.length} older boxes; it never expires`);
 }
 
 export async function fleet(cfg: Config, args: string[]): Promise<void> {
   const option = args[0] ?? "";
   if (option === "-h" || option === "--help") {
     say("usage: devbox fleet [--mint]");
-    say("  (none)   on a box: read the fleet key from 1Password so devbox list|stop|resume|open work on siblings");
-    say("  --mint   on the Mac: mint a key for every current feature box, store it, revoke the old one");
-    say(`settings: DEVBOX_FLEET_KEY_REF (${fleetKeyRef(cfg)})`);
+    say("  (none)   on a box: sign in with the fleet key so devbox list|stop|resume|open work on siblings");
+    say("  --mint   on the controller, once: mint the fleet key (never expires) and keep it in its settings");
     return;
   }
   if (option === "--mint") return mintFleetKey(cfg);

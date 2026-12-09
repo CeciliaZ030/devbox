@@ -18,10 +18,10 @@ describe("fleet key", () => {
       expect(FLEET_ACTIONS).not.toContain(forbidden);
     }
   });
-  test("mint arguments scope the key to each member", () => {
-    expect(mintArgs([box("a"), box("b")])).toEqual([
-      "api-key", "create", "devbox-fleet", "--ttl", "365d", "--actions", FLEET_ACTIONS.join(","),
-      "--sandbox", "bx_a", "--sandbox", "bx_b",
+  test("the key never expires and covers the box environment plus older boxes", () => {
+    expect(mintArgs("env_1", [box("a"), box("b")])).toEqual([
+      "api-key", "create", "devbox-fleet", "--ttl", "never", "--actions", FLEET_ACTIONS.join(","),
+      "--env", "env_1", "--sandbox", "bx_a", "--sandbox", "bx_b",
     ]);
   });
   test("the shim points boat at the fleet config and passes arguments through", () => {

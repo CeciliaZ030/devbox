@@ -52,19 +52,6 @@ export async function boat(args: string[], options: { stdin?: string } = {}): Pr
   return { ok: result.ok, code: result.code, data, text: [result.stdout, result.stderr].filter(Boolean).join("\n") };
 }
 
-/** Boat limits a child key to the remaining lifetime of the signing key. */
-export async function createBoatKey(args: string[]): Promise<BoatReply> {
-  const result = await boat(args);
-  const error = result.data?.error;
-  if (result.ok || typeof error !== "string") return result;
-  const suggested = error.match(/Pass --ttl ([1-9][0-9]*[dhms]) or less/);
-  const ttl = args.indexOf("--ttl");
-  if (!suggested || ttl === -1) return result;
-  const retry = [...args];
-  retry[ttl + 1] = suggested[1]!;
-  return boat(retry);
-}
-
 /** What went wrong, in boat's words. */
 export function boatError(reply: BoatReply): string {
   return text(reply.data?.error) ?? reply.text;

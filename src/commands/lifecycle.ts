@@ -1,17 +1,17 @@
 import { enroll, revokeLedger } from "./personal";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { boxInfo, listBoxes, waitHydrated, waitStopped } from "../boat";
 import { boxHasKey, grantBoxKey, resolveBox, revokeBoxKey, sshBox, sshOptions, tailnetHost, tailnetUrl, unlinkBox, waitSsh } from "../box";
 import { removeTailnetDevice, tailnet } from "../tailscale";
-import { T3_PORT, type Config } from "../core/config";
+import type { Config } from "../core/config";
 import { die, Exit } from "../core/errors";
 import { withTempDir } from "../core/files";
 import { interactive, readLine } from "../core/host";
 import { ask, complain, log, say, warn } from "../core/out";
-import { must, pause, run, succeeds } from "../core/proc";
+import { must, run } from "../core/proc";
 import { selfArtifact } from "../core/self";
 import { STACK_OFF } from "./stack";
-import { isFeatureBox, mintFleetKey } from "./fleet";
+import { isFeatureBox } from "./fleet";
 import { trustMeshOn } from "./mesh";
 
 const wantsHelp = (arg: string | undefined): boolean => arg === undefined || arg === "" || arg === "-h" || arg === "--help";
@@ -48,10 +48,10 @@ export async function resume(cfg: Config, args: string[]): Promise<void> {
   });
   if (!(await sshBox(cfg, box.name, "devbox idle --install", { stdout: "ignore" })).ok) die(`could not install the idle timer on ${box.name}; not ready`);
   // A box made before box keys, or whose key was revoked, cannot extend itself.
-  // Only the Mac can mint a replacement; a sibling resuming it says so instead.
+  // Only the controller can mint a replacement; its reconcile does when a sibling resumed the box.
   const fromSibling = isFeatureBox(cfg);
   if (!(await boxHasKey(cfg, box))) {
-    if (fromSibling) warn(`${box.name} has no working idle key; run devbox resume ${box.name} on the Mac to repair it`);
+    if (fromSibling) warn(`${box.name} has no working idle key; the controller repairs it within five minutes`);
     else {
       await revokeBoxKey(box.name);
       if (!(await grantBoxKey(cfg, box))) die(`${box.name} has no working idle key; not ready`);
@@ -60,25 +60,13 @@ export async function resume(cfg: Config, args: string[]): Promise<void> {
   if (!(await sshBox(cfg, box.name, "devbox auth")).ok) die(`agent authentication failed on ${box.name}; run devbox auth there`);
   if (!(await sshBox(cfg, box.name, "systemctl --user start t3code.service")).ok) die(`could not start T3 on ${box.name}`);
   if (fromSibling) {
-    // Ledger enrollment needs the Mac's GitHub admin token; the box keeps what it had.
-    try { await enroll(box.name, box.id); } catch { warn(`ledger enrollment skipped on ${box.name}; devbox enroll ${box.name} on the Mac repairs it`); }
+    // Ledger enrollment needs the controller's GitHub admin token; the box keeps what it had.
+    try { await enroll(box.name, box.id); } catch { warn(`ledger enrollment skipped on ${box.name}; devbox enroll ${box.name} repairs it`); }
   } else {
     await enroll(box.name, box.id);
   }
   // Re-link with the other boxes; links that expired while it was stopped are renewed.
   if (!(await sshBox(cfg, box.name, "devbox mesh")).ok) warn(`mesh with other boxes incomplete on ${box.name}; run devbox mesh there`);
-  if (process.platform === "darwin") {
-    log(`waiting for T3 desktop to reconnect to ${box.name}`);
-    const host = tailnetHost(cfg, box.name);
-    const socket = ["lsof", "-nP", "-a", "-c", "T3 Code", `-iTCP@${host}:${T3_PORT}`, "-sTCP:ESTABLISHED", "-Fc"];
-    // Check the owning process on the Mac. SSH, curl and the T3 CLI can
-    // all succeed while the desktop is still trying to reconnect.
-    let attempt = 0;
-    while (!(await succeeds(socket))) {
-      if (++attempt >= 30) die(`T3 desktop did not reconnect to ${box.name}. Open T3 Code and check that the Mac proxy bypasses ${host}`);
-      await pause(2);
-    }
-  }
   // A box whose stack was never started comes back without one.
   if (!(await sshBox(cfg, box.name, `[ ! -f "${STACK_OFF}" ]`, { stdout: "ignore", stderr: "ignore" })).ok) {
     log(`${box.name} ready in T3; its stack is not started: devbox stack ${box.name}`);
@@ -159,7 +147,7 @@ export async function done(cfg: Config, args: string[]): Promise<void> {
   if (!/^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$/.test(name) || name.startsWith("bx_")) die("use the feature name to retry cleanup after the box is gone");
   if (!found) {
     if (!yes) die(`box is already absent; rerun down ${name} --yes to remove its external resources`);
-    try { await cleanup(cfg, name); } finally { await refreshFleetAfter(cfg, `cleaning up ${name}`); }
+    await cleanup(cfg, name);
     return;
   }
   const box = found;
@@ -205,13 +193,11 @@ export async function done(cfg: Config, args: string[]): Promise<void> {
   const remaining = await listBoxes();
   if (!remaining || remaining.some((b) => b.id === box.id)) die(`Boat deletion is not confirmed; retry devbox down ${box.name} --yes`);
   log(`${box.name} VM deleted; cleaning external resources`);
-  try { await cleanup(cfg, box.name); } finally { await refreshFleetAfter(cfg, `deleting ${box.name}`); }
+  await cleanup(cfg, box.name);
 }
 
 async function cleanup(cfg: Config, name: string): Promise<void> {
   const failed: string[] = [];
-  const queue = cfg.get("DEVBOX_DESKTOP_QUEUE");
-  if (queue && /^[a-z0-9][a-z0-9-]{0,39}$/.test(name)) rmSync(`${queue}/${name}`, { force: true });
   // Independent steps: one failure must not prevent the other cleanup attempts.
   for (const [label, work] of [
     ["T3 environment", () => unlinkBox(cfg, name)],
@@ -231,11 +217,4 @@ async function cleanup(cfg: Config, name: string): Promise<void> {
   if (failed.length) die(`cleanup incomplete for ${name}:\n${failed.join("\n")}\nRetry: devbox down ${name} --yes`);
   log(`${name}: VM, Boat key, Tailscale device and T3 environment removed`);
   say(`    T3 desktop: remove '${name}' under Settings > Connections. This T3 version has no desktop-unpair CLI.`);
-}
-
-/** Re-mint the fleet key so it matches the boxes that exist now. Never fails the command that called it. */
-export async function refreshFleetAfter(cfg: Config, what: string): Promise<void> {
-  try { await mintFleetKey(cfg); } catch (error) {
-    warn(`fleet key not refreshed after ${what}: ${error instanceof Error ? error.message : String(error)}; run devbox fleet --mint`);
-  }
 }

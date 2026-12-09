@@ -1,18 +1,18 @@
 import { enroll } from "./personal";
-import { refreshFleetAfter } from "./lifecycle";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import setupTemplate from "../assets/new-setup.sh" with { type: "text" };
 import { boat, boatError, boxIdByName, boxInfo, createdId, waitHydrated, waitSetup } from "../boat";
-import { boxUrl, grantBoxKey, linkBox, pairApp, tailnetHost } from "../box";
+import { boxUrl, grantBoxKey, linkBox, sshBox, tailnetHost } from "../box";
 import type { Config } from "../core/config";
 import { die } from "../core/errors";
 import { hasContent, withTempDir, writePrivate } from "../core/files";
-import { log, say } from "../core/out";
-import { capture, have, probe, run } from "../core/proc";
+import { log, say, warn } from "../core/out";
+import { capture, have, probe, run, shq } from "../core/proc";
 import { selfArtifact } from "../core/self";
 import { opWithToken } from "./op";
 import { subscriptionCache } from "./auth";
+import { BOAT_ENVIRONMENT, deliverFleetKey } from "./fleet";
 import { devicesFor, tailnet } from "../tailscale";
 
 /** Credential installed on feature boxes and temporarily used by golden builds. */
@@ -118,7 +118,7 @@ export async function create(cfg: Config, args: string[]): Promise<void> {
 
     log(`creating ${name} from snapshot '${cfg.golden}' (${cfg.boxType}, ttl ${cfg.boxTtl}s)`);
     const created = await boat([
-      "new", "--from", cfg.golden, "--no-env", "--type", cfg.boxType, "--ttl", cfg.boxTtl, "--name", name,
+      "new", "--from", cfg.golden, "--environment", BOAT_ENVIRONMENT, "--no-env", "--type", cfg.boxType, "--ttl", cfg.boxTtl, "--name", name,
       "--file", `.devbox-new/devbox=${tool}`,
       "--file", `.devbox-new/op.env=${join(tmp, "op.env")}`,
       "--file", `.devbox-new/ts-authkey=${join(tmp, "ts-authkey")}`,
@@ -147,20 +147,20 @@ export async function create(cfg: Config, args: string[]): Promise<void> {
     die(`${name} has no working idle key; not ready. Run devbox resume ${name} to repair it`);
   }
   await enroll(name, id);
-  await registerConnections(cfg, name, id);
-  // The fleet key is scoped to named boxes, so mint one that covers this box too.
-  await refreshFleetAfter(cfg, `creating ${name}`);
+  if (!(await linkBox(cfg, name))) die(`T3 link failed; ${name} is not ready`);
+  // The project the T3 desktop app opens on this box.
+  if (!(await sshBox(cfg, name, `t3 project add --title ${shq(name)} /home/user/code`, { stdout: "ignore", stderr: "ignore" })).ok) {
+    die(`could not add the T3 project on ${name}; not ready`);
+  }
+  const fleetKey = cfg.get("DEVBOX_FLEET_KEY");
+  if (fleetKey !== undefined && !(await deliverFleetKey(cfg, name, fleetKey))) warn(`${name} has no fleet key yet; reconcile adds it`);
 
   say();
-  log(`${name} ready in T3; verify the requested desktop pairing`);
+  log(`${name} ready in T3`);
+  say("    Desktop: a Mac with T3 Code open pairs it within a minute");
   say(`    Stack:   not started; run devbox stack ${name} (or devbox stack on the box)`);
   say(cfg.expose === "local" ? `    Portal:  after the stack, devbox open ${name}, then ${portal}` : `    Portal:  after the stack, ${portal}`);
   say(`    SSH:     ssh user@${tailnetHost(cfg, name)}`);
   say(`    Branch:  ${cfg.branchPrefix}/${feature}`);
   say("    Log:     ~/.devbox-new/setup.log on the box");
-}
-
-export async function registerConnections(cfg: Config, name: string, id: string): Promise<void> {
-  if (!(await linkBox(cfg, name))) die(`T3 link failed; ${name} is not ready`);
-  if (!(await pairApp(cfg, name, id)) && (process.platform === "darwin" || cfg.get("DEVBOX_DESKTOP_QUEUE"))) die(`T3 app pairing could not start; add ${name} under Settings > Connections`);
 }

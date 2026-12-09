@@ -240,13 +240,14 @@ case "$cmd" in
     else echo '{"success":true,"exitCode":0}'; fi
     ;;
   stop|resume|snapshot) echo ok ;;
+  env) echo '{"environments":[{"id":"env_base0001","name":"base"},{"id":"env_devbox01","name":"devbox"}]}' ;;
   api-key)
     case " $* " in
       *' create '*)
         if [ "${FAKE_KEY_FAIL:-0}" = 1 ]; then echo '{"error":"key rejected"}'; exit 29; fi
         echo '{"apiKey":{"id":"key_new0001"},"secret":"boat_FAKESECRET0001"}'
         ;;
-      *' list '*) echo '{"apiKeys":[{"id":"key_scratch1","name":"devbox-scratch"},{"id":"key_phone001","name":"devbox-phone"}]}' ;;
+      *' list '*) echo "{\"apiKeys\":[{\"id\":\"key_scratch1\",\"name\":\"devbox-scratch\"${FAKE_KEY_EXPIRES:+,\"expiresAt\":\"$FAKE_KEY_EXPIRES\"}},{\"id\":\"key_phone001\",\"name\":\"devbox-phone\"}]}" ;;
       *) echo '{"ok":true}' ;;
     esac
     ;;
@@ -319,6 +320,11 @@ if [ "${EXEC_REMOTE:-0}" = 1 ]; then
   exit $?
 fi
 case "$*" in
+  *DEVBOX_FLEET_KEY=*t3*auth*session*list*)
+    echo "${FAKE_FLEET_MARK:-nofleet}"
+    echo "${FAKE_SESSIONS:-[]}"
+    ;;
+  *read*-r*k*DEVBOX_FLEET_KEY*) cat >"${SSH_LOG}.fleet" ;;
   *devbox*check-active*) [ "${FAKE_ACTIVE:-0}" = 0 ] || exit 33 ;;
   *pairing*create*) echo '{"id":"x","credential":"PAIRCODE1234"}' ;;
   *boat*--no-update*--json*info*)
@@ -337,11 +343,6 @@ case "$*" in
     ;;
 esac
 exit 0
-EOF
-cat >"$TMP/pool/bin/lsof" <<'EOF'
-#!/usr/bin/env bash
-printf 'lsof %s\n' "$*" >>"$T3_LOG"
-exit "${FAKE_DESKTOP_EXIT:-0}"
 EOF
 cat >"$TMP/pool/bin/t3" <<'EOF'
 #!/usr/bin/env bash
@@ -395,7 +396,7 @@ pool() { # pool <out> <args...>
   shift
   : >"$BOAT_LOG"; : >"$SSH_LOG"; : >"$T3_LOG"
   rm -f "${BOAT_LOG}.hydrated" "${BOAT_LOG}.deleted" "${BOAT_LOG}.ts-deleted" "${BOAT_LOG}.tailscale"
-  HOME="$TMP/pool/home" PATH="$TMP/pool/bin:$PATH" DEVBOX_CONFIG=/nonexistent DEVBOX_OP_TOKEN_FILE="$TMP/pool/home/.config/devbox/op.env" \
+  HOME="$TMP/pool/home" PATH="$TMP/pool/bin:$PATH" DEVBOX_CONFIG=/nonexistent DEVBOX_ROLE="${DEVBOX_ROLE-controller}" DEVBOX_OP_TOKEN_FILE="$TMP/pool/home/.config/devbox/op.env" \
     DEVBOX_POLL_SCALE=0 "$REPO/bin/devbox" "$@" >"$out" 2>&1 || echo "exit $?" >>"$out"
 }
 
@@ -428,12 +429,6 @@ if [ "$(grep -c '^--json --no-update info bx_slot10000$' "$BOAT_LOG")" -ge 2 ]; 
 expect "resume primes before startup then warms and verifies" "devbox.*prime.*vm.*aomi-dev.*up.*vm.*--no-build.*--no-verify.*devbox.*warm.*https://devbox-1.ratfish-drum.ts.net:3443.*aomi-dev.*verify.*vm" "$SSH_LOG"
 expect "resume installs the idle timer" 'devbox.*idle.*--install' "$SSH_LOG"
 expect_not "resume leaves a working box key alone" 'api-key create' "$BOAT_LOG"
-if [ "$(uname)" = Darwin ]; then
-  expect "resume waits for the desktop socket" 'lsof .*T3 Code .*devbox-1.ratfish-drum.ts.net:3773 .*ESTABLISHED' "$T3_LOG"
-  FAKE_DESKTOP_EXIT=1 pool "$TMP/resume-disconnected.out" resume devbox-1
-  expect "resume reports desktop reconnect failure" 'T3 desktop did not reconnect' "$TMP/resume-disconnected.out"
-  expect_not "disconnected resume cannot report ready" 'ready in T3' "$TMP/resume-disconnected.out"
-fi
 FAKE_BOX_SIGNED_OUT=1 pool "$TMP/resume-nokey.out" resume devbox-1
 expect "resume gives a box without a key its own key" '^--json --no-update api-key create devbox-devbox-1 --sandbox bx_slot10000 --actions sandbox.read,sandbox.update --ttl never$' "$BOAT_LOG"
 expect "resume reports the new key" 'devbox-1 can extend its own lifetime' "$TMP/resume-nokey.out"
@@ -450,7 +445,7 @@ TMPDIR="$TMP/private-credential-temps" pool "$TMP/new.out" new para-key
 if [ -d "$TMP/private-credential-temps" ] && [ -z "$(ls -A "$TMP/private-credential-temps")" ]; then pass "successful new removes only its private credential temp"; else fail "successful new removes only its private credential temp"; fi
 expect "name lookup sees stopped boxes explicitly" '^--json --no-update list --all$' "$BOAT_LOG"
 expect "new names the box after the feature" "para-key for 'para-key'" "$TMP/new.out"
-expect "new creates from the golden snapshot with the idle lifetime" "^--json --no-update new --from golden --no-env --type large --ttl 7200 --name para-key " "$BOAT_LOG"
+expect "new creates from the golden snapshot in the devbox environment with the idle lifetime" "^--json --no-update new --from golden --environment devbox --no-env --type large --ttl 7200 --name para-key " "$BOAT_LOG"
 expect "new gives the box a key limited to itself" '^--json --no-update api-key create devbox-para-key --sandbox bx_new00001 --actions sandbox.read,sandbox.update --ttl never$' "$BOAT_LOG"
 expect "the box key reaches the box on stdin" '^boat_FAKESECRET0001$' "${SSH_LOG}.stdin"
 expect "the box learns its own id for the idle timer" "DEVBOX_BOX_ID=bx_new00001" "$SSH_LOG"
@@ -467,7 +462,8 @@ expect_not "no token value on boat argv" "tskey-auth-FAKE1234\|ops_HOSTTOKEN0002
 expect "new waits for setup" "^--json --no-update info bx_new00001" "$BOAT_LOG"
 expect "new reports hydration progress" 'hydration: hydrating (27%)' "$TMP/new.out"
 expect "new releases child only after successful hydration" '^--json --no-update exec bx_new00001 touch /home/user/.devbox-new/hydrated$' "$BOAT_LOG"
-if [ "$(uname)" = Darwin ]; then expect "new pairs the desktop app through the fake open" '^open t3code://pair' "$T3_LOG"; fi
+expect "new adds the box's T3 project" "t3 project add --title para-key /home/user/code" "$SSH_LOG"
+expect_not "new never opens desktop pairing itself" 'open t3code' "$T3_LOG"
 expect "new links the box through T3 LAN listener" "^environment link http://para-key.ratfish-drum.ts.net:3773 --pairing-code PAIRCODE1234 --access full-access" "$T3_LOG"
 expect "new points at devbox open and the fixed local address" "Portal:  after the stack, devbox open para-key, then http://localhost:8078" "$TMP/new.out"
 expect "new says the stack is a separate step" "Stack:   not started; run devbox stack para-key" "$TMP/new.out"
@@ -860,6 +856,58 @@ else pass "golden warm propagates build failure"; fi
 if [ "$(cat "$TMP/build-home/code/product-mono/.env.dev")" = reference-only ]; then pass "failed golden warm restores runtime references"; else fail "failed golden warm restores runtime references"; fi
 
 echo
+echo "controller"
+# Every other host sends lifecycle commands to the controller's gate.
+DEVBOX_ROLE= pool "$TMP/fwd-new.out" new fwd-box
+expect "the Mac sends new to the controller" 'devbox-controller@t3-gateway.ratfish-drum.ts.net new fwd-box$' "$SSH_LOG"
+expect_not "the Mac creates nothing itself" '^--json --no-update new ' "$BOAT_LOG"
+DEVBOX_ROLE= pool "$TMP/fwd-list.out" list
+expect "the Mac sends list to the controller" 'devbox-controller@t3-gateway.ratfish-drum.ts.net list$' "$SSH_LOG"
+expect_not "the Mac lists nothing itself" 'list --all' "$BOAT_LOG"
+DEVBOX_ROLE= pool "$TMP/fwd-done.out" done fwd-box --yes
+expect "the Mac sends done to the controller" 'devbox-controller@t3-gateway.ratfish-drum.ts.net done fwd-box --yes$' "$SSH_LOG"
+SSH_ORIGINAL_COMMAND="done devbox-1 --force" pool "$TMP/gate-force.out" gate
+expect "the gate refuses --force" 'the controller does not run: devbox done devbox-1 --force' "$TMP/gate-force.out"
+expect_not "a refused request touches nothing" 'delete' "$BOAT_LOG"
+SSH_ORIGINAL_COMMAND="stop t3-gateway" pool "$TMP/gate-appliance.out" gate
+expect "the gate never targets the gateway itself" 'the controller does not run' "$TMP/gate-appliance.out"
+SSH_ORIGINAL_COMMAND="list" pool "$TMP/gate-list.out" gate
+expect "the gate runs an allowed command" "^devbox-1 *bx_slot10000 *stopped " "$TMP/gate-list.out"
+DEVBOX_ROLE= SSH_ORIGINAL_COMMAND="list" pool "$TMP/gate-client.out" gate
+expect "only the controller runs the gate" 'devbox gate runs on the controller' "$TMP/gate-client.out"
+
+# Reconcile: fleet key, Boat key renewal, T3 links of deleted boxes.
+rm -rf "$TMP/pool/home/.local/state/devbox"
+mkdir -p "$TMP/pool/home/.local/state/devbox"
+echo '{"desktops":{},"boxes":["devbox","devbox-1","scratch","other"]}' >"$TMP/pool/home/.local/state/devbox/seen.json"
+rm -f "${SSH_LOG}.fleet"
+DEVBOX_FLEET_KEY=boat_FLEETKEY0001 FAKE_SESSIONS='[{"client":{"deviceType":"desktop","ipAddress":"100.93.100.64"},"expiresAt":"2099-01-01T00:00:00Z"}]' \
+  pool "$TMP/reconcile.out" reconcile
+expect "reconcile checks only running feature boxes" 'user@scratch.ratfish-drum.ts.net' "$SSH_LOG"
+expect_not "reconcile leaves stopped boxes alone" 'user@devbox-1\.' "$SSH_LOG"
+expect "reconcile gives a box the fleet key on stdin" '^boat_FLEETKEY0001$' "${SSH_LOG}.fleet"
+expect_not "the fleet key is absent from SSH argv" 'boat_FLEETKEY0001' "$SSH_LOG"
+expect_not "a key that never expires is left alone" 'api-key create' "$BOAT_LOG"
+expect "reconcile drops the T3 link of a box deleted elsewhere" '^environment unlink env_other001$' "$T3_LOG"
+expect_not "reconcile keeps links to boxes that exist" 'unlink env_scratch1' "$T3_LOG"
+expect "reconcile records desktop sessions" '"scratch":\[{"ip":"100.93.100.64"' "$TMP/pool/home/.local/state/devbox/seen.json"
+FAKE_FLEET_MARK=fleet FAKE_KEY_EXPIRES=2026-12-20T00:00:00Z FAKE_SESSIONS='[{"client":{"deviceType":"desktop","ipAddress":"100.93.100.64"},"expiresAt":"2099-01-01T00:00:00Z"}]' \
+  pool "$TMP/reconcile-renew.out" reconcile
+expect "reconcile renews a box key that expires soon" '^--json --no-update api-key create devbox-scratch --sandbox bx_other0000 --actions sandbox.read,sandbox.update --ttl never$' "$BOAT_LOG"
+expect "reconcile revokes the key it replaced" '^--json --no-update api-key revoke key_scratch1$' "$BOAT_LOG"
+DEVBOX_ROLE= pool "$TMP/reconcile-client.out" reconcile
+expect "reconcile runs only on the controller" 'devbox reconcile runs on the controller' "$TMP/reconcile-client.out"
+
+# Desktop pairing: the box's own sessions decide; one offer per ten minutes.
+SSH_CONNECTION="100.93.100.64 50000 100.120.180.1 22" pool "$TMP/desktop-paired.out" desktop
+expect "a Mac with a live session on every box gets no links" '^\[\]$' "$TMP/desktop-paired.out"
+SSH_CONNECTION="100.5.5.5 50000 100.120.180.1 22" pool "$TMP/desktop-new.out" desktop
+expect "another Mac gets a pairing link for the box" '"name":"scratch","pairingUrl":"http://scratch.ratfish-drum.ts.net:3773/pair#token=PAIRCODE1234"' "$TMP/desktop-new.out"
+SSH_CONNECTION="100.5.5.5 50000 100.120.180.1 22" pool "$TMP/desktop-again.out" desktop
+expect "the same link is not offered again at once" '^\[\]$' "$TMP/desktop-again.out"
+SSH_CONNECTION="203.0.113.9 50000 100.120.180.1 22" pool "$TMP/desktop-public.out" desktop
+expect "pairing is offered to tailnet clients only" 'tailnet clients only' "$TMP/desktop-public.out"
+
 echo "golden credential scan"
 # Run the actual golden doctor against a cloned source tree. Stubs only
 # isolate host services; the recursive credential scan is the production one.
@@ -1016,10 +1064,10 @@ seed_join
 : >"$JOIN_SYSTEM_LOG"
 join_box join >"$TMP/join-again.out" 2>&1 || fail "repeat join succeeds"
 # The mesh SSH key is read at every join; no agent credential is.
-grep -v '^op: read op://Routine/devbox \(mesh ssh key\|fleet boat key\)/' "$JOIN_AUTH_LOG" >"$TMP/join-again-agent.log" || true
+grep -v '^op: read op://Routine/devbox mesh ssh key/' "$JOIN_AUTH_LOG" >"$TMP/join-again-agent.log" || true
 expect_not "repeat join preserves existing Codex auth" 'login --with-api-key\|^op:' "$TMP/join-again-agent.log"
 expect "join reads the mesh SSH key" '^op: read op://Routine/devbox mesh ssh key/' "$JOIN_AUTH_LOG"
-expect "join reads the fleet key" '^op: read op://Routine/devbox fleet boat key/' "$JOIN_AUTH_LOG"
+expect_not "join no longer reads a fleet key from 1Password" 'fleet boat key' "$JOIN_AUTH_LOG"
 expect_not "repeat join preserves SSH identity for resume" 'ssh-keygen\|rm -rf.*ssh-host-keys' "$JOIN_SYSTEM_LOG"
 rm "$TMP/join/home/.codex/auth.json"
 seed_join

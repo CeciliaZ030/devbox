@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# Make the t3-gateway VM the devbox controller, from GitHub.
+#
+#   sudo bash install [--ref <branch>] [--client-key <file.pub>]...   once, and after changing a client key
+#   bash install --update                                             as devbox-controller; its timer runs it
+#
+# Root sets up the account, the sudo rule, the T3 wrappers, the gate and the
+# timers. Everything after that runs as devbox-controller: the update timer
+# builds each new commit of the chosen branch and switches to it, so root
+# never runs code from the checkout.
+set -euo pipefail
+svc=devbox-controller
+home=/var/lib/$svc
+opt=/opt/devbox-controller
+path=$opt/bin:/usr/local/bin:/usr/bin:/bin
+repo=$home/devbox
+settings=$home/.config/devbox
+
+update() { # as devbox-controller: build the chosen branch's head and switch to it
+  cd "$home"
+  export HOME="$home" PATH="$path"
+  local ref sha bun
+  for bun in "$(command -v bun)" "$home/.bun/bin/bun" /usr/local/bin/bun /home/user/.bun/bin/bun ""; do [ -x "$bun" ] && break; done
+  [ -n "$bun" ] || { echo "devbox controller needs Bun (https://bun.sh)" >&2; exit 1; }
+  ref=$(cat "$settings/controller-ref" 2>/dev/null || echo main)
+  [ -d "$repo/.git" ] || git clone -q https://github.com/CeciliaZ030/devbox "$repo"
+  git -C "$repo" fetch -q origin "$ref"
+  git -C "$repo" checkout -q --detach FETCH_HEAD
+  sha=$(git -C "$repo" rev-parse --short=12 HEAD)
+  if [ ! -x "$home/releases/$sha/devbox" ]; then
+    (cd "$repo" && "$bun" run build >/dev/null)
+    install -D -m 0755 "$repo/dist/devbox" "$home/releases/$sha/devbox"
+  fi
+  [ "$(readlink "$home/current" 2>/dev/null)" = "releases/$sha" ] && return
+  ln -sfn "releases/$sha" "$home/current.new" && mv -T "$home/current.new" "$home/current"
+  echo "devbox controller now runs $ref at $sha"
+  # Keep the running release and the newest other one.
+  ls -1t "$home/releases" | { grep -vx "$sha" || true; } | tail -n +2 | sed "s|^|$home/releases/|" | xargs -r rm -rf
+}
+
+if [ "${1:-}" = --update ]; then update; exit; fi
+[ "$(id -u)" = 0 ] || { echo "run as root (or pass --update as $svc)" >&2; exit 1; }
+src=$(cd "$(dirname "$0")" && pwd)
+ref="" clients=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    --ref) ref=$2; shift ;;
+    --client-key) clients+=("$2"); shift ;;
+    *) echo "unknown option: $1" >&2; exit 1 ;;
+  esac
+  shift
+done
+
+# The account. Its gate is an SSH forced command, which runs through the login shell.
+id "$svc" >/dev/null 2>&1 || useradd --system --home-dir "$home" --create-home --shell /bin/bash "$svc"
+usermod -s /bin/bash "$svc"
+as() { runuser -u "$svc" -- env HOME="$home" PATH="$path" "$@"; }
+as mkdir -p "$settings" "$home/.ssh" "$home/releases"
+chmod 700 "$home/.ssh" "$settings"
+if [ -n "$ref" ]; then
+  [[ $ref =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "bad --ref: $ref" >&2; exit 1; }
+  echo "$ref" | as sh -c "cat >'$settings/controller-ref'"
+fi
+
+# Root-owned wrappers: T3 links run as the gateway's T3 service account, through an allowlist.
+install -d -m 0755 "$opt/bin"
+install -m 0755 "$src/t3" "$src/t3-environments" "$opt/bin/"
+rm -f "$opt/bin/desktop-pairing" # replaced by devbox desktop
+ln -sfn "$home/current/devbox" "$opt/bin/devbox"
+echo "$svc ALL=(t3-gateway-svc) NOPASSWD: $opt/bin/t3-environments" >/etc/sudoers.d/$svc.new
+chmod 0440 /etc/sudoers.d/$svc.new && visudo -cqf /etc/sudoers.d/$svc.new && mv /etc/sudoers.d/$svc.new /etc/sudoers.d/$svc
+
+# Settings: this host is the controller.
+as touch "$settings/env"
+as sed -i '/^DEVBOX_ROLE=/d; /^DEVBOX_DESKTOP_QUEUE=/d' "$settings/env"
+as sh -c "echo DEVBOX_ROLE=controller >>'$settings/env'"
+
+# The mesh key: every box trusts it, so the controller reaches boxes it did not create.
+as bash -c 'set -a; . "$HOME/.config/devbox/op.env"; set +a
+  op read "op://Routine/devbox mesh ssh key/private key?ssh-format=openssh" >"$HOME/.ssh/devbox_mesh_ed25519.new"
+  chmod 600 "$HOME/.ssh/devbox_mesh_ed25519.new" && mv "$HOME/.ssh/devbox_mesh_ed25519.new" "$HOME/.ssh/devbox_mesh_ed25519"
+  ssh-keygen -y -f "$HOME/.ssh/devbox_mesh_ed25519" >"$HOME/.ssh/devbox_mesh_ed25519.pub"'
+
+# The gate: boxes (mesh key) and named clients (the Mac) may ask for lifecycle commands, from the tailnet only.
+for key in "${clients[@]}"; do head -1 "$key" | as sh -c "cat >>'$settings/gate-clients.pub'"; done
+as touch "$settings/gate-clients.pub"
+as sort -u -o "$settings/gate-clients.pub" "$settings/gate-clients.pub"
+gate="restrict,from=\"100.64.0.0/10,fd7a:115c:a1e0::/48\",command=\"env PATH=$path $opt/bin/devbox gate\""
+as cat "$home/.ssh/devbox_mesh_ed25519.pub" "$settings/gate-clients.pub" | awk -v gate="$gate" 'NF >= 2 { print gate, $1, $2 }' |
+  as sh -c "cat >'$home/.ssh/authorized_keys.new' && chmod 600 '$home/.ssh/authorized_keys.new' && mv '$home/.ssh/authorized_keys.new' '$home/.ssh/authorized_keys'"
+
+# The first release, then the timers.
+as bash "$src/install" --update
+unit() { printf '%s\n' "$2" >"/etc/systemd/system/$1"; }
+unit devbox-reconcile.service "[Unit]
+Description=devbox: keep every running feature box keyed, linked and paired
+[Service]
+Type=oneshot
+User=$svc
+Environment=HOME=$home PATH=$path
+ExecStart=$opt/bin/devbox reconcile
+TimeoutStartSec=20min"
+unit devbox-reconcile.timer "[Unit]
+Description=devbox: reconcile every five minutes
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+[Install]
+WantedBy=timers.target"
+unit devbox-update.service "[Unit]
+Description=devbox: build and switch to the newest controller release
+[Service]
+Type=oneshot
+User=$svc
+ExecStart=/bin/bash $repo/scripts/gateway/install --update
+TimeoutStartSec=10min"
+unit devbox-update.timer "[Unit]
+Description=devbox: check for a new controller release every fifteen minutes
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+[Install]
+WantedBy=timers.target"
+systemctl daemon-reload
+systemctl enable --quiet --now devbox-reconcile.timer devbox-update.timer
+echo "devbox controller ready: $(readlink "$home/current"), gate keys: $(wc -l <"$home/.ssh/authorized_keys")"
