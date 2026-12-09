@@ -1050,6 +1050,14 @@ assert remove_cache < remove_keys < generate < restart < persist < enroll
 assert pathlib.Path(home, ".local/state/devbox/ssh-host-keys/ssh_host_ed25519_key").read_text() == "new child identity\n"
 PY
 then pass "join replaces inherited identity before restarting SSH and persisting keys"; else fail "join replaces inherited identity before restarting SSH and persisting keys"; fi
+if python3 - "$JOIN_SYSTEM_LOG" <<'PY'
+import pathlib, sys
+lines = pathlib.Path(sys.argv[1]).read_text().splitlines()
+up = next(i for i, line in enumerate(lines) if line.startswith("tailscale up "))
+assert lines[up].endswith("--accept-dns=false")
+assert lines.index("/usr/local/lib/devbox/tailnet-dns") > up
+PY
+then pass "join keeps Tailscale off the resolver and routes only tailnet names to it"; else fail "join keeps Tailscale off the resolver and routes only tailnet names to it"; fi
 if HOME="$TMP/join/home" bash -c '. "$HOME/.bashrc"; test "$CLAUDE_CODE_OAUTH_TOKEN" = sk-ant-oat-fixture'; then
   pass "interactive shell hook loads the Claude subscription"
 else fail "interactive shell hook loads the Claude subscription"; fi

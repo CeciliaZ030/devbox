@@ -6,6 +6,7 @@ import { hasContent, isDir, isFile, readText, writePrivate } from "../core/files
 import { prependPath, userName } from "../core/host";
 import { log, warn } from "../core/out";
 import { bash, must, run, succeeds } from "../core/proc";
+import { TAILNET_DNS } from "./boot";
 import { tailscaleName } from "./warm";
 
 import { authenticate } from "./auth";
@@ -87,8 +88,10 @@ export async function join(cfg: Config): Promise<void> {
 
     log(`join: Tailscale as ${name}`);
     await must(["sudo", "systemctl", "start", "tailscaled"]);
-    await must(["sudo", "tailscale", "up", "--auth-key", `file:${dir}/ts-authkey`, `--hostname=${name}`, `--operator=${user}`, "--accept-dns"]);
+    await must(["sudo", "tailscale", "up", "--auth-key", `file:${dir}/ts-authkey`, `--hostname=${name}`, `--operator=${user}`, "--accept-dns=false"]);
     await must(["sudo", "tailscale", "set", `--hostname=${name}`, `--operator=${user}`]);
+    // Tailnet names through MagicDNS, public names through the host resolver (devbox boot installs it).
+    if (!(await succeeds(["sudo", TAILNET_DNS]))) warn("could not route tailnet names to MagicDNS; peer links may fail");
     // Tailscale appends -1 when an old machine still holds the name, and every
     // devbox command reaches the box as <name>.<tailnet>. Fail here, clearly.
     const dns = await tailscaleName();

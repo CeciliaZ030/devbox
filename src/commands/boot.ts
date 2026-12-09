@@ -1,5 +1,6 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { die } from "../core/errors";
+import { readText } from "../core/files";
 import { capture, must, probe, shq, succeeds } from "../core/proc";
 
 const hostKeys = (dir: string, suffix: string): string[] => {
@@ -23,11 +24,52 @@ const isCharDevice = (path: string): boolean => {
 /** Whether this host has kernel networking for Tailscale. */
 export const hasTun = (): boolean => isCharDevice("/dev/net/tun");
 
+/** Routes tailnet names to MagicDNS; devbox-tailnet-dns.service runs it after every tailscaled start. */
+export const TAILNET_DNS = "/usr/local/lib/devbox/tailnet-dns";
+const TAILNET_DNS_UNIT = "/etc/systemd/system/devbox-tailnet-dns.service";
+
+/**
+ * MagicDNS answers tailnet names but has no upstream for public ones, so it
+ * refuses github.com at random. Tailscale leaves the resolver alone
+ * (accept-dns=false), and only names under the tailnet domain go to
+ * 100.100.100.100. tailscaled resets its interface's DNS while it connects,
+ * so the route goes on after it is up, and again whenever it restarts.
+ */
+async function splitTailnetDns(domain: string): Promise<void> {
+  const script = `#!/bin/sh
+for _ in $(seq 120); do tailscale status >/dev/null 2>&1 && break; sleep 1; done
+sleep 2
+resolvectl dns tailscale0 100.100.100.100 fd7a:115c:a1e0::53
+resolvectl domain tailscale0 ${domain}
+resolvectl default-route tailscale0 false
+`;
+  const unit = `[Unit]
+Description=devbox: route tailnet names to MagicDNS
+After=tailscaled.service
+PartOf=tailscaled.service
+[Service]
+Type=oneshot
+ExecStart=${TAILNET_DNS}
+[Install]
+WantedBy=tailscaled.service
+`;
+  mkdirSync("/usr/local/lib/devbox", { recursive: true });
+  writeFileSync(TAILNET_DNS, script, { mode: 0o755 });
+  if (readText(TAILNET_DNS_UNIT) !== unit) {
+    writeFileSync(TAILNET_DNS_UNIT, unit);
+    await succeeds(["systemctl", "daemon-reload"]);
+    await succeeds(["systemctl", "enable", "--quiet", "devbox-tailnet-dns.service"]);
+  }
+  await succeeds(["tailscale", "set", "--accept-dns=false"]);
+  // Before join's `tailscale up` there is nothing to route; join runs it then.
+  if (await succeeds(["tailscale", "status"])) await succeeds([TAILNET_DNS]);
+}
+
 /**
  * Runs as root from devbox-boot.service at every start and resume, and
  * restores what boat snapshots drop.
  */
-export async function boot(args: string[]): Promise<void> {
+export async function boot(args: string[], tailnetDomain: string): Promise<void> {
   const user = args[0] || die("usage: devbox boot <user>");
   const home = (await capture(["getent", "passwd", user])).stdout.split(":")[5] ?? "";
   if (home === "") die(`no home directory for ${user}`);
@@ -71,4 +113,5 @@ export async function boot(args: string[]): Promise<void> {
   if (hasTun() && (await probe(["ufw", "status"])).stdout.includes("Status: active")) {
     await must(["ufw", "allow", "in", "on", "tailscale0"], { stdout: "ignore" });
   }
+  if (hasTun()) await splitTailnetDns(tailnetDomain);
 }
