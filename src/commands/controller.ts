@@ -234,6 +234,6 @@ export async function desktop(cfg: Config, args: string[]): Promise<void> {
   if (!asked.ok) die(`the controller did not answer: ${asked.stderr.split("\n")[0] || `exit ${asked.code}`}`);
   for (const { name, pairingUrl } of JSON.parse(asked.stdout) as { name: string; pairingUrl: string }[]) {
     if (!FEATURE.test(name) || !pairingUrl.startsWith(`http://${name}.${cfg.tsDomain}:${T3_PORT}/pair#token=`)) continue;
-    if ((await run(["open", "-g", `t3code://pair?pairingUrl=${encodeURIComponent(pairingUrl)}`])).ok) log(`T3 desktop: pairing ${name}`);
+    if ((await run(["open", "-g", "-a", "T3 Code (Beta)", `t3code://pair?pairingUrl=${encodeURIComponent(pairingUrl)}`])).ok) log(`T3 desktop: pairing ${name}`);
   }
 }
