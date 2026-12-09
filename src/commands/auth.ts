@@ -1,11 +1,14 @@
+import { createHash } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { dirname } from "node:path";
 import type { Config } from "../core/config";
 import { die } from "../core/errors";
 import { readText, writePrivate } from "../core/files";
 import { readEnvFile, withSetting } from "../core/envfile";
 import { have, must, probe, succeeds } from "../core/proc";
-import { log, say } from "../core/out";
+import { log, say, warn } from "../core/out";
 import { checkActive } from "./active";
+import { opWithToken } from "./op";
 
 const agentEnvFile = (cfg: Config): string => `${cfg.home}/.config/devbox/agents.env`;
 
@@ -42,6 +45,20 @@ export async function checkAgents(cfg: Config): Promise<void> {
   if (!result.ok || !loggedIn) die("Claude needs subscription authentication; run claude auth login or install a claude setup-token token, then devbox auth");
 }
 
+/** T3 keeps one Antigravity (Gemini) profile per provider instance, named by the instance ID's sha256. */
+export const geminiLogin = (cfg: Config): string =>
+  `${cfg.t3Home}/userdata/providers/antigravity/${createHash("sha256").update("antigravity").digest("hex")}/antigravity-acp/antigravity-oauth-token`;
+
+/** Gemini in T3 signs in with the Google login kept in Routine, once, so no box signs in by hand. */
+async function installGemini(cfg: Config): Promise<void> {
+  if (existsSync(geminiLogin(cfg))) return; // T3 refreshes it in place
+  if (!have("op") || !existsSync(cfg.opTokenFile)) return warn("no 1Password service account here; T3 offers no Gemini until you sign in to it");
+  const login = await opWithToken(cfg, ["read", "op://Routine/Antigravity/credential"], { stdout: "pipe", stderr: "ignore" });
+  if (!login.ok || login.stdout === "") return warn("no Gemini login at op://Routine/Antigravity/credential; T3 offers no Gemini on this box");
+  mkdirSync(dirname(geminiLogin(cfg)), { recursive: true, mode: 0o700 });
+  writePrivate(geminiLogin(cfg), login.stdout);
+}
+
 /** Install supplied subscription credentials once; resume preserves refreshed credentials. */
 export async function authenticate(cfg: Config): Promise<void> {
   for (const cli of ["claude", "codex"]) if (!have(cli)) die(`${cli} is not installed on this box`);
@@ -69,6 +86,7 @@ export async function authenticate(cfg: Config): Promise<void> {
     appendFileSync(bashrc, '\n# devbox subscription login\n' +
       '[ ! -r "$HOME/.config/devbox/agents.env" ] || { . "$HOME/.config/devbox/agents.env"; export CLAUDE_CODE_OAUTH_TOKEN; }\n');
   }
+  await installGemini(cfg);
   log("Claude and Codex subscription credentials available");
 }
 
