@@ -9,6 +9,7 @@ import { have, must, probe, succeeds } from "../core/proc";
 import { log, say, warn } from "../core/out";
 import { checkActive } from "./active";
 import { opWithToken } from "./op";
+import { editT3Settings } from "../core/t3settings";
 
 const agentEnvFile = (cfg: Config): string => `${cfg.home}/.config/devbox/agents.env`;
 
@@ -51,6 +52,12 @@ export const geminiLogin = (cfg: Config): string =>
 
 /** Gemini in T3 signs in with the Google login kept in Routine, once, so no box signs in by hand. */
 async function installGemini(cfg: Config): Promise<void> {
+  // T3 leaves Antigravity off until its settings turn the instance on.
+  editT3Settings(cfg, (settings) => {
+    const instances = (settings.providerInstances ?? {}) as Record<string, Record<string, unknown>>;
+    instances.antigravity = { ...instances.antigravity, driver: "antigravity", enabled: true };
+    settings.providerInstances = instances;
+  });
   if (existsSync(geminiLogin(cfg))) return; // T3 refreshes it in place
   if (!have("op") || !existsSync(cfg.opTokenFile)) return warn("no 1Password service account here; T3 offers no Gemini until you sign in to it");
   const login = await opWithToken(cfg, ["read", "op://Routine/Antigravity/credential"], { stdout: "pipe", stderr: "ignore" });

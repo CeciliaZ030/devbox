@@ -1,5 +1,4 @@
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import type { Config } from "../core/config";
 import { die, Exit } from "../core/errors";
 import { hasContent, isDir, isFile, readText, writePrivate } from "../core/files";
@@ -8,30 +7,10 @@ import { log, warn } from "../core/out";
 import { bash, must, run, succeeds } from "../core/proc";
 import { TAILNET_DNS } from "./boot";
 import { tailscaleName } from "./warm";
+import { editT3Settings } from "../core/t3settings";
 
 import { authenticate } from "./auth";
 import { installMeshKey, linkPeers } from "./mesh";
-
-/**
- * Peer registration is off by default, independently of LAN binding. Turn
- * it on in T3's settings file before the service starts, keeping every
- * other setting.
- */
-function enableLinkedEnvironments(path: string): void {
-  const settings: unknown = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
-  if (typeof settings !== "object" || settings === null || Array.isArray(settings)) die("T3 settings must be a JSON object");
-  const record = settings as Record<string, unknown>;
-  if (record.linkedEnvironmentsEnabled === true) return;
-  record.linkedEnvironmentsEnabled = true;
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const temporary = `${path}.${process.pid}.tmp`;
-  try {
-    writeFileSync(temporary, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
-    renameSync(temporary, path);
-  } finally {
-    rmSync(temporary, { force: true });
-  }
-}
 
 /**
  * Runs on a fresh box made from the golden snapshot. Reads the credential
@@ -108,7 +87,8 @@ export async function join(cfg: Config): Promise<void> {
     await succeeds(["sudo", "sh", "-c", `grep -q ' ${name}$' /etc/hosts || echo '127.0.1.1 ${name}' >> /etc/hosts`]);
 
     log("join: T3 with tailnet access");
-    enableLinkedEnvironments(`${cfg.t3Home}/userdata/settings.json`);
+    // Peer registration is off by default, independently of LAN binding.
+    editT3Settings(cfg, (settings) => { settings.linkedEnvironmentsEnabled = true; });
     if (!(await succeeds(["t3", "up", "--lan", "--no-connect", "--yes"]))) await must(["t3", "up", "--lan", "--yes"]);
 
     // Other boxes can reach this one, and it them, over SSH and in T3. A
