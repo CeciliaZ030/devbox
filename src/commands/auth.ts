@@ -55,7 +55,8 @@ async function installGemini(cfg: Config): Promise<void> {
   // T3 leaves Antigravity off until its settings turn the instance on.
   editT3Settings(cfg, (settings) => {
     const instances = (settings.providerInstances ?? {}) as Record<string, Record<string, unknown>>;
-    instances.antigravity = { ...instances.antigravity, driver: "antigravity", enabled: true };
+    const { enabled: _, ...config } = (instances.antigravity?.config ?? {}) as Record<string, unknown>;
+    instances.antigravity = { ...instances.antigravity, driver: "antigravity", enabled: true, config };
     settings.providerInstances = instances;
   });
   if (existsSync(geminiLogin(cfg))) return; // T3 refreshes it in place

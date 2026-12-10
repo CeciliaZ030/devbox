@@ -1071,7 +1071,7 @@ if [ "$(cat "$gemini" 2>/dev/null)" = '{"fixture":"gemini"}' ] && [ "$(stat -c '
 else fail "join installs the Gemini login from Routine, private"; fi
 if python3 - "$TMP/join/home/.t3/userdata/settings.json" <<'PY'
 import json, sys
-assert json.load(open(sys.argv[1]))["providerInstances"]["antigravity"] == {"driver": "antigravity", "enabled": True}
+assert json.load(open(sys.argv[1]))["providerInstances"]["antigravity"] == {"driver": "antigravity", "enabled": True, "config": {}}
 PY
 then pass "join turns on T3's Antigravity provider"; else fail "join turns on T3's Antigravity provider"; fi
 if [ "$(stat -c '%a' "$TMP/join/home/.codex")" = 700 ] && [ "$(stat -c '%a' "$TMP/join/home/.codex/auth.json")" = 600 ]; then
