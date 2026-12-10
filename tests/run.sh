@@ -1069,6 +1069,11 @@ gemini="$TMP/join/home/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecf
 if [ "$(cat "$gemini" 2>/dev/null)" = '{"fixture":"gemini"}' ] && [ "$(stat -c '%a' "$gemini")" = 600 ]; then
   pass "join installs the Gemini login from Routine, private"
 else fail "join installs the Gemini login from Routine, private"; fi
+if python3 - "$TMP/join/home/.t3/userdata/settings.json" <<'PY'
+import json, sys
+assert json.load(open(sys.argv[1]))["providerInstances"]["antigravity"] == {"driver": "antigravity", "enabled": True, "config": {}}
+PY
+then pass "join turns on T3's Antigravity provider"; else fail "join turns on T3's Antigravity provider"; fi
 if [ "$(stat -c '%a' "$TMP/join/home/.codex")" = 700 ] && [ "$(stat -c '%a' "$TMP/join/home/.codex/auth.json")" = 600 ]; then
   pass "Codex auth directory and file are private"
 else fail "Codex auth directory and file are private"; fi
