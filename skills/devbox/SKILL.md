@@ -100,6 +100,9 @@ Boxes named `devbox-2`, `devbox-4`, `golden-build` and `archive-…` predate thi
 ## When something is off
 
 - **T3 says a box is "reconnecting".** The box most likely stopped itself. Check `devbox list`; if it is stopped, `devbox resume <feature>`.
+- **devbox-2 is running but T3 Desktop keeps reconnecting on Cecilia’s Mac.** Open [T3 in the browser](http://127.0.0.1:43773/) on that Mac. Its on-demand SSH tunnel forwards local port 43773 through Boat’s SSH endpoint to T3 on port 3773 inside devbox-2. The tunnel bypasses Tailscale. Native T3 Desktop has no verified automatic switch to this route.
+  - The box must be running and Boat’s SSH endpoint must be reachable. On 2026-12-11, Clash routed the SSH connection through its selected Singapore proxy, so an outage there could also break the fallback. If troubleshooting later, check the live SSH connection in Clash because the selected route can change.
+  - The loopback URL is specific to this Mac. Syncing this skill to another host does not install the tunnel there.
 - **`new` or `join` fails with "joined the tailnet as `<name>`-1".** An old machine still holds the name in Tailscale. Remove it in the admin console, or pick another name.
 - **`stack` fails.** The box is still usable in T3. Read the error, fix the cause, and run `devbox stack` again; `resume` leaves the stack alone until one run succeeds.
 - **`new` fails partway.** The box stays up for inspection. Read `~/.devbox-new/setup.log` on it, then `devbox done <feature>` once you have what you need, and say so.
