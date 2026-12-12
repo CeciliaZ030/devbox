@@ -26,20 +26,3 @@ cd "$root/ledger"
 [ "$(git remote get-url origin)" = "$url" ]
 git config core.sshCommand "$sshcmd"
 python3 ledger.py read wallets >/dev/null
-
-mkdir -p "$HOME/code" "$HOME/.agents/bin" "$HOME/.agents/skills"
-repo="$HOME/code/agent-skills"
-if [ ! -e "$repo" ]; then gh repo clone CeciliaZ030/agent-skills "$repo"; fi
-cd "$repo"
-case "$(git config --get remote.origin.url)" in
-  https://github.com/CeciliaZ030/agent-skills|https://github.com/CeciliaZ030/agent-skills.git|git@github.com:CeciliaZ030/agent-skills.git) ;;
-  *) echo "Unexpected agent-skills origin" >&2; exit 1 ;;
-esac
-if [ "$(git branch --show-current)" = main ] && [ -z "$(git status --porcelain)" ]; then
-  git pull --ff-only origin main
-fi
-grep -q 'personal-skills-fetched' bin/skills-sync || { echo "Resolve local agent-skills changes before enrollment" >&2; exit 1; }
-ln -sfn "$repo/bin/skills-sync" "$HOME/.agents/bin/skills-sync"
-"$HOME/.agents/bin/skills-sync"
-
-if command -v devbox >/dev/null; then devbox skills; fi

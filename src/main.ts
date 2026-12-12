@@ -12,7 +12,7 @@ import { create } from "./commands/new";
 import { op } from "./commands/op";
 import { prime } from "./commands/prime";
 import { scrub } from "./commands/scrub";
-import { skills } from "./commands/skills";
+import { sync } from "./commands/skills";
 import { stack } from "./commands/stack";
 import { warm } from "./commands/warm";
 import { auth } from "./commands/auth";
@@ -33,8 +33,8 @@ controller: new, done and golden run there, and every other host sends them to i
   devbox doctor           on a box: check tools, Tailscale, T3 and 1Password
   devbox handoff [-n]     run on any host; commits WIP and pushes worktrees
   devbox op <args>        run on the VM; the 1Password CLI with the VM token
-  devbox enroll <box>    install personal skills and provision ledger access
-  devbox skills [-n]      on a box: relink agent skills and hook skills-sync
+  devbox enroll <box>    provision ledger access
+  devbox sync [box|--all] refresh skills from GitHub (--status, --dry-run, --check)
   devbox warm [url]       run on the VM; loads the Portal until Vite is warm
   devbox prime [workspace] warm the saved Vite frontend alone before startup
   devbox list             every box: state, size, hours and cost
@@ -71,7 +71,7 @@ const COMMANDS: Record<string, Command> = {
   doctor,
   handoff,
   op,
-  skills,
+  sync,
   warm,
   prime,
   list: () => list(),

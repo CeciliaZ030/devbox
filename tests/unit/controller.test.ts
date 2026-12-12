@@ -6,13 +6,13 @@ const cfg = loadConfig({ HOME: "/home/user", DEVBOX_CONFIG: "/nonexistent" });
 
 describe("controller gate", () => {
   test("runs the lifecycle a client may ask for", () => {
-    for (const command of ["list", "desktop", "golden", "golden --warm", "new fix-login", "stop fix-login",
+    for (const command of ["sync --all --status", "sync fix-login", "sync fix-login --dry-run", "list", "desktop", "golden", "golden --warm", "new fix-login", "stop fix-login",
       "resume fix-login", "enroll fix-login", "done fix-login", "done fix-login --yes", "down fix-login --yes"]) {
       expect(gateCommand(cfg, ` ${command}\n`)).toEqual(command.split(" "));
     }
   });
   test("refuses force, appliances, odd names and anything else", () => {
-    for (const command of ["", "done fix-login --force", "down fix-login --yes --force", "new t3-gateway", "stop china-vpn",
+    for (const command of ["sync china-vpn", "sync --all --force", "sync bad;id", "sync --all extra", "", "done fix-login --force", "down fix-login --yes --force", "new t3-gateway", "stop china-vpn",
       "resume devbox", "new golden-build", "new Fix", "new -rf", "new a;b", "new fix-login extra", "list --all",
       "fleet --mint", "reconcile", "op read x", "gate", "stack fix-login", "new $(id)", "golden --cold"]) {
       expect(gateCommand(cfg, command)).toBeUndefined();

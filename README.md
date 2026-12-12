@@ -2,7 +2,7 @@
 
 devbox makes and runs Cecilia's on-demand boat.dev development boxes: one box per feature, made from a `golden` snapshot, joined to the tailnet and to T3, deleted when the work is pushed. aomi-dev runs the stacks; its stack shapes are in product-mono `.agents/skills/aomi-workflow/references/runtime.md`.
 
-- **Using it:** [`skills/devbox/SKILL.md`](skills/devbox/SKILL.md) is the user and agent guide (the controller, lifecycle, naming, idle stop, closing, the mesh and fleet keys, troubleshooting). agent-skills' `skills-sync` installs it from GitHub on every host.
+- **Using it:** [The devbox skill](https://github.com/CeciliaZ030/agent-skills/blob/main/skills/devbox/SKILL.md) is the user and agent guide (the controller, lifecycle, naming, idle stop, closing, the mesh and fleet keys, troubleshooting). agent-skills' `skills-sync` installs it from GitHub on every host.
 - **Commands:** `devbox help`, and `devbox <command> --help` for each one's options and settings.
 
 This file covers what a maintainer needs on top of that.
@@ -20,7 +20,7 @@ This file covers what a maintainer needs on top of that.
 - **Done.** `done` runs `handoff` on the box, then deletes the VM, its Tailscale device (API token `op://Employee/Tailscale API/credential`, never on a box), the controller's T3 link, Boat key and saved host key. Rerun `devbox down <feature> --yes` after a partial cleanup.
 - **Controller.** The `t3-gateway` VM runs `new`, `done`, `down` and `golden` for every host, as the Linux user `devbox-controller`. The Mac and feature boxes forward those commands over SSH to `devbox gate`, a forced command that allows only those verbs on feature names. `devbox reconcile` runs every five minutes there: it re-grants box keys, delivers the fleet key, renews the controller's T3 links, drops links to boxes deleted elsewhere and records each box's desktop sessions. `devbox desktop` on the Mac (a LaunchAgent, every minute while T3 Code is open) asks the gate for a pairing code for every box the Mac is not paired with, so pairing does not depend on where a box was made.
 - **Controller install.** `sudo bash scripts/gateway/install [--ref <branch>] [--client-key <pubkey>]` on the gateway creates the user, the gate's `authorized_keys`, the root-owned T3 wrappers and the reconcile and update timers. The update timer rebuilds `devbox` from `--ref` every 15 minutes as `devbox-controller` and flips `current` atomically; root never runs checkout code. The controller's own Boat key must not expire.
-- **Skills and env.** Boxes take skills from GitHub (agent-skills' `skills-sync`) and secrets from 1Password. Nothing is copied from the Mac.
+- **Skills and env.** Boxes take skills from GitHub (agent-skills' `skills-sync`) and secrets from 1Password. Run `devbox sync` locally or target a running feature by name or `--all`. New and resumed boxes sync independently of ledger enrollment. Use `--status` for revisions, `--dry-run` for pending links or `--check` to fail on drift.
 - **Handoff.** `devbox handoff` scans `~/Code` or `~/code` and their `.worktrees`, commits `wip: devbox handoff from <host>` on dirty `cecilia/*` branches and pushes. It never force-pushes or stashes, and prints a `REPORT` line for anything it leaves alone.
 - **Phone.** An iOS Shortcut can `POST https://boat.dev/api/v1/sandboxes/<id>/resume` (or `/stop`) with a key from `boat api-key create devbox-phone --sandbox <id> --actions sandbox.read,sandbox.resume,sandbox.stop,sandbox.update --ttl 365d`.
 

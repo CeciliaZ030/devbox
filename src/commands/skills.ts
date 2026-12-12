@@ -1,32 +1,13 @@
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Config } from "../core/config";
 import { die } from "../core/errors";
-import { osName } from "../core/host";
+import setup from "../assets/skills.sh" with { type: "text" };
+import { listBoxes } from "../boat";
+import { must, run } from "../core/proc";
 import { log, say } from "../core/out";
-import { must } from "../core/proc";
-
-// On a box: relink ~/.claude/skills and ~/.codex/skills through
-// skills-sync (from the agent-skills checkout) and hook it into Claude's
-// settings. T3 Code runs Claude and Codex, so it reads the same two
-// directories. T3's own bundle (~/.claude/skills/synced) is left alone.
-
-const executable = (path: string): boolean => {
-  try {
-    accessSync(path, constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-const entries = (dir: string): number => {
-  try {
-    return readdirSync(dir).filter((name) => !name.startsWith(".")).length;
-  } catch {
-    return 0;
-  }
-};
+import { fleetMembers, isController, isFeatureBox, useFleet } from "./fleet";
+import { forward } from "./controller";
 
 interface Hook {
   type: string;
@@ -38,7 +19,7 @@ interface HookEntry {
   hooks?: Partial<Hook>[];
 }
 
-/** Relink after every SKILL.md write and at session start, as on the Mac. */
+/** Refresh memory on writes and skills at session start, as on the Mac. */
 function hookSkillsSync(sync: string, settingsPath: string): void {
   const hook: Hook = { type: "command", command: `${sync} --hook`, timeout: 10 };
   const settings = (existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, "utf8")) : {}) as {
@@ -58,23 +39,43 @@ function hookSkillsSync(sync: string, settingsPath: string): void {
   say(`hooked skills-sync into ${settingsPath}`);
 }
 
-export async function skills(cfg: Config, args: string[]): Promise<void> {
-  let dry = false;
-  for (const arg of args) {
-    if (arg === "-n" || arg === "--dry-run") dry = true;
-    else if (arg === "-h" || arg === "--help") {
-      say("usage: devbox skills [--dry-run]   (on a box: relink skills and hook skills-sync)");
-      return;
-    } else die(`unknown skills option: ${arg}`);
+export async function sync(cfg: Config, args: string[]): Promise<void> {
+  if (args.includes("--help") || args.includes("-h")) {
+    return say("usage: devbox sync [<feature>|--all] [--status|--dry-run|--check]");
   }
-  const sync = `${cfg.home}/.agents/bin/skills-sync`;
-  if ((await osName()) === "Darwin") die("on the Mac, skills-sync keeps skills linked; devbox skills runs on a box");
-  if (!executable(sync)) die(`${sync} missing; clone agent-skills and run its bin/skills-sync`);
-  if (dry) {
-    await must(["python3", sync, "--dry-run"]);
+  const flags = args.filter(a => ["--status", "--dry-run", "--check"].includes(a));
+  const targets = args.filter(a => !flags.includes(a));
+  const target = targets[0];
+  if (flags.length > 1 || targets.length > 1 || (target !== undefined && target !== "--all" && !/^[a-z0-9][a-z0-9-]{0,39}$/.test(target))) {
+    die("invalid sync arguments, see devbox sync --help");
+  }
+  const script = `${cfg.home}/.agents/bin/skills-sync`;
+  if (!target) {
+    if (flags.length) {
+      await must(["python3", script, ...flags]);
+      return;
+    }
+    await must(["bash", "-c", setup]);
+    hookSkillsSync(script, `${cfg.home}/.claude/settings.json`);
     return;
   }
-  await must(["python3", sync]);
-  hookSkillsSync(sync, `${cfg.home}/.claude/settings.json`);
-  log(`claude: ${entries(`${cfg.home}/.claude/skills`)} entries, codex: ${entries(`${cfg.home}/.codex/skills`)} entries`);
+  if (!isController(cfg)) {
+    if (isFeatureBox(cfg)) await useFleet(cfg);
+    else await forward(cfg, ["sync", target, ...flags]);
+  }
+  const members = fleetMembers(cfg, await listBoxes() ?? die("cannot list Boat boxes"));
+  const boxes = members.filter(box => target === "--all" || box.name === target);
+  if (!boxes.length) die("no matching development box");
+  const failed: string[] = [];
+  for (const box of boxes) {
+    if (["stopped", "stopping", "deleted", "failed", "error"].includes(box.state)) {
+      if (target !== "--all") die(`${box.name} is ${box.state}`);
+      log(`${box.name}: ${box.state}, skipped`);
+      continue;
+    }
+    log(`sync ${box.name}`);
+    const result = await run(["boat", "ssh", box.id, ["devbox", "sync", ...flags].join(" ")]);
+    if (!result.ok) failed.push(box.name);
+  }
+  if (failed.length) die(`sync failed on ${failed.join(", ")}`);
 }

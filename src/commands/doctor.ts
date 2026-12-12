@@ -46,6 +46,7 @@ export async function doctor(cfg: Config, args: string[]): Promise<void> {
   prependPath(`${home}/.local/bin`, `${home}/.cargo/bin`);
 
   log("tools");
+  await list.check("managed skills match GitHub", ["python3", `${home}/.agents/bin/skills-sync`, "--check"]);
   await list.check("devbox-boot.service enabled", ["systemctl", "is-enabled", "devbox-boot.service"]);
   await list.check("devbox-idle.timer active", ["systemctl", "is-active", "devbox-idle.timer"]);
   const boxId = cfg.get("DEVBOX_BOX_ID") ?? cfg.get("BOAT_ID") ?? "self";

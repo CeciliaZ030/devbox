@@ -146,6 +146,7 @@ export async function create(cfg: Config, args: string[]): Promise<void> {
   if (!(await grantBoxKey(cfg, { id, name }))) {
     die(`${name} has no working idle key; not ready. Run devbox resume ${name} to repair it`);
   }
+  if (!(await sshBox(cfg, name, "devbox sync")).ok) die(`skill sync failed on ${name}`);
   await enroll(name, id);
   if (!(await linkBox(cfg, name))) die(`T3 link failed; ${name} is not ready`);
   // The project the T3 desktop app opens on this box.

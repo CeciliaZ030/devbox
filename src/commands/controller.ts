@@ -51,6 +51,8 @@ export function gateCommand(cfg: Config, original: string): string[] | undefined
   if (["list", "desktop"].includes(name) && words.length === 1) return words;
   if (name === "golden" && (words.length === 1 || (words.length === 2 && target === "--warm"))) return words;
   const appliances = ["devbox", CONTROLLER, cfg.get("DEVBOX_VPN_NODE") ?? "china-vpn", `${cfg.golden}-build`];
+  if (name === "sync" && (target === "--all" || (FEATURE.test(target) && !appliances.includes(target)))
+      && rest.length <= 1 && rest.every(flag => ["--status", "--dry-run", "--check"].includes(flag))) return words;
   if (!FEATURE.test(target) || appliances.includes(target)) return undefined;
   if (["new", "stop", "resume", "enroll"].includes(name) && rest.length === 0) return words;
   if (["done", "down"].includes(name) && rest.length <= 1 && rest.every((word) => word === "--yes")) return words;

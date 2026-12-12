@@ -57,6 +57,7 @@ export async function resume(cfg: Config, args: string[]): Promise<void> {
       if (!(await grantBoxKey(cfg, box))) die(`${box.name} has no working idle key; not ready`);
     }
   }
+  if (!(await sshBox(cfg, box.name, "devbox sync")).ok) die(`skill sync failed on ${box.name}`);
   if (!(await sshBox(cfg, box.name, "devbox auth")).ok) die(`agent authentication failed on ${box.name}; run devbox auth there`);
   if (!(await sshBox(cfg, box.name, "systemctl --user start t3code.service")).ok) die(`could not start T3 on ${box.name}`);
   if (fromSibling) {
