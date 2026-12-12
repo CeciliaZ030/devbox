@@ -4,7 +4,8 @@ import type { Config } from "../core/config";
 import { die } from "../core/errors";
 import setup from "../assets/skills.sh" with { type: "text" };
 import { listBoxes } from "../boat";
-import { must, run } from "../core/proc";
+import { sshBox } from "../box";
+import { must } from "../core/proc";
 import { log, say } from "../core/out";
 import { fleetMembers, isController, isFeatureBox, useFleet } from "./fleet";
 import { forward } from "./controller";
@@ -74,7 +75,7 @@ export async function sync(cfg: Config, args: string[]): Promise<void> {
       continue;
     }
     log(`sync ${box.name}`);
-    const result = await run(["boat", "ssh", box.id, ["devbox", "sync", ...flags].join(" ")]);
+    const result = await sshBox(cfg, box.name, ["devbox", "sync", ...flags].join(" "));
     if (!result.ok) failed.push(box.name);
   }
   if (failed.length) die(`sync failed on ${failed.join(", ")}`);
