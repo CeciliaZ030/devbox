@@ -1,6 +1,6 @@
 # One browser bookmark for all devboxes
 
-Bookmark **https://gateway.localhost:19443/** after enrollment. Chrome reaches the Mac loopback directly. One LaunchAgent forwards TCP through Clash SOCKS5 to the persistent Boat gateway. TLS terminates inside the gateway. Only the gateway needs Tailscale. No public DNS, inbound firewall rule, paid edge, or per-box Mac configuration is required.
+Bookmark **https://gateway.localhost:19443/** after enrollment. Chrome reaches the Mac loopback directly. One LaunchAgent uses Clash HTTP CONNECT for Boat API calls and Clash SOCKS5 for SSH to the persistent Boat gateway. TLS terminates inside the gateway. Only the gateway needs Tailscale. No public DNS, inbound firewall rule, paid edge, or per-box Mac configuration is required.
 
 Refresh the picker after a fleet change. The controller publishes running, linked peers. Each `vm-<hash>.gateway.localhost` origin binds to the box, node and T3 environment IDs. Pair each new environment through T3's form using the private channel. Never put codes in URLs, commands or logs. Voice is unsupported because `/ws/voice` requires a URL ticket. Close idle workspaces to avoid extending billable uptime. The five-minute idle check counts established T3 connections on 3773. The picker alone opens none.
 
@@ -28,7 +28,7 @@ Start `systemctl start devbox-browser-routes.service`. Require exit 0 within 50 
 
 1. Use the existing managed identity channel to enroll the client key in the user's login keychain. Prefer a non-exportable key generated on device. Do **not** trust a CA globally or import a CA signing key.
 2. In the approved profile manager render [mac/chrome-policy.plist.in](mac/chrome-policy.plist.in) as managed preferences for `com.google.Chrome` on this device. Replace `SERVER_CA_DER_BASE64` only with the verified **public** server CA certificate (base64 DER, no PEM delimiters). Preserve unrelated policies. [Chrome 132+ constrained trust](https://chromeenterprise.google/policies/ca-certificates-with-constraints/) limits DNS and IP separately. [Client auto-selection](https://chromeenterprise.google/policies/auto-select-certificate-for-urls/) matches only HTTPS on port 19443 under gateway.localhost with both CN filters. Require both policies active in `chrome://policy`. If unavailable, stop. Never fall back to unrestricted trust or certificate bypass flags.
-3. Confirm the signed-in owner CLI at `$HOME/.ascii/bin/boat`, the Clash listener at 127.0.0.1:7897 and the existing [SSH wrapper](mac/ssh). Its verified options are `-F /dev/null`, SOCKS5 via `/usr/bin/nc -X 5 -x 127.0.0.1:7897 %h %p`, batch mode, 15-second connect timeout and three missed 30-second keepalives. Retain Boat's identity and host-key checks. Run the following in a user shell from this directory. Stop on any error or wrapper mismatch. Leave existing per-box forwards in place during acceptance.
+3. Confirm the signed-in owner CLI at `$HOME/.ascii/bin/boat`, the Clash mixed listener (HTTP CONNECT and SOCKS5) at 127.0.0.1:7897 and the existing [SSH wrapper](mac/ssh). Its verified options are `-F /dev/null`, SOCKS5 via `/usr/bin/nc -X 5 -x 127.0.0.1:7897 %h %p`, batch mode, 15-second connect timeout and three missed 30-second keepalives. Retain Boat's identity and host-key checks. Run the following in a user shell from this directory. Stop on any error or wrapper mismatch. Leave existing per-box forwards in place during acceptance.
 
 ```sh
 (
@@ -48,6 +48,8 @@ Start `systemctl start devbox-browser-routes.service`. Require exit 0 within 50 
 ```
 
 [The LaunchAgent](mac/dev.cecilia.devbox-browser.plist) requires the wrapper and puts it first on PATH. It runs `boat --no-update forward bx_vxv78h65 --bind 127.0.0.1 --local 19443 --remote 19443` at login and restarts on exit with a 30-second throttle. Each fresh Boat invocation resolves SSH by ID. An existing socket cannot migrate. Do not pin an endpoint or use the per-box helper targeting 3773. A replacement **gateway** with a new Boat ID needs a reviewed agent update.
+
+Boat 1.0.180 does not reliably use the macOS system proxy. The agent pins both cases of HTTP_PROXY and HTTPS_PROXY to the local HTTP proxy and clears inherited bypass and fallback variables for this job only. In Console, filter for `dev.cecilia.devbox-browser` to see the last stage and exit status. Raw Boat and SSH output is discarded. Check the wrapper if startup stops at `wrapper`. For `forward`, check the mixed listener, Boat sign-in and local port availability.
 
 ## Acceptance and rollback
 
