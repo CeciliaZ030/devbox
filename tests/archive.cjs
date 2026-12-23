@@ -120,10 +120,10 @@ async function drill() {
   add(244, "dynamic_tool", { toolName: "read", output: { mimeType: "image/jpeg", data: canary } });
   add(246, "checkpoint", { summary: "skip" });
   add(247, "notification", { text: "skip" });
-  for (let i = 10; i <= 240; i++) if (i < 21 || i > 59) add(i, i % 2 ? "user_message" : "assistant_message", { text: "exchange " + i });
+  for (let i = 10; i <= 240; i++) if (i < 21 || i > 99) add(i, i % 2 ? "user_message" : "assistant_message", { text: "exchange " + i });
   add(21, "command_execution", { input: 'echo "$API_KEY"', output: probe });
   add(22, "dynamic_tool", { toolName: "read", input: { credential: probe }, output: { text: probe } });
-  add(23, "command_execution", { input: "cat samples", output: "[Earlier output truncated]\n" + probe });
+  add(23, "dynamic_tool", { toolName: "read", input: { path: "samples" }, output: { text: "[Earlier output truncated]\n" + probe } });
   add(24, "dynamic_tool", { toolName: "read", input: { options: [{ password: canary }] }, output: { text: canary } });
   add(25, "command_execution", { input: 'some_command "${API_KEY}"', output: canary });
   add(26, "dynamic_tool", { toolName: "getCredential", input: {}, output: { text: canary } });
@@ -144,8 +144,8 @@ async function drill() {
   ];
   for (const [id, text] of multi) add(id, "assistant_message", { text });
   add(30, "dynamic_tool", { toolName: "read", input: { path: "config" }, output: { DOCKER_AUTH_CONFIG: canary, DOCKER_CONTEXT: "safe-build", logs: ["  password: >-\r\n    " + canary + "\r\n  visible: kept"] } });
-  ["TOKEN_STAGING=" + canary, "SECRET_VALUE=" + canary, "API_KEYS=" + canary, "PASSWORD_1=" + canary, "secrets: " + canary, "DB_PASS=" + canary, "<password>" + canary + "</password>", "login --password \\\n  " + canary]
-    .forEach((txt, i) => { add(42 + i, "assistant_message", { text: txt + "\nvisible: ok" }); add(50 + i, "command_execution", { input: "cat config", output: txt + "\nvisible: ok" }); });
+  ["TOKEN_STAGING=" + canary, "SECRET_VALUE=" + canary, "API_KEYS=" + canary, "PASSWORD_1=" + canary, "secrets: " + canary, "DB_PASS=" + canary, "<password>" + canary + "</password>", "login --password \\\n  " + canary, "STRIPE_KEY=" + canary, "Set `API_KEY=" + canary + "` first", "**Password:** " + canary, "grant_type=x&client_secret=" + canary, "Server=db;User=a;Password=" + canary, "https://e.invalid/cb#access_token=" + canary, '{"auths":{"r":{"auth":"' + canary + '"}}}', 'client_secret = """\n' + canary + '\n"""']
+    .forEach((txt, i) => { add(60 + i, "assistant_message", { text: txt + "\nvisible: ok" }); add(80 + i, "command_execution", { input: "cat config", output: txt + "\nvisible: ok" }); });
   const ordinary = "author: review\nDOCKER_CONTEXT: safe-build\nkey: id\nsession: s1\nseed: 7\nsignature: fn()\npassed_tests: 10\nbypass_cache: true\n" + "=".repeat(84) + "\n/home/user/code/devbox/very/long/repository/path/exceeding/eighty/chars/archive.py\nhttps://github.com/CeciliaZ030/devbox/blob/main/archive/README.md#L42\nvisible: ok";
   add(34, "assistant_message", { text: ordinary });
   add(58, "command_execution", { input: "git diff src/main.ts", output: "+const key = 'ok';" });
@@ -165,10 +165,11 @@ async function drill() {
     assert.deepEqual((await cli("page", "fixture-env", "fed", "--contains", canary)).items, []);
     const joined = id => rows.filter(r => r.id === id).map(r => JSON.parse(r.body).text).join("");
     for (const [id] of multi) assert.match(joined("i" + id), /visible: ok/);
-    for (let id = 42; id <= 57; id++) assert.match(joined("i" + id), /visible: ok/);
+    for (let id = 60; id <= 75; id++) assert.match(joined("i" + id), /visible: ok/);
+    assert.match(joined("i80"), /command output omitted/);
     assert.equal(joined("i34"), ordinary);
-    assert.match(joined("i58"), /git diff/);
-    assert.match(joined("i59"), /apply_patch/);
+    assert.equal(joined("i58"), "[sensitive tool call and result withheld]");
+    assert.equal(joined("i59"), "[sensitive tool call and result withheld]");
     assert.match(joined("i242"), /https:\/\/example\.invalid\/path\?\[redacted\]#L9/);
     assert.match(JSON.parse(joined("i30")).output.logs[0], /visible: kept/);
     assert.ok(!rows.some(r => ["i246", "i247"].includes(r.id)));

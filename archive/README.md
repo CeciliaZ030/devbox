@@ -34,6 +34,6 @@ NODE_PATH="$PWD/node_modules/archive-test/node_modules" node tests/archive.cjs
 ## Notes & limitations
 
 - Reads `statev2.sqlite` read-only (`mode=ro`, `PRAGMA query_only=ON`), gated on projection `schema_version` (1 or 2). Never calls `thread_read`.
-- Skips reasoning and T3 control items (`checkpoint`, `notification`, `system_notice`, interrupt/link/handoff requests). Flags observable truncation markers; silent upstream loss cannot be inferred.
+- Skips reasoning and T3 control items (`checkpoint`, `notification`, `system_notice`, interrupt/link/handoff requests), and omits raw shell command outputs and patch/diff tool bodies (keeping command input, exit code, and truncation markers).
 - Serializes local syncs with `flock` and enforces atomic D1 stale-sequence guards (`409`). Unacked threads remain searchable with `pending: 1`; failed writes never advance the cursor.
 - Redacts labelled credentials, XML tags, CLI flag continuations, multiline values, private keys, URL query strings, known token formats, and explicit secret-access commands before upload. **Pattern matching cannot guarantee detection of arbitrary unlabeled secrets.**

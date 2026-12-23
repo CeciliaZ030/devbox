@@ -38,14 +38,14 @@ def request(action, **data):
 # Redact labelled credentials (full names, XML tags, CLI flags, multiline values) and
 # high-confidence token formats without wiping unrelated sibling lines or normal prose.
 SECRET_STEM = (
-    r"(?:pass(?:word|wd|phrase|code)s?|(?<![a-z])pass(?![a-z])|"
+    r"(?:pass(?:word|wd|phrase|code)s?|(?<![a-z])(?:pass|auth|bearer|jwt)(?![a-z])|"
     r"secrets?(?!ar)|tokens?(?!iz)|credentials?|cookies?|authorization|docker_auth_config|"
-    r"(?:api|private|auth|access|ssh|signing|session|encryption)[ _-]?keys?(?:[ _-]?id)?|"
-    r"(?:pairing|recovery)[ _-]?codes?|database[_-]?url|mnemonic|seed[ _-]?phrase|(?<![a-z])(?:bearer|jwt)(?![a-z]))"
+    r"[\w.-]*[_-]keys?(?:[_-]?id)?|(?:api|private|auth|access|ssh|signing|session|encryption)[ _-]?keys?(?:[ _-]?id)?|"
+    r"(?:pairing|recovery)[ _-]?codes?|database[_-]?url|mnemonic|seed[ _-]?phrase)"
 )
 SECRET_IDENT = r"[\w.-]*" + SECRET_STEM + r"[\w.-]*"
 SECRET_RE = re.compile(SECRET_STEM, re.I)
-ASSIGN_RE = re.compile(r"""(?:^|[\s{\[,("'\\])""" + SECRET_IDENT + r"""(?:\\?["'])?\s*[:=]""", re.I)
+ASSIGN_RE = re.compile(r"(?<![\w])" + SECRET_IDENT + r"""(?:\\?["'*`])*\s*[:=]""", re.I)
 FLAG_RE = re.compile(r"(?:^|\s)--?" + SECRET_IDENT + r"(?:\s+\S|\s*=)", re.I)
 XML_SECRET_RE = re.compile(r"(?is)<(" + SECRET_IDENT + r")(?:\s[^>]*)?>.*?(?:</\1\s*>|$)")
 UNSAFE_VAL_RE = re.compile(r"""(?ix)\b(?:bearer|basic)\s+\S+|\b[a-z][a-z0-9+.-]{0,20}://[^/\s@]*:[^/\s@]+@|
@@ -80,7 +80,12 @@ def clean(text):
                     line = lines[i]
             elif m_a:
                 rest = line[m_a.end():].strip()
-                if rest[:1] in ("'", '"') and not re.search(r"(?<!\\)" + rest[0], rest[1:]):
+                if rest[:3] in ('"""', "'''") and rest.count(rest[:3]) < 2:
+                    q3 = rest[:3]
+                    while i + 1 < len(lines) and q3 not in lines[i + 1]:
+                        i += 1
+                    i += 1
+                elif rest[:1] in ("'", '"') and not re.search(r"(?<!\\)" + rest[0], rest[1:]):
                     q = rest[0]
                     while i + 1 < len(lines) and not re.search(r"(?<!\\)" + q, lines[i + 1]):
                         i += 1
@@ -130,7 +135,7 @@ def sanitize(v):
 
 
 FIELDS = {
-    "command_execution": ("input", "output", "exitCode"),
+    "command_execution": ("input", "exitCode"),
     "dynamic_tool": ("toolName", "input", "output", "viewedImagePath"),
     "file_search": ("pattern", "results"), "web_search": ("patterns", "results"),
     "file_change": ("fileName", "additions", "deletions"),
@@ -153,8 +158,13 @@ def chunks(row):
     elif kind in FIELDS:
         src = item.get("input", "")
         cmd = str(item.get("toolName", "")) + " " + (src if isinstance(src, str) else "")
-        text = ("[sensitive tool call and result withheld]" if SENSITIVE_RE.search(cmd) or credential_input(src)
-                else json.dumps(sanitize({k: item[k] for k in FIELDS[kind] if k in item}), ensure_ascii=False))
+        if SENSITIVE_RE.search(cmd) or credential_input(src) or re.search(r"(?i)\b(?:apply_patch|git\s+(?:diff|show))\b", cmd):
+            text = "[sensitive tool call and result withheld]"
+        else:
+            ev = sanitize({k: item[k] for k in FIELDS[kind] if k in item})
+            if kind == "command_execution" and "output" in item:
+                ev["output"] = "[command output omitted]"
+            text = json.dumps(ev, ensure_ascii=False)
     else:
         text = "[unsupported T3 item, content withheld]"
     warning = bool(re.search(r'(?i)\btruncated\b(?!\s*":)|earlier output omitted|output omitted', row["payload_json"])
