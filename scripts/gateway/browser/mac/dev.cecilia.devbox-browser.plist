@@ -8,10 +8,16 @@
     <string>/bin/sh</string>
     <string>-ec</string>
     <string>
+      stage=wrapper
+      trap '/usr/bin/logger -t dev.cecilia.devbox-browser "stage=$stage exit=$?"' EXIT
       wrapper="$HOME/.local/libexec/boat-clash"
       test -x "$wrapper/ssh"
       export PATH="$wrapper:/usr/bin:/bin"
-      exec "$HOME/.ascii/bin/boat" --no-update forward bx_vxv78h65 --bind 127.0.0.1 --local 19443 --remote 19443
+      unset NO_PROXY no_proxy ALL_PROXY all_proxy
+      proxy=http://127.0.0.1:7897
+      export HTTPS_PROXY="$proxy" https_proxy="$proxy" HTTP_PROXY="$proxy" http_proxy="$proxy"
+      stage=forward
+      "$HOME/.ascii/bin/boat" --no-update forward bx_vxv78h65 --bind 127.0.0.1 --local 19443 --remote 19443 &gt;/dev/null 2&gt;&amp;1
     </string>
   </array>
   <key>KeepAlive</key><true/>
