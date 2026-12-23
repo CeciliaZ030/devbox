@@ -40,12 +40,12 @@ def request(action, **data):
 SECRET_STEM = (
     r"(?:pass(?:word|wd|phrase|code)s?|(?<![a-z])(?:pass|auth|bearer|jwt)(?![a-z])|"
     r"secrets?(?!ar)|tokens?(?!iz)|credentials?|cookies?|authorization|docker_auth_config|"
-    r"[\w.-]*[_-]keys?(?:[_-]?id)?|(?:api|private|auth|access|ssh|signing|session|encryption)[ _-]?keys?(?:[ _-]?id)?|"
+    r"[_-]keys?(?:[_-]?id)?|(?:api|private|auth|access|ssh|signing|session|encryption)[ _-]?keys?(?:[ _-]?id)?|"
     r"(?:pairing|recovery)[ _-]?codes?|database[_-]?url|mnemonic|seed[ _-]?phrase)"
 )
 SECRET_IDENT = r"[\w.-]*" + SECRET_STEM + r"[\w.-]*"
 SECRET_RE = re.compile(SECRET_STEM, re.I)
-ASSIGN_RE = re.compile(r"(?<![\w])" + SECRET_IDENT + r"""(?:\\?["'*`])*\s*[:=]""", re.I)
+ASSIGN_RE = re.compile(r"(?<![\w.-])" + SECRET_IDENT + r"""(?:\\?["'*`])*\s*[:=]""", re.I)
 FLAG_RE = re.compile(r"(?:^|\s)--?" + SECRET_IDENT + r"(?:\s+\S|\s*=)", re.I)
 XML_SECRET_RE = re.compile(r"(?is)<(" + SECRET_IDENT + r")(?:\s[^>]*)?>.*?(?:</\1\s*>|$)")
 UNSAFE_VAL_RE = re.compile(r"""(?ix)\b(?:bearer|basic)\s+\S+|\b[a-z][a-z0-9+.-]{0,20}://[^/\s@]*:[^/\s@]+@|

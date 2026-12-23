@@ -151,6 +151,7 @@ async function drill() {
   add(58, "command_execution", { input: "git diff src/main.ts", output: "+const key = 'ok';" });
   add(59, "dynamic_tool", { toolName: "apply_patch", input: { path: "src/main.ts", key: "v" }, output: { status: "applied" } });
   add(241, "command_execution", { input: "touch " + temp + "/NEVER_REPLAY", output: "historical action only" });
+  add(98, "assistant_message", { text: "A_b-1".repeat(4096) });
   add(242, "dynamic_tool", { toolName: "inspect", output: { headers: { "X-Auth-Key": canary }, privateKey: canary, session: canary, auth: canary, extra: [{ name: "API_KEY", value: canary }], logs: ["ssh://user:" + canary + "@example.invalid", "DATABASE_URL=" + canary, "0x" + "ab".repeat(32), "https://example.invalid/path?sig=" + canary + "#L9", "<analysis>" + canary + "</analysis>"] } });
   t.exec(`UPDATE orchestration_v2_projection_turn_items SET updated_at='2026-12-03' WHERE ordinal>1;
     INSERT INTO orchestration_v2_projection_messages VALUES ('z','fed','assistant','2026-12-02T03:00:00Z','2026-12-06','run','{"text":"first gap"}'),('a','fed','user','2026-12-02T04:00:00Z','2026-12-02','run','{"text":"second gap"}'),('late','fed','assistant','2026-12-04','2026-12-04','run','{"text":"last gap"}');`);
@@ -158,7 +159,8 @@ async function drill() {
   t.prepare("UPDATE orchestration_v2_projection_turn_items SET turn_item_id=? WHERE ordinal=241").run(longId);
 
   const hash = () => createHash("sha256").update(fs.readFileSync(file)).digest("hex"), before = hash();
-  const first = await cli("sync");
+  const t0 = Date.now(), first = await cli("sync");
+  assert.ok(Date.now() - t0 < 15000, "sync too slow on 20KB token");
   const checkRedaction = async () => {
     const rows = (await db.prepare("SELECT id,body FROM items WHERE env='fixture-env'").all()).results;
     assert.ok(rows.every(r => !r.body.includes(canary)));
