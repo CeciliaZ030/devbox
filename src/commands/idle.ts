@@ -1,4 +1,5 @@
 import { readdirSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { boat, boatError } from "../boat";
 import { IDLE_TIMER, IDLE_UNIT, T3_PORT, type Config } from "../core/config";
@@ -24,7 +25,18 @@ export async function installSystemFile(path: string, content: string): Promise<
 }
 
 export async function installIdleTimer(): Promise<void> {
+  // Share the five-minute trigger. Archive failures must never block idle checks.
+  const archiveChanged = await installSystemFile("/etc/systemd/system/devbox-archive.service", `[Unit]
+Description=devbox: archive sanitized T3 history
+ConditionPathExists=${homedir()}/.config/devbox/archive-enabled
+
+[Service]
+Type=oneshot
+User=${await userName()}
+ExecStart=/usr/local/bin/devbox archive sync --if-enabled
+TimeoutStartSec=15min`);
   const service = `[Unit]
+Wants=devbox-archive.service
 Description=devbox: keep this box on while it is in use
 
 [Service]
@@ -42,7 +54,7 @@ OnUnitActiveSec=5min
 WantedBy=timers.target`;
   const serviceChanged = await installSystemFile(IDLE_UNIT, service);
   const timerChanged = await installSystemFile(IDLE_TIMER, timer);
-  if (serviceChanged || timerChanged) await must(["sudo", "systemctl", "daemon-reload"]);
+  if (serviceChanged || timerChanged || archiveChanged) await must(["sudo", "systemctl", "daemon-reload"]);
   else skip("idle timer up to date");
   await must(["sudo", "systemctl", "enable", "--quiet", "--now", "devbox-idle.timer"]);
 }

@@ -1,0 +1,16 @@
+CREATE TABLE IF NOT EXISTS sources (
+  env TEXT PRIMARY KEY, box TEXT NOT NULL, seq INTEGER NOT NULL,
+  captured TEXT NOT NULL, reconciled INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS threads (
+  env TEXT NOT NULL, thread TEXT NOT NULL, title TEXT NOT NULL, updated TEXT NOT NULL,
+  meta TEXT NOT NULL, pins TEXT NOT NULL DEFAULT '{}', seq INTEGER NOT NULL,
+  PRIMARY KEY(env, thread)
+);
+CREATE INDEX IF NOT EXISTS catalog ON threads(env, updated DESC);
+CREATE TABLE IF NOT EXISTS items (
+  env TEXT NOT NULL, thread TEXT NOT NULL, id TEXT NOT NULL, part INTEGER NOT NULL,
+  pos TEXT NOT NULL, body TEXT NOT NULL, seq INTEGER NOT NULL,
+  PRIMARY KEY(env, thread, id, part)
+);
+CREATE INDEX IF NOT EXISTS history ON items(env, thread, pos);
