@@ -40,3 +40,7 @@ TypeScript on [Bun](https://bun.sh) with no runtime dependencies. Every boat ima
 - **One file on a box.** `new`, `resume` and `prime` build a single-file copy of the tool and install it on the other host, so a box never needs this repository. `bun run build` writes it to `dist/devbox`.
 - **Layout.** `src/main.ts` maps each command to a file in `src/commands/`. `src/boat.ts` is every call to the boat CLI, `src/box.ts` finds and reaches a box, and `src/core/` holds settings, the process runner, files and output. Scripts that run on a box live in `src/assets/` and are bundled as text.
 - **Checks.** `bun run typecheck`, `bun test tests/unit`, and `bash tests/run.sh` on Linux (the real CLI against fake `boat`, `ssh`, `op`, `gh` and `t3` on `PATH`).
+
+### Optional persistent browser gateway
+
+[Browser ingress and rollback](scripts/gateway/browser/README.md) covers one HTTPS bookmark for interactive T3 workspaces. This is a separate, opt-in service. Installing the controller alone leaves it disabled.

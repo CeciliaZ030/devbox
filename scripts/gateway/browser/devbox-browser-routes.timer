@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh browser destinations independently of long reconciliation jobs
+
+[Timer]
+OnBootSec=10s
+OnUnitInactiveSec=20s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

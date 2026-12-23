@@ -1,0 +1,27 @@
+[Unit]
+Description=Devbox browser HTTPS gateway
+After=tailscaled.service network-online.target
+
+[Service]
+User=devbox-browser
+Group=devbox-browser
+EnvironmentFile=/etc/devbox-browser/listener
+Environment=BROWSER_ROUTES=/run/devbox-browser-routes/routes
+LoadCredential=server.pem:/etc/devbox-browser/server.pem
+LoadCredential=server.key:/etc/devbox-browser/server.key
+LoadCredential=client-ca.pem:/etc/devbox-browser/client-ca.pem
+ExecStart=/opt/devbox-browser/browser
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/var/lib/devbox-controller -/var/lib/t3-gateway -/etc/devbox-browser
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+LimitCORE=0
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
