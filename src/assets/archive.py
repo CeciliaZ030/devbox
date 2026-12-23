@@ -54,40 +54,30 @@ sensitive = re.compile(r"""(?ix)
     (?:get|read|fetch|lookup|reveal)[_-]?(?:secret|credential|password|api[_-]?key|access[_-]?token|token\b)|
     (?:echo|printf|os\.getenv|os\.environ|process\.env).*(?:secret|password|token|key|credential))
 """)
-unsafe_line = re.compile(r"(?:" + secret_name + r""" )[\\"']*\s*(?:[:=]|\s+\S)|
+field_name = r"(?:" + secret_name + r""")[\\"']*"""
+assignment = re.compile(field_name + r"\s*[:=]", re.I)
+unsafe_line = re.compile(field_name + r"""(?:\s*[:=]|\s+\S)|
     \b(?:bearer|basic)\s+\S+|\b[a-z][a-z0-9+.-]{0,20}://[^/\s]+@|
     (?:gh[pousr]_|github_pat_|sk-(?:live-|proj-|ant-)?|ops_|tskey-|AKIA|ASIA|xox[baprs]-|AIza|glpat-|npm_)[\w-]{8,}|
     \beyJ[\w-]+\.[\w-]+\.|data:[^,\s]*;base64,|\b(?:0x)?[0-9a-f]{64}\b|[A-Za-z0-9_+/=-]{80,}
 """, re.I | re.X)
-block_header = re.compile(r"(?:" + secret_name + r""")["']*[ \t]*[:=][ \t]*
-    (?P<style>[|>][+-]?[1-9]?[+-]?)?[ \t]*(?:\#.*)?$""", re.I | re.X)
 omitted = "[redacted]"
 
 
 def clean(text):
+    # A quoted scalar or nested object may continue past any apparent delimiter.
+    # Withhold the entire string before chunking if a credential has following lines.
+    last_break = max(text.rfind("\n"), text.rfind("\r"))
+    if last_break >= 0:
+        match = assignment.search(text)
+        if match and match.start() < last_break:
+            return omitted
     text = re.sub(r"-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)",
                   omitted, text, flags=re.S)
     text = re.sub(r"(?i)(https?://[^\s?#]+)[?#][^\s]*", r"\1[redacted]", text)
     text = re.sub(r"(?is)<(?:think|thinking|reasoning|analysis)>.*?(?:</(?:think|thinking|reasoning|analysis)>|$)", omitted, text)
-    lines = []
-    block_indent = None
-    for line in text.split("\n"):
-        stripped = line.lstrip(" \t")
-        indent = len(line) - len(stripped)
-        if block_indent is not None:
-            if not stripped.strip():
-                continue
-            if indent > block_indent or need_value:
-                need_value = False
-                continue
-            block_indent = None
-        header = block_header.search(line.rstrip("\r"))
-        if header:
-            # YAML literal/folded and nested values end at the next sibling.
-            block_indent = indent + (2 if stripped.startswith("- ") else 0)
-            need_value = not header["style"]  # Also protect KEY=\nvalue.
-        lines.append(omitted if header or unsafe_line.search(line) or token in line else line)
-    return "\n".join(lines)
+    return "\n".join(omitted if unsafe_line.search(line) or token in line else line
+                     for line in text.split("\n"))
 
 
 def credential_label(value):

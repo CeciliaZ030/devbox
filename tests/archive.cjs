@@ -133,7 +133,7 @@ echo "$FIXTURE_PR"
   add(243,"dynamic_tool",{toolName:"read",input:{path:"report"},outputOmitted:true});
   add(244,"dynamic_tool",{toolName:"read",output:{mimeType:"image/jpeg",data:canary}});
   for (let i=10;i<=240;i++) {
-    if (i<21 || i>30) add(i,i%2 ? "user_message":"assistant_message",{text:"exchange "+i});
+    if (i<21 || i>35) add(i,i%2 ? "user_message":"assistant_message",{text:"exchange "+i});
   }
   const probe = "SYNTHETIC_PROBE_ONLY";
   add(21,"command_execution",{input:'echo "$API_KEY"',output:probe});
@@ -149,6 +149,12 @@ echo "$FIXTURE_PR"
     DOCKER_AUTH_CONFIG:JSON.stringify({auths:{example:{auth:canary}}}),DOCKER_CONTEXT:"safe-build",
     logs:["DOCKER_AUTH_CONFIG="+canary,'{"DOCKER_AUTH_CONFIG":"'+canary+'"}',
       "  password: >- # folded\r\n    "+canary+"\r\n    "+canary+"\r\n  visible: kept"]}});
+  const ordinary = "author: review\nDOCKER_CONTEXT: safe-build\nvisible: ok";
+  add(31,"assistant_message",{text:'PASSWORD="first\n'+canary+'"\nvisible: ok'});
+  add(32,"assistant_message",{text:"password: 'first\n  "+canary+"'\nvisible: ok"});
+  add(33,"assistant_message",{text:'{\n  "credentials": {\n    "value": "'+canary+'"\n  }\n}\nvisible: ok'});
+  add(34,"assistant_message",{text:ordinary});
+  add(35,"user_message",{text:"prefix ".repeat(600)+"api_key: [\n  "+canary+"\n]"});
   add(241,"command_execution",{input:"touch "+temp+"/NEVER_REPLAY",output:"historical action only"});
   // Two unpaired messages between the first and second turns, and one after all activity.
   // Creation order differs from both lexical ID and last edit order.
@@ -169,6 +175,18 @@ echo "$FIXTURE_PR"
   const before = hash();
   const first = await cli("sync");
   assert.equal(first.threads,2);
+  const checkRedaction = async () => {
+    const rows = (await db.prepare("SELECT id,body FROM items WHERE env='fixture-env'").all()).results;
+    assert.ok(rows.every(row=>!row.body.includes(canary)));
+    assert.deepEqual((await cli("page","fixture-env","fed","--contains",canary)).items,[]);
+    const texts = id => rows.filter(row=>row.id===id).map(row=>JSON.parse(row.body).text);
+    for (const id of ["i29","i31","i32","i33","i35"]) assert.deepEqual(texts(id),["[redacted]"]);
+    assert.deepEqual(texts("i34"),[ordinary]);
+    const config = JSON.parse(texts("i30")[0]).output;
+    assert.equal(config.DOCKER_CONTEXT,"safe-build");
+    assert.deepEqual(config.logs,Array(3).fill("[redacted]"));
+  };
+  await checkRedaction();
   const hits = await cli("page","fixture-env","fed","--contains",probe);
   assert.deepEqual(hits.items.map(i=>i.id),["i23"]);
   assert.ok(hits.items[0].truncated);
@@ -177,6 +195,8 @@ echo "$FIXTURE_PR"
   assert.equal(hash(),before);
   assert.equal((await cli("sync")).chunks,0);
   assert.equal((await cli("sync","--reconcile")).chunks,first.chunks);
+  await checkRedaction();
+  console.log("multiline credential canaries absent from D1 and /page on sync and reconcile, controls preserved");
   assert.equal((await db.prepare("SELECT count(*) n FROM items").first()).n,first.chunks);
   console.log("initial",first,"duplicate, read-only digest and authorization checks passed");
   const key = ["fixture-env","fed"];
@@ -301,10 +321,6 @@ echo "$FIXTURE_PR"
   for (const id of ["i21","i22","i24","i25","i26","i27","i28"]) {
     assert.equal(all.find(i=>i.id===id).text,"[sensitive tool call and result withheld]");
   }
-  assert.match(all.find(i=>i.id==="i29").text,/visible: ok/);
-  const config = JSON.parse(all.find(i=>i.id==="i30").text).output;
-  assert.equal(config.DOCKER_CONTEXT,"safe-build");
-  assert.match(config.logs.at(-1),/visible: kept/);
   assert.ok(all.every(i=>i.model==="actual-late"));
   for (const table of ["sources","threads","items"]) {
     const contents = JSON.stringify((await db.prepare("SELECT * FROM "+table).all()).results);
