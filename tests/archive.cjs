@@ -66,7 +66,7 @@ async function drill() {
   };
   fs.mkdirSync(temp + "/.config/devbox", { recursive: true });
   fs.writeFileSync(temp + "/.config/devbox/op.env", "OP_SERVICE_ACCOUNT_TOKEN=fixture\n");
-  fs.writeFileSync(temp + "/op", `#!/bin/sh\ntest "$1" = read || exit 1\ncase "$2" in 'op://Routine/devbox thread archive/url') echo "$FIXTURE_URL";; 'op://Routine/devbox thread archive/credential') echo "$FIXTURE_AUTH";; *) exit 1;; esac\n`, { mode: 0o700 });
+  fs.writeFileSync(temp + "/op", `#!/bin/sh\necho "$*" >> "${temp}/op.calls"\ntest "$1" = read || exit 1\ncase "$2" in 'op://Routine/devbox thread archive/url') echo "$FIXTURE_URL";; 'op://Routine/devbox thread archive/credential') echo "$FIXTURE_AUTH";; *) exit 1;; esac\n`, { mode: 0o700 });
   fs.writeFileSync(temp + "/t3", '#!/bin/sh\necho "t3 v0.1.15"\n', { mode: 0o700 });
   const git = async (...a) => (await exec("git", a, { env })).stdout.trim();
   const cli = async (...a) => JSON.parse((await exec("./dist/devbox", ["archive", ...a], { env })).stdout);
@@ -159,7 +159,12 @@ async function drill() {
   t.prepare("UPDATE orchestration_v2_projection_turn_items SET turn_item_id=? WHERE ordinal=241").run(longId);
 
   const hash = () => createHash("sha256").update(fs.readFileSync(file)).digest("hex"), before = hash();
-  const t0 = Date.now(), first = await cli("sync");
+  // Absent opt-in marker: --if-enabled exits 0 silently with zero Routine/op reads.
+  const skipped = await exec("./dist/devbox", ["archive", "sync", "--if-enabled"], { env });
+  assert.equal(skipped.stdout, "");
+  assert.equal(fs.existsSync(temp + "/op.calls"), false);
+  fs.writeFileSync(temp + "/.config/devbox/archive-enabled", "");
+  const t0 = Date.now(), first = await cli("sync", "--if-enabled");
   assert.ok(Date.now() - t0 < 15000, "sync too slow on 20KB token");
   const checkRedaction = async () => {
     const rows = (await db.prepare("SELECT id,body FROM items WHERE env='fixture-env'").all()).results;

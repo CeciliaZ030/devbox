@@ -420,6 +420,7 @@ cli = argparse.ArgumentParser(prog="devbox archive")
 commands = cli.add_subparsers(dest="action", required=True)
 capture = commands.add_parser("sync", help="copy sanitized changes from this box")
 capture.add_argument("--reconcile", action="store_true")
+capture.add_argument("--if-enabled", action="store_true")
 capture.add_argument("--pin", nargs=2, metavar=("THREAD", "REPO"))
 find = commands.add_parser("find", help="search box and title or thread ID")
 find.add_argument("box")
@@ -434,6 +435,8 @@ for action in ("show", "verify", "page"):
         sub.add_argument("--contains", default="")
         sub.add_argument("--limit", type=int, choices=range(1, 9), default=3)
 args = cli.parse_args(sys.argv[4:])
+if args.action == "sync" and args.if_enabled and not (Path.home() / ".config/devbox/archive-enabled").exists():
+    sys.exit(0)
 os.environ["GIT_TERMINAL_PROMPT"] = "0"
 try:
     ref = "op://Routine/devbox thread archive/"

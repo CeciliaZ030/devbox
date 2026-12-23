@@ -29,7 +29,7 @@ NODE_PATH="$PWD/node_modules/archive-test/node_modules" node tests/archive.cjs
 1. Verify Workers Paid plan and remaining D1/Workers usage on the target Cloudflare account.
 2. With operator-only creds (`op://Employee/devbox thread archive deployment/CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN`, Workers Scripts Write + D1 Write) or dashboard session, create D1 + Worker named `devbox-thread-archive`, apply `archive/schema.sql`, set UUID in a deploy copy of `archive/wrangler.jsonc`, keep public/preview routes off unless approved, bind `DB`, and set `ARCHIVE_TOKEN` (32-byte random hex).
 3. Write the approved HTTPS origin to `op://Routine/devbox thread archive/url` and token to `op://Routine/devbox thread archive/credential`. Verify unauthenticated requests return `401`.
-4. After merge, `devbox` updates install `devbox-archive.service` (5-min timer) and `devbox sync` installs `/continue-devbox-thread`. Missing Routine config fails closed.
+4. After merge, `devbox-archive.service` stays inert (`ConditionPathExists=~/.config/devbox/archive-enabled` + `--if-enabled`, zero Routine lookups) until opted in. Enable one canary box with `mkdir -p ~/.config/devbox && touch ~/.config/devbox/archive-enabled` (disable/rollback: `rm -f ~/.config/devbox/archive-enabled`). Enable fleet-wide only in a follow-up change after canary acceptance; `devbox sync` installs `/continue-devbox-thread`.
 
 ## Notes & limitations
 

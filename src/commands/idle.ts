@@ -1,4 +1,5 @@
 import { readdirSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { boat, boatError } from "../boat";
 import { IDLE_TIMER, IDLE_UNIT, T3_PORT, type Config } from "../core/config";
@@ -27,11 +28,12 @@ export async function installIdleTimer(): Promise<void> {
   // Share the five-minute trigger. Archive failures must never block idle checks.
   const archiveChanged = await installSystemFile("/etc/systemd/system/devbox-archive.service", `[Unit]
 Description=devbox: archive sanitized T3 history
+ConditionPathExists=${homedir()}/.config/devbox/archive-enabled
 
 [Service]
 Type=oneshot
 User=${await userName()}
-ExecStart=/usr/local/bin/devbox archive sync
+ExecStart=/usr/local/bin/devbox archive sync --if-enabled
 TimeoutStartSec=15min`);
   const service = `[Unit]
 Wants=devbox-archive.service
