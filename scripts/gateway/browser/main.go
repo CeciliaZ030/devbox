@@ -1,4 +1,3 @@
-// A separate, unprivileged HTTPS service. No controller keys or T3 sessions.
 package main
 
 import (
@@ -21,31 +20,36 @@ import (
 	"os"
 	"regexp"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 )
 
 type route struct{ Name, Box, Node, Environment, IP string }
 
 var (
-	label   = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$`)
-	id      = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,80}$`)
-	tailnet = netip.MustParsePrefix("100.64.0.0/10")
-	silent  = log.New(io.Discard, "", 0)
-	denied  = errors.New("unverified target")
+	label      = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$`)
+	id         = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,80}$`)
+	tailnet    = netip.MustParsePrefix("100.64.0.0/10")
+	silent     = log.New(io.Discard, "", 0)
+	denied     = errors.New("unverified target")
+	tailscaled = &http.Transport{IdleConnTimeout: 30 * time.Second, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", "/var/run/tailscale/tailscaled.sock")
+	}}
+	picker = template.Must(template.New("index").Parse(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Devboxes</title>
+<style>body{font:18px system-ui;max-width:34rem;margin:10vh auto;padding:1rem;background:#111720;color:#eef}a{display:block;color:#a6e5db;border-top:1px solid #475261;padding:1rem 0;text-decoration:none}a:hover{text-decoration:underline}small{color:#abc}</style>
+<h1>Devboxes</h1><p>Choose a workspace to open T3 Code.</p>
+{{range $host,$t := .}}<a href="https://{{$host}}/">{{$t.Name}} ↗</a>{{else}}<p>No workspaces available.</p>{{end}}
+<p><small>Refresh to check for new workspaces.</small></p>`))
 )
 
 func (r route) host(domain string) string {
-	// The name is for display only. Reusing it cannot inherit a browser origin.
 	sum := sha256.Sum256([]byte(r.Box + "." + r.Node + "." + r.Environment))
 	return fmt.Sprintf("vm-%x.%s", sum[:16], domain)
 }
 
 type gateway struct {
 	domain, file string
-	verify       func(context.Context, route) error
-	mu           sync.Mutex
-	routes       map[string]*target
+	routes       atomic.Pointer[map[string]*target]
 }
 
 type target struct {
@@ -55,24 +59,26 @@ type target struct {
 	proxy  *httputil.ReverseProxy
 }
 
-// Atomic file replacement is the only interface to the controller. Expire
-// snapshots even when the publisher crashes. Cancel upgrades on withdrawal.
+func (g *gateway) snapshot() map[string]*target {
+	if snap := g.routes.Load(); snap != nil {
+		return *snap
+	}
+	return nil
+}
+
 func (g *gateway) refresh() {
-	f, err := os.Open(g.file)
 	var rows []route
-	if err == nil {
-		defer f.Close()
-		info, err := f.Stat()
-		if err == nil && time.Since(info.ModTime()) < 90*time.Second && !info.ModTime().After(time.Now()) {
-			data, err := io.ReadAll(io.LimitReader(f, 1<<20))
-			if err != nil || json.Unmarshal(data, &rows) != nil {
-				rows = nil
+	if f, err := os.Open(g.file); err == nil {
+		if info, err := f.Stat(); err == nil {
+			if age := time.Since(info.ModTime()); age >= 0 && age < 90*time.Second {
+				if data, err := io.ReadAll(io.LimitReader(f, 1<<20)); err == nil && json.Unmarshal(data, &rows) != nil {
+					rows = nil
+				}
 			}
 		}
+		f.Close()
 	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	next := map[string]*target{}
+	prev, next := g.snapshot(), map[string]*target{}
 	for _, r := range rows {
 		ip, err := netip.ParseAddr(r.IP)
 		if err != nil || !tailnet.Contains(ip) || !label.MatchString(r.Name) || !strings.HasPrefix(r.Box, "bx_") ||
@@ -80,43 +86,40 @@ func (g *gateway) refresh() {
 			continue
 		}
 		h := r.host(g.domain)
-		if old := g.routes[h]; old != nil && old.route == r {
+		if next[h] != nil {
+			continue
+		}
+		if old := prev[h]; old != nil && old.route == r {
 			next[h] = old
 			continue
 		}
 		life, cancel := context.WithCancel(context.Background())
-		next[h] = &target{r, life, cancel, g.reverse(r)}
+		next[h] = &target{r, life, cancel, reverse(r)}
 	}
-	for h, t := range g.routes {
+	g.routes.Store(&next)
+	for h, t := range prev {
 		if next[h] != t {
 			t.cancel()
 			t.proxy.Transport.(*http.Transport).CloseIdleConnections()
 		}
 	}
-	g.routes = next
 }
 
-// Confirm the peer after TCP connect but before sending any browser bytes.
-// Never resolve a reused feature name or honor an HTTP proxy environment.
 func whois(ctx context.Context, r route) error {
-	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", "/var/run/tailscale/tailscaled.sock")
-	}, DisableKeepAlives: true}
 	req, _ := http.NewRequestWithContext(ctx, "GET", "http://local-tailscaled.sock/localapi/v0/whois?addr="+r.IP+":3773", nil)
-	res, err := tr.RoundTrip(req)
+	res, err := tailscaled.RoundTrip(req)
 	if err != nil {
 		return denied
 	}
 	defer res.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20+1))
 	var reply struct{ Node struct{ StableID string } }
-	if res.StatusCode != 200 || json.NewDecoder(res.Body).Decode(&reply) != nil || reply.Node.StableID != r.Node {
+	if err != nil || len(body) > 1<<20 || res.StatusCode != 200 || json.Unmarshal(body, &reply) != nil || reply.Node.StableID != r.Node {
 		return denied
 	}
 	return nil
 }
 
-// Check the auth policy on the very connection that will carry user traffic.
-// A loopback-only or already authenticated upstream must never be published.
 func requiresPairing(c net.Conn, addr string) bool {
 	if c.SetDeadline(time.Now().Add(5*time.Second)) != nil {
 		return false
@@ -125,7 +128,8 @@ func requiresPairing(c net.Conn, addr string) bool {
 	if req.Write(c) != nil {
 		return false
 	}
-	res, err := http.ReadResponse(bufio.NewReader(c), req)
+	br := bufio.NewReader(c)
+	res, err := http.ReadResponse(br, req)
 	if err != nil {
 		return false
 	}
@@ -137,14 +141,14 @@ func requiresPairing(c net.Conn, addr string) bool {
 			BootstrapMethods []string
 		}
 	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, 16384))
-	return err == nil && res.StatusCode == 200 && !res.Close && json.Unmarshal(body, &session) == nil &&
-		session.Authenticated != nil && !*session.Authenticated && session.Auth.Policy == "remote-reachable" &&
-		len(session.Auth.BootstrapMethods) == 1 && session.Auth.BootstrapMethods[0] == "one-time-token" &&
-		c.SetDeadline(time.Time{}) == nil
+	body, err := io.ReadAll(io.LimitReader(res.Body, 16385))
+	return err == nil && len(body) <= 16384 && br.Buffered() == 0 && res.StatusCode == 200 && !res.Close &&
+		json.Unmarshal(body, &session) == nil && session.Authenticated != nil && !*session.Authenticated &&
+		session.Auth.Policy == "remote-reachable" && len(session.Auth.BootstrapMethods) == 1 &&
+		session.Auth.BootstrapMethods[0] == "one-time-token" && c.SetDeadline(time.Time{}) == nil
 }
 
-func (g *gateway) reverse(r route) *httputil.ReverseProxy {
+func reverse(r route) *httputil.ReverseProxy {
 	addr := net.JoinHostPort(r.IP, "3773")
 	transport := &http.Transport{ResponseHeaderTimeout: 30 * time.Second, IdleConnTimeout: 15 * time.Second,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -154,7 +158,7 @@ func (g *gateway) reverse(r route) *httputil.ReverseProxy {
 			if err != nil {
 				return nil, err
 			}
-			if g.verify(ctx, r) != nil || !requiresPairing(c, addr) {
+			if whois(ctx, r) != nil || !requiresPairing(c, addr) {
 				c.Close()
 				return nil, denied
 			}
@@ -164,11 +168,8 @@ func (g *gateway) reverse(r route) *httputil.ReverseProxy {
 		Rewrite: func(p *httputil.ProxyRequest) {
 			p.SetURL(&url.URL{Scheme: "http", Host: addr})
 			h := p.Out.Header
-			h.Del("Cookie")
-			h.Del("Referer")
-			h.Del("Authorization")
 			for k := range h {
-				if strings.HasPrefix(k, "X-Forwarded-") || strings.HasPrefix(k, "X-Real-") {
+				if k == "Cookie" || k == "Referer" || k == "Authorization" || strings.HasPrefix(k, "X-Forwarded-") || strings.HasPrefix(k, "X-Real-") {
 					h.Del(k)
 				}
 			}
@@ -186,16 +187,10 @@ func (g *gateway) reverse(r route) *httputil.ReverseProxy {
 			cookies := res.Cookies()
 			res.Header.Del("Set-Cookie")
 			for _, c := range cookies {
-				if !strings.HasPrefix(c.Name, "t3_session_") {
-					continue
+				if strings.HasPrefix(c.Name, "t3_session_") {
+					c.Name, c.Domain, c.Path, c.Secure, c.HttpOnly, c.SameSite = "__Host-"+c.Name, "", "/", true, true, http.SameSiteStrictMode
+					res.Header.Add("Set-Cookie", c.String())
 				}
-				c.Name = "__Host-" + c.Name
-				c.Domain = ""
-				c.Path = "/"
-				c.Secure = true
-				c.HttpOnly = true
-				c.SameSite = http.SameSiteStrictMode
-				res.Header.Add("Set-Cookie", c.String())
 			}
 			for k := range res.Header {
 				if strings.HasPrefix(k, "Access-Control-") {
@@ -208,12 +203,6 @@ func (g *gateway) reverse(r route) *httputil.ReverseProxy {
 	}
 }
 
-var picker = template.Must(template.New("index").Parse(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Devboxes</title>
-<style>body{font:18px system-ui;max-width:34rem;margin:10vh auto;padding:1rem;background:#111720;color:#eef}a{display:block;color:#a6e5db;border-top:1px solid #475261;padding:1rem 0;text-decoration:none}a:hover{text-decoration:underline}small{color:#abc}</style>
-<h1>Devboxes</h1><p>Choose a workspace to open T3 Code.</p>
-{{range $host,$name := .}}<a href="https://{{$host}}/">{{$name}} ↗</a>{{else}}<p>No workspaces available.</p>{{end}}
-<p><small>Refresh to check for new workspaces.</small></p>`))
-
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
@@ -222,32 +211,26 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		host = r.Host
 	}
-	if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || host != r.TLS.ServerName || r.URL.IsAbs() || r.Method == "CONNECT" {
+	if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || host == "" || host != r.TLS.ServerName || r.URL.IsAbs() || r.Method == "CONNECT" {
 		http.Error(w, "Denied", 403)
 		return
 	}
-	g.mu.Lock()
-	t := g.routes[r.Host]
+	routes := g.snapshot()
 	if r.Host == g.domain && r.URL.Path == "/" && r.Method == "GET" {
-		names := map[string]string{}
-		for h, entry := range g.routes {
-			names[h] = entry.Name
-		}
-		g.mu.Unlock()
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		picker.Execute(w, names)
+		picker.Execute(w, routes)
 		return
 	}
-	g.mu.Unlock()
+	t := routes[r.Host]
 	if t == nil {
 		http.NotFound(w, r)
 		return
 	}
-	origin := r.Header.Get("Origin")
-	upgrade := r.Header.Get("Upgrade")
-	needsOrigin := origin != "" || upgrade != "" || (r.Method != "GET" && r.Method != "HEAD")
-	if (needsOrigin && origin != "https://"+r.Host) || (upgrade != "" && !strings.EqualFold(upgrade, "websocket")) {
+	origins, upgrades := r.Header.Values("Origin"), r.Header.Values("Upgrade")
+	if len(origins) > 1 || len(upgrades) > 1 ||
+		((len(origins) > 0 || len(upgrades) > 0 || (r.Method != "GET" && r.Method != "HEAD")) && r.Header.Get("Origin") != "https://"+r.Host) ||
+		(len(upgrades) > 0 && !strings.EqualFold(r.Header.Get("Upgrade"), "websocket")) {
 		http.Error(w, "Denied", 403)
 		return
 	}
@@ -264,15 +247,18 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	stop := context.AfterFunc(t.life, cancel)
-	defer stop()
+	defer context.AfterFunc(t.life, cancel)()
 	t.proxy.ServeHTTP(w, r.WithContext(ctx))
 }
 
 func main() {
-	domain := os.Getenv("BROWSER_DOMAIN")
+	domain, addr, file := os.Getenv("BROWSER_DOMAIN"), os.Getenv("BROWSER_LISTEN"), os.Getenv("BROWSER_ROUTES")
 	if !regexp.MustCompile(`^[a-z0-9-]+(\.[a-z0-9-]+)+(:[0-9]+)?$`).MatchString(domain) {
 		log.Fatal("invalid BROWSER_DOMAIN")
+	}
+	listen, err := netip.ParseAddrPort(addr)
+	if err != nil || !listen.Addr().IsLoopback() || listen.Port() == 0 || file == "" {
+		log.Fatal("need a loopback listener and registry")
 	}
 	dir := os.Getenv("CREDENTIALS_DIRECTORY")
 	ca, err := os.ReadFile(dir + "/client-ca.pem")
@@ -280,20 +266,16 @@ func main() {
 	if err != nil || !pool.AppendCertsFromPEM(ca) {
 		log.Fatal("missing dedicated client CA")
 	}
-	g := &gateway{domain: domain, file: os.Getenv("BROWSER_ROUTES"), verify: whois}
+	g := &gateway{domain: domain, file: file}
 	g.refresh()
 	go func() {
 		for range time.Tick(time.Second) {
 			g.refresh()
 		}
 	}()
-	s := http.Server{Addr: os.Getenv("BROWSER_LISTEN"), Handler: g, ErrorLog: silent, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second,
+	s := http.Server{Addr: addr, Handler: g, ErrorLog: silent, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second,
 		TLSConfig:    &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: pool},
 		TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){}}
-	listen, err := netip.ParseAddrPort(s.Addr)
-	if err != nil || !listen.Addr().IsLoopback() || listen.Port() == 0 || g.file == "" {
-		log.Fatal("need a loopback listener and registry")
-	}
 	if s.ListenAndServeTLS(dir+"/server.pem", dir+"/server.key") != nil {
 		log.Fatal("HTTPS listener failed")
 	}
