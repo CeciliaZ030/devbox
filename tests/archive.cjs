@@ -12,6 +12,34 @@ const token = randomBytes(32).toString("hex");
 const mf = new Miniflare({ modules: true, scriptPath: "archive/worker.js",
   compatibilityDate: "2026-01-01", d1Databases: ["DB"], bindings: { ARCHIVE_TOKEN: token } });
 
+async function overlappingWrites(url, db) {
+  const post = async (path, data) => (await fetch(url+path, {
+    method:"POST", headers:{authorization:"Bearer "+token}, body:JSON.stringify({env:"race",...data}),
+  })).status;
+  const write = (seq,rows,thread="race") => post("write",{
+    thread,seq,rows,meta:{title:"version "+seq,updated:"2026-12-01"},
+  });
+  const row = (id,text,part=0,parts=1) => ({id,part,ordinal:1,body:{text,parts}});
+  const same = row("same","unchanged");
+  const pair = id => [row(id,"first",0,2),row(id,"second",1,2)];
+  assert.equal(await write(1,[same,...pair("shortened"),...pair("kept")]),200);
+  assert.equal(await write(3,[same,row("shortened","new")]),200);
+  const snapshot = async () => (await db.prepare(
+    "SELECT id,part,seq,json_extract(body,'$.text') AS text FROM items WHERE env='race' ORDER BY id,part"
+  ).all()).results.map(r=>[r.id,r.part,r.seq,r.text]);
+  const expected = [["kept",0,1,"first"],["kept",1,1,"second"],["same",0,3,"unchanged"],["shortened",0,3,"new"]];
+  assert.deepEqual(await snapshot(),expected);
+  const old = [row("same","old"),...pair("shortened"),row("kept","old")];
+  assert.equal(await write(2,old),409);
+  assert.deepEqual(await snapshot(),expected);
+  assert.equal(await post("ack",{box:"fixture",previous:0,seq:3}),200);
+  assert.equal(await write(2,old),409);
+  assert.equal(await write(2,old,"absent"),409);
+  assert.deepEqual(await snapshot(),expected);
+  assert.deepEqual((await db.prepare("SELECT title FROM threads WHERE env='race'").all()).results,[{title:"version 3"}]);
+  console.log("unchanged item sequence advanced, stale inserts, deletes and updates blocked before and after ack");
+}
+
 async function drill() {
   const url = String(await mf.ready);
   const db = await mf.getD1Database("DB");
@@ -105,7 +133,7 @@ echo "$FIXTURE_PR"
   add(243,"dynamic_tool",{toolName:"read",input:{path:"report"},outputOmitted:true});
   add(244,"dynamic_tool",{toolName:"read",output:{mimeType:"image/jpeg",data:canary}});
   for (let i=10;i<=240;i++) {
-    if (i<21 || i>28) add(i,i%2 ? "user_message":"assistant_message",{text:"exchange "+i});
+    if (i<21 || i>30) add(i,i%2 ? "user_message":"assistant_message",{text:"exchange "+i});
   }
   const probe = "SYNTHETIC_PROBE_ONLY";
   add(21,"command_execution",{input:'echo "$API_KEY"',output:probe});
@@ -116,6 +144,11 @@ echo "$FIXTURE_PR"
   add(26,"dynamic_tool",{toolName:"getCredential",input:{},output:{text:canary}});
   add(27,"dynamic_tool",{toolName:"read",input:{name:"API_KEY"},output:{text:canary}});
   add(28,"dynamic_tool",{toolName:"read",input:{path:"op://Routine/fixture/value"},output:{text:canary}});
+  add(29,"assistant_message",{text:"password: |\n  "+canary+"\n\n  "+canary+"\nvisible: ok"});
+  add(30,"dynamic_tool",{toolName:"read",input:{path:"config"},output:{
+    DOCKER_AUTH_CONFIG:JSON.stringify({auths:{example:{auth:canary}}}),DOCKER_CONTEXT:"safe-build",
+    logs:["DOCKER_AUTH_CONFIG="+canary,'{"DOCKER_AUTH_CONFIG":"'+canary+'"}',
+      "  password: >- # folded\r\n    "+canary+"\r\n    "+canary+"\r\n  visible: kept"]}});
   add(241,"command_execution",{input:"touch "+temp+"/NEVER_REPLAY",output:"historical action only"});
   // Two unpaired messages between the first and second turns, and one after all activity.
   // Creation order differs from both lexical ID and last edit order.
@@ -185,6 +218,13 @@ echo "$FIXTURE_PR"
   t.exec(`UPDATE orchestration_v2_projection_threads SET payload_json='{"branch":"benchmark","pullRequests":[]}' WHERE thread_id='fed'`);
   await cli("sync","--reconcile");
   assert.equal((await cli("verify",...key)).pins["example/fixture"].head,head);
+  for (const [branch,worktreePath] of [["benchmark",temp+"/missing"],["other","/outside-code"],["benchmark",temp]]) {
+    t.prepare("UPDATE orchestration_v2_projection_threads SET payload_json=? WHERE thread_id='fed'")
+      .run(JSON.stringify({branch,worktreePath,pullRequests:[]}));
+    await cli("sync","--reconcile");
+    assert.match((await cli("show",...key)).meta.gitWarning,/Source checkout unavailable/);
+    await assert.rejects(cli("verify",...key),/Source checkout unavailable/);
+  }
   setLinks([]);
   await cli("sync","--reconcile");
   await assert.rejects(cli("verify",...key),/Source branch or PR changed/);
@@ -261,6 +301,10 @@ echo "$FIXTURE_PR"
   for (const id of ["i21","i22","i24","i25","i26","i27","i28"]) {
     assert.equal(all.find(i=>i.id===id).text,"[sensitive tool call and result withheld]");
   }
+  assert.match(all.find(i=>i.id==="i29").text,/visible: ok/);
+  const config = JSON.parse(all.find(i=>i.id==="i30").text).output;
+  assert.equal(config.DOCKER_CONTEXT,"safe-build");
+  assert.match(config.logs.at(-1),/visible: kept/);
   assert.ok(all.every(i=>i.model==="actual-late"));
   for (const table of ["sources","threads","items"]) {
     const contents = JSON.stringify((await db.prepare("SELECT * FROM "+table).all()).results);
@@ -281,5 +325,6 @@ echo "$FIXTURE_PR"
   await assert.rejects(cli("verify",...key),/branch missing/);
   assert.ok((await cli("page",...key)).items.length);
   console.log("failed ack retried, unsupported schema rejected, moved and missing branches blocked, transcript available");
+  await overlappingWrites(url,db);
 }
 drill().finally(async()=>{ await mf.dispose(); fs.rmSync(temp,{recursive:true,force:true}); });

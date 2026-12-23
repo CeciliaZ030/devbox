@@ -60,12 +60,16 @@ export default {
     }
     if (path !== "/write" || !number(seq) || !valid(meta?.title) || !valid(meta.updated) ||
         !Array.isArray(rows) || rows.length > 40 || (pin && !valid(pin.repo))) return bad();
-    const writes = [sql(`INSERT INTO threads VALUES (?,?,?,?,?,?,?)
+    // Check inside the batch, including deletes and inserts with no conflicting row.
+    // The thread can be ahead of the source cursor while a sync is still in flight.
+    const current = `NOT EXISTS (SELECT 1 FROM sources WHERE env=? AND seq>?)
+      AND NOT EXISTS (SELECT 1 FROM threads WHERE env=? AND thread=? AND seq>?)`;
+    const guard = [env,seq,env,thread,seq];
+    const writes = [sql(`INSERT INTO threads SELECT ?,?,?,?,?,?,? WHERE ${current}
       ON CONFLICT(env,thread) DO UPDATE SET title=excluded.title,updated=excluded.updated,
         meta=excluded.meta,seq=excluded.seq,
-        pins=CASE WHEN ? IS NULL THEN threads.pins ELSE json_set(threads.pins,?,json(?)) END
-      WHERE excluded.seq>=threads.seq`,env,thread,meta.title,meta.updated,
-      JSON.stringify(meta),JSON.stringify(pin ? { [pin.repo]: pin } : {}),seq,
+        pins=CASE WHEN ? IS NULL THEN threads.pins ELSE json_set(threads.pins,?,json(?)) END`,env,thread,meta.title,meta.updated,
+      JSON.stringify(meta),JSON.stringify(pin ? { [pin.repo]: pin } : {}),seq,...guard,
       pin?.repo ?? null,'$."' + pin?.repo + '"',JSON.stringify(pin ?? null))];
     for (const row of rows) {
       if (!row) return bad();
@@ -75,13 +79,15 @@ export default {
       const tie = body.status === "unpaired" ? body.at : "";
       const pos = [String(ordinal).padStart(16,"0"),tie,id,String(part).padStart(10,"0")].join("/");
       if (!part) writes.push(sql(`DELETE FROM items WHERE env=? AND thread=? AND id=?
-        AND part>=? AND seq<=?`,env,thread,id,body.parts,seq));
-      writes.push(sql(`INSERT INTO items VALUES (?,?,?,?,?,?,?)
+        AND part>=? AND seq<=? AND ${current}`,env,thread,id,body.parts,seq,...guard));
+      writes.push(sql(`INSERT INTO items SELECT ?,?,?,?,?,?,? WHERE ${current}
         ON CONFLICT(env,thread,id,part) DO UPDATE SET pos=excluded.pos,body=excluded.body,seq=excluded.seq
-        WHERE excluded.seq>=items.seq AND (excluded.body<>items.body OR excluded.pos<>items.pos)`,
-        env,thread,id,part,pos,JSON.stringify(body),seq));
+        WHERE excluded.seq>items.seq OR
+          (excluded.seq=items.seq AND (excluded.body<>items.body OR excluded.pos<>items.pos))`,
+        env,thread,id,part,pos,JSON.stringify(body),seq,...guard));
     }
-    await DB.batch(writes);
+    const [accepted] = await DB.batch(writes);
+    if (!accepted.meta.changes) return reply({ error: "stale sequence" },409);
     return reply({ written: rows.length });
   },
 };
