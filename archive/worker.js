@@ -62,15 +62,18 @@ export default {
         !Array.isArray(rows) || rows.length > 40 || (pin && !valid(pin.repo))) return bad();
     const writes = [sql(`INSERT INTO threads VALUES (?,?,?,?,?,?,?)
       ON CONFLICT(env,thread) DO UPDATE SET title=excluded.title,updated=excluded.updated,
-        meta=excluded.meta,pins=json_patch(threads.pins,excluded.pins),seq=excluded.seq
+        meta=excluded.meta,seq=excluded.seq,
+        pins=CASE WHEN ? IS NULL THEN threads.pins ELSE json_set(threads.pins,?,json(?)) END
       WHERE excluded.seq>=threads.seq`,env,thread,meta.title,meta.updated,
-      JSON.stringify(meta),JSON.stringify(pin ? { [pin.repo]: pin } : {}),seq)];
+      JSON.stringify(meta),JSON.stringify(pin ? { [pin.repo]: pin } : {}),seq,
+      pin?.repo ?? null,'$."' + pin?.repo + '"',JSON.stringify(pin ?? null))];
     for (const row of rows) {
       if (!row) return bad();
       const { id, part, ordinal, body } = row;
       if (!valid(id) || !number(part) || !number(ordinal) || !number(body?.parts) ||
           part >= body.parts || typeof body.text !== "string" || body.text.length > 8192) return bad();
-      const pos = [String(ordinal).padStart(16,"0"),id,String(part).padStart(10,"0")].join("/");
+      const tie = body.status === "unpaired" ? body.at : "";
+      const pos = [String(ordinal).padStart(16,"0"),tie,id,String(part).padStart(10,"0")].join("/");
       if (!part) writes.push(sql(`DELETE FROM items WHERE env=? AND thread=? AND id=?
         AND part>=? AND seq<=?`,env,thread,id,body.parts,seq));
       writes.push(sql(`INSERT INTO items VALUES (?,?,?,?,?,?,?)

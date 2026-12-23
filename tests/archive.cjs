@@ -56,6 +56,13 @@ esac
   await git("-C",repo,"-c","user.name=test","-c","user.email=test@example.invalid","commit","-qm","fixture");
   await git("-C",repo,"push","-q","origin","benchmark");
   const head = await git("-C",repo,"rev-parse","HEAD");
+  // Model GitHub's four-field response without a network or credential.
+  const link = "https://github.com/example/fixture/pull/42";
+  env.FIXTURE_PR = JSON.stringify(["example/fixture","example/fixture","benchmark",head]);
+  fs.writeFileSync(temp+"/gh",`#!/bin/sh
+test "$1 $2 $3 $4 $5" = "api --hostname github.com repos/example/fixture/pulls/42 --jq" || exit 42
+echo "$FIXTURE_PR"
+`,{mode:0o700});
   fs.mkdirSync(source);
   fs.writeFileSync(source+"/environment-id","fixture-env\n");
   const file = source+"/statev2.sqlite";
@@ -64,12 +71,12 @@ esac
     INSERT INTO orchestration_v2_projection_metadata VALUES ('thread-projections',1,2);
     CREATE TABLE orchestration_v2_projection_threads(thread_id,title,updated_at,project_id,payload_json,deleted_at);
     INSERT INTO orchestration_v2_projection_threads VALUES
-      ('fed','Fed benchmark','2026-12-01','p','{"branch":"benchmark"}',NULL),
+      ('fed','Fed benchmark','2026-12-01','p','{"branch":null}',NULL),
       ('other','Fed benchmark retry','2026-12-02','p','{}',NULL);
     CREATE TABLE projection_projects(project_id,title,workspace_root);
-    CREATE TABLE projection_thread_pull_requests(thread_id,url);
-    INSERT INTO projection_thread_pull_requests VALUES ('fed','https://github.com/example/fixture/pull/42');
-    CREATE TABLE orchestration_v2_projection_messages(message_id,thread_id,role,updated_at,run_id,payload_json);
+    CREATE TABLE projection_thread_pull_requests(thread_id,url,source,snapshot_json);
+    INSERT INTO projection_thread_pull_requests VALUES ('fed','https://github.com/example/fixture/pull/42','agent','{"headBranch":"benchmark"}');
+    CREATE TABLE orchestration_v2_projection_messages(message_id,thread_id,role,created_at,updated_at,run_id,payload_json);
     CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id,thread_id,ordinal,type,status,updated_at,run_id,payload_json);
     CREATE TABLE orchestration_v2_projection_runs(run_id,payload_json);
     INSERT INTO orchestration_v2_projection_runs VALUES ('run','{"activeAttemptId":"attempt","model":"requested"}');
@@ -77,12 +84,13 @@ esac
     INSERT INTO orchestration_v2_projection_provider_turns VALUES ('fed','attempt',1,'{"model":"executed"}');
     CREATE TABLE orchestration_events(stream_id,sequence,application_event_version,aggregate_kind,event_type,payload_json);
     INSERT INTO orchestration_events VALUES ('fed',1,2,'thread','thread.created','{}');`);
-  t.prepare("INSERT INTO projection_projects VALUES ('p','example',?)").run(repo);
+  t.prepare("INSERT INTO projection_projects VALUES ('p','example',?)").run(temp);
+  assert.ok(!fs.existsSync(temp+"/.git"));
   const add = (i,type,data) => t.prepare("INSERT INTO orchestration_v2_projection_turn_items VALUES (?,'fed',?,?,'completed','2026-12-01','run',?)")
     .run("i"+i,i,type,JSON.stringify(data));
   const canary = "CANARY_NO_EXPORT";
   const transcript = "A repeated benchmark observation. ".repeat(1200)+"End of long observation.";
-  t.prepare("INSERT INTO orchestration_v2_projection_messages VALUES ('m','fed','user','2026-12-01','run',?)")
+  t.prepare("INSERT INTO orchestration_v2_projection_messages VALUES ('m','fed','user','2026-12-01','2026-12-01','run',?)")
     .run(JSON.stringify({text:"Compute the median of samples.\n"+"API_KEY="+canary,
       attachments:[{id:"s",name:"plot.png",mimeType:"image/png",data:canary}]}));
   add(1,"user_message",{messageId:"m"});
@@ -98,6 +106,21 @@ esac
   add(244,"dynamic_tool",{toolName:"read",output:{mimeType:"image/jpeg",data:canary}});
   for (let i=10;i<=240;i++) add(i,i%2 ? "user_message":"assistant_message",{text:"exchange "+i});
   add(241,"command_execution",{input:"touch "+temp+"/NEVER_REPLAY",output:"historical action only"});
+  // Two unpaired messages between the first and second turns, and one after all activity.
+  // Creation order differs from both lexical ID and last edit order.
+  t.exec(`UPDATE orchestration_v2_projection_turn_items SET updated_at='2026-12-03' WHERE ordinal>1;
+    INSERT INTO orchestration_v2_projection_messages VALUES
+      ('z','fed','assistant','2026-12-02T03:00:00Z','2026-12-06','run','{"text":"first gap"}'),
+      ('a','fed','user','2026-12-02T04:00:00Z','2026-12-02','run','{"text":"second gap"}'),
+      ('late','fed','assistant','2026-12-04','2026-12-04','run','{"text":"last gap"}');`);
+  add(242,"dynamic_tool",{toolName:"inspect",output:{
+    headers:{"X-Auth-Key":canary}, privateKey:canary, session:canary, auth:canary,
+    extra:[{name:"API_KEY",value:canary},{label:"password",value:canary}],
+    logs:["ssh://user:"+canary+"@example.invalid","api_key:\n"+canary,
+      "DATABASE_URL="+canary, "access_key_id="+canary, "0x"+"ab".repeat(32),
+      "https://example.invalid/path?sig="+canary,"<analysis>"+canary+"</analysis>"]}});
+  const longId = "provider:"+ "x".repeat(512);
+  t.prepare("UPDATE orchestration_v2_projection_turn_items SET turn_item_id=? WHERE ordinal=241").run(longId);
   const hash = () => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
   const before = hash();
   const first = await cli("sync");
@@ -110,6 +133,47 @@ esac
   const key = ["fixture-env","fed"];
   const pin = (await cli("verify",...key)).pins["example/fixture"];
   assert.equal(pin.head,head);
+  assert.equal(pin.pr,link);
+  assert.equal((await cli("page",...key,"--latest","--limit","1")).items[0].text,"last gap");
+  const hashed = "sha256:"+createHash("sha256").update(longId).digest("hex");
+  assert.equal((await cli("page",...key,"--contains","NEVER_REPLAY")).items[0].id,hashed);
+  const original = env.FIXTURE_PR;
+  for (const [source,ref,sha] of [["fork/fixture","benchmark",head],
+       ["example/fixture","benchmark","a".repeat(40)],["example/fixture","moved",head]]) {
+    env.FIXTURE_PR=JSON.stringify(["example/fixture",source,ref,sha]);
+    await assert.rejects(cli("verify",...key),/HEAD changed/);
+    await cli("sync","--reconcile");
+    await assert.rejects(cli("verify",...key),/forked, moved or unverified/);
+    env.FIXTURE_PR=original;
+    await cli("sync","--reconcile");
+  }
+  const setLinks = links => t.prepare("UPDATE orchestration_v2_projection_threads SET payload_json=? WHERE thread_id='fed'")
+    .run(JSON.stringify({pullRequests:links}));
+  const linked = {url:link,repository:"example/fixture",number:42,host:"github.com",source:"agent"};
+  const another = {url:link+"1",source:"agent"};
+  setLinks([linked,another]);
+  await cli("sync","--reconcile");
+  await assert.rejects(cli("verify",...key),/Multiple linked PRs/);
+  setLinks([{...linked,watch:{headSha:"b".repeat(40)}}]);
+  await cli("sync","--reconcile");
+  await assert.rejects(cli("verify",...key),/forked, moved or unverified/);
+  setLinks([linked,{...another,source:"stack-dismissed"}]);
+  await cli("sync","--reconcile");
+  assert.equal((await cli("verify",...key)).pins["example/fixture"].head,head);
+  console.log("multi-repo PR pin, fork, ref, SHA, watch, ambiguity and dismissal checks passed");
+  setLinks([]);
+  await cli("sync","--reconcile");
+  await assert.rejects(cli("verify",...key),/Source branch or PR changed/);
+  const workspace = root => t.prepare("UPDATE projection_projects SET workspace_root=?").run(root);
+  workspace(repo);
+  t.exec(`UPDATE orchestration_v2_projection_threads SET payload_json='{"branch":"benchmark","pullRequests":[]}' WHERE thread_id='fed'`);
+  await cli("sync","--reconcile");
+  assert.equal((await cli("verify",...key)).pins["example/fixture"].head,head);
+  setLinks([]);
+  await cli("sync","--reconcile");
+  await assert.rejects(cli("verify",...key),/Source branch or PR changed/);
+  workspace(temp);
+  setLinks([linked]);
   await cli("sync","--pin","fed",repo);
   assert.equal((await cli("verify",...key)).pins["example/fixture"].head,head);
   await assert.rejects(cli("sync","--pin","absent",repo),/Unknown local thread/);
@@ -126,10 +190,19 @@ esac
   assert.equal((await cli("show",...key)).pending,0);
   assert.equal(update.chunks,1);
   console.log("incremental",update);
+  t.exec(`UPDATE orchestration_v2_projection_metadata SET last_sequence=3;
+    UPDATE orchestration_v2_projection_provider_turns SET payload_json='{"model":"actual-late"}';
+    INSERT INTO orchestration_events VALUES ('fed',3,2,'thread','provider-turn.updated',
+      '{"id":"turn-1","runAttemptId":"attempt","model":"actual-late"}');`);
+  const modelUpdate = await cli("sync");
+  assert.equal(modelUpdate.chunks,first.chunks);
+  assert.equal((await cli("page",...key)).items[0].model,"actual-late");
+  console.log("provider-turn only update, 521-character ID and cleared branch/PR checks passed");
   t.exec(`DELETE FROM orchestration_events;
     UPDATE orchestration_v2_projection_metadata SET last_sequence=4;
-    INSERT INTO orchestration_v2_projection_metadata VALUES ('event-log-pruned-through',3,2);`);
+    INSERT INTO orchestration_v2_projection_metadata VALUES ('event-log-pruned-through',4,2);`);
   add(245,"user_message",{text:"Calculate that median using the earlier instructions."});
+  t.exec("UPDATE orchestration_v2_projection_turn_items SET updated_at='2026-12-05' WHERE ordinal=245");
   const reconciled = await cli("sync");
   assert.equal(reconciled.pruned,true);
   t.exec("UPDATE orchestration_v2_projection_metadata SET schema_version=99");
@@ -160,6 +233,8 @@ esac
     pages++;
   } while (cursor && pages<100);
   assert.equal(all.length,reconciled.chunks);
+  assert.deepEqual(all.slice(0,4).map(i=>i.id),["message/m","message/z","message/a","i2"]);
+  assert.equal(all.at(-2).text,"last gap");
   assert.equal(new Set(all.map(i=>i.pos)).size,all.length);
   assert.equal(all.filter(i=>i.id==="i2").map(i=>i.text).join(""),transcript);
   assert.equal(all.find(i=>i.id==="i240").text,"updated");
@@ -167,10 +242,10 @@ esac
   assert.ok(all.find(i=>i.id==="i243").truncated);
   assert.match(all.find(i=>i.id==="i4").text,/11.*23.*37/);
   assert.match(all.find(i=>i.id==="i6").text,/cat samples/);
-  assert.ok(all.every(i=>i.model==="executed"));
+  assert.ok(all.every(i=>i.model==="actual-late"));
   for (const table of ["sources","threads","items"]) {
     const contents = JSON.stringify((await db.prepare("SELECT * FROM "+table).all()).results);
-    assert.ok(!contents.includes(canary) && !contents.includes(token));
+    assert.ok(!contents.includes(canary) && !contents.includes(token) && !contents.includes("ab".repeat(32)));
   }
   await cli("verify",...key);
   const dest=temp+"/destination";

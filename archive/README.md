@@ -26,7 +26,7 @@ test "$(git rev-parse FETCH_HEAD)" = "$head" &&
   git worktree add --detach "$new_path" "$head"
 ```
 
-4. Report the source IDs, acknowledged time, verified repo/branch/head, last goal, evidence and next authorized action. Resume from there. No screenshot is necessary. For multi-repository projects or threads without an exact matching branch, associate each repo explicitly on the source after pushing.
+4. Report the source IDs, acknowledged time, verified repo/branch/head, last goal, evidence and next authorized action. Resume from there. No screenshot is necessary. A single active, same-repository GitHub PR can supply the pin even under a multi-repository workspace. The reader checks the linked repo and number, GitHub base and head repositories, T3 branch and watch evidence when available, and the exact remote head. A fork, multiple links, a moved revision or a cleared branch requires confirmation. Without a PR, automatic capture needs a local repository root or worktree whose branch matches T3 and GitHub. Otherwise associate the intended repo explicitly on the source after pushing.
 
 ```sh
 devbox archive sync --pin "$source_thread_id" "$repo_path"
@@ -45,7 +45,7 @@ npm install --prefix "$PWD/node_modules/archive-test" --no-save --no-audit --no-
 NODE_PATH="$PWD/node_modules/archive-test/node_modules" node tests/archive.cjs
 ```
 
-The drill runs the bundled CLI against a local Worker and D1. A synthetic T3 projection, fake Routine command and file-only Git remote keep it isolated. It removes the fixture source, resolves a duplicate title by stable ID, pages the transcript and computes a median in a fresh checkout. It checks authorization, canaries, lost acknowledgement, pruning, duplicate sync, unknown schema, omitted media, moved and deleted branches. It never stops a VM.
+The drill runs the bundled CLI against a local Worker and D1. A stubbed GitHub PR response covers a multi-repository root without a local branch. A synthetic T3 projection, fake Routine command and file-only Git remote keep it isolated. It removes the fixture source, resolves a duplicate title by stable ID, pages the transcript and computes a median in a fresh checkout. It checks authorization, canaries, lost acknowledgement, pruning, duplicate sync, unknown schema, omitted media, moved and deleted branches. It never stops a VM.
 
 ## Provisioning after approval
 
@@ -57,7 +57,7 @@ The drill runs the bundled CLI against a local Worker and D1. A synthetic T3 pro
 
 ## Capture and limitations
 
-T3 0.1.14 only. Read `statev2.sqlite` in SQLite read-only and query-only mode. Use the thread projection watermark and v2 `orchestration_events` to find changed items. Reconcile from projections on first sync, after pruning, or with `devbox archive sync --reconcile`. T3 can discard content before capture. The collector flags observable truncation and omission markers. Silent upstream loss cannot be inferred. No guarantee covers unsent turns, unpushed work, native sessions or media.
+T3 0.1.14 only. Read `statev2.sqlite` in SQLite read-only and query-only mode. Use the thread projection watermark and v2 `orchestration_events` to find changed items. Reconcile from projections on first sync, after pruning, or with `devbox archive sync --reconcile`. T3 ordinals order paired items. Unpaired messages use creation time relative to native activity, with deterministic ties. Oversized item IDs use SHA-256 keys. Provider turns update matching active attempts. T3 can discard content before capture. The collector flags observable truncation and omission markers. Silent upstream loss cannot be inferred. No guarantee covers unsent turns, unpushed work, native sessions or media.
 
 The CLI resolves Routine locally. It POSTs JSON to `/state`, `/write` and `/ack` during sync. Each D1 batch upserts at most 40 chunks. An interrupted write leaves the prior cursor for retry. `/search` takes `{box,query}` or `{env,thread}`. `/page` takes `{env,thread,cursor?,reverse?,query?,limit?}` and returns at most eight 4,096-character parts. Use the CLI for these requests so the bearer never enters chat.
 
