@@ -1,36 +1,59 @@
-# Persistent browser gateway for T3
+# One browser bookmark for all devboxes
 
-Opt-in mTLS HTTPS entry for interactive T3 workspaces (`browser.<domain>` picker and per-box `vm-<hash>.browser.<domain>` origins) alongside the controller and MCP connector. Each new VM still requires independent T3 pairing over the private channel; never paste pairing codes into chat, URLs or commands.
+Bookmark **https://gateway.localhost:19443/** after enrollment. Chrome reaches the Mac loopback directly. One LaunchAgent forwards TCP through Clash SOCKS5 to the persistent Boat gateway. TLS terminates inside the gateway. Only the gateway needs Tailscale. No public DNS, inbound firewall rule, paid edge, or per-box Mac configuration is required.
 
-Voice is unsupported because /ws/voice requires a wsTicket in the URL. Text sessions use cookies. Close idle workspace tabs to avoid extending billable uptime. By default, the five-minute idle check counts any established T3 connection on port 3773 as activity. The picker alone opens no upstream connection.
+Refresh the picker after a fleet change. The controller publishes running, linked peers. Each `vm-<hash>.gateway.localhost` origin binds to the box, node and T3 environment IDs. Pair each new environment through T3's form using the private channel. Never put codes in URLs, commands or logs. Voice is unsupported because `/ws/voice` requires a URL ticket. Close idle workspaces to avoid extending billable uptime. The five-minute idle check counts established T3 connections on 3773. The picker alone opens none.
 
-For a 502, check `journalctl -u devbox-browser.service` for the box ID and reason. Check the Tailscale node, the registered ID against `/.well-known/t3/environment`, or T3 pairing policy as indicated. Never log request URLs or cookies.
+## Gateway after explicit approval
 
-## Preflight
-
-Go 1.23+: `go test -race ./... && go vet ./...`. Repo root: `bun run typecheck && bun test tests/unit`. Isolated real-Chromium E2E (Linux namespaces, `iproute2`, OpenSSL, Chrome, T3, Node 24, `playwright-core`): `NODE_PATH=/path/to/node_modules bash test/browser.sh`.
-
-## Install and credentials
-
-Requires a dedicated hostname and one-label wildcard under an existing managed domain, matching server full-chain/key, and a dedicated owner client CA (no general corporate CA; never copy the CA signing key to the gateway). Edge must pass raw TLS SNI to loopback without TLS termination, `PROXY` headers or request logging. Build unprivileged (`go build -trimpath -o browser .`), save prior binary/units on upgrade, and install as root:
+Run from this directory on the reviewed release. Confirm the controller update has installed `devbox browser-routes`, Boat ID `bx_vxv78h65` still names `t3-gateway`, and 19443 is free at both ends. Build unprivileged with Go 1.23+ using `go build -trimpath -o browser .`. Back up prior units and binary before upgrading. As administrator:
 
 ```sh
 getent passwd devbox-browser >/dev/null || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin devbox-browser
 install -d -m 0700 /etc/devbox-browser
 install -D -m 0755 browser /opt/devbox-browser/browser
 install -m 0644 devbox-browser.service devbox-browser-routes.service devbox-browser-routes.timer /etc/systemd/system/
-systemctl daemon-reload && systemd-analyze verify devbox-browser.service devbox-browser-routes.service devbox-browser-routes.timer
+printf '%s\n' BROWSER_DOMAIN=gateway.localhost:19443 BROWSER_LISTEN=127.0.0.1:19443 >/etc/devbox-browser/listener
+systemctl daemon-reload && systemd-analyze verify devbox-browser.service devbox-browser-routes.timer devbox-browser-routes.service
 ```
 
-Provision root-owned `0600` `server.pem` (full chain), `server.key`, `client-ca.pem` in `/etc/devbox-browser` via the secret manager, plus `/etc/devbox-browser/listener` (`BROWSER_DOMAIN=browser.example.invalid`, `BROWSER_LISTEN=127.0.0.1:19443`; replace `.invalid`).
+Provision root-owned mode 0600 files under `/etc/devbox-browser` via the approved secret manager. Keep both CA signing keys offline.
 
-## Canary and rollback
+- `server.pem` and `server.key` are the server chain and key. Use a dedicated private server issuer with critical name constraints permitting only the DNS subtree `gateway.localhost` and excluding all IPv4 and IPv6 SANs. Issue a serverAuth leaf with exactly `gateway.localhost` and `*.gateway.localhost` DNS SANs.
+- `client-ca.pem` is the public certificate of a separate owner-only issuer named `Devbox Browser Client CA`. Each enrolled Mac gets a distinct clientAuth key and certificate with subject CN `Devbox Browser Owner`.
 
-1. Keep edge off. Start `devbox-browser-routes.service`; verify exit 0 (<50s), `devbox-browser` group read, and `jq -r '.[].name' /run/devbox-browser-routes/routes` (no credentials/appliances; exporter failure holds prior routes up to 90s). Start `devbox-browser-routes.timer` and `devbox-browser.service`; verify loopback-only bind, WhoIs as `devbox-browser`, mTLS denial without client cert, and an isolated test-box canary (pairing, WebSocket frames, withdrawal, replacement).
-2. After approval, enable edge SNI pass-through and DNS (Clash CONNECT, TLS interception off), verify from Mac with/without client cert, then `systemctl enable devbox-browser.service devbox-browser-routes.timer`. Restart on cert/CA rotation; on lost device, disable edge immediately and replace `client-ca.pem` before restoring access.
-3. Rollback: remove edge SNI matches, restore DNS, run the commands below, then restore prior binary/units/credentials (upgrade) or remove installed files/credentials, revoke client cert, `systemctl daemon-reload`, and verify MCP/controller health:
+Start `systemctl start devbox-browser-routes.service`. Require exit 0 within 50 seconds, group read access for devbox-browser, and only expected feature names in `jq -r '.[].name' /run/devbox-browser-routes/routes`. Failed inventory reads preserve the previous snapshot for up to 90 seconds. Then run `systemctl start devbox-browser-routes.timer devbox-browser.service` and confirm only 127.0.0.1:19443 is listening for this service.
+
+## One-time Mac enrollment after approval
+
+1. Use the existing managed identity channel to enroll the client key in the user's login keychain. Prefer a non-exportable key generated on device. Do **not** trust a CA globally or import a CA signing key.
+2. In the approved profile manager render [mac/chrome-policy.plist.in](mac/chrome-policy.plist.in) as managed preferences for `com.google.Chrome` on this device. Replace `SERVER_CA_DER_BASE64` only with the verified **public** server CA certificate (base64 DER, no PEM delimiters). Preserve unrelated policies. [Chrome 132+ constrained trust](https://chromeenterprise.google/policies/ca-certificates-with-constraints/) limits DNS and IP separately. [Client auto-selection](https://chromeenterprise.google/policies/auto-select-certificate-for-urls/) matches only HTTPS on port 19443 under gateway.localhost with both CN filters. Require both policies active in `chrome://policy`. If unavailable, stop. Never fall back to unrestricted trust or certificate bypass flags.
+3. Confirm the signed-in owner CLI at `$HOME/.ascii/bin/boat`, the Clash listener at 127.0.0.1:7897 and the existing [SSH wrapper](mac/ssh). Its verified options are `-F /dev/null`, SOCKS5 via `/usr/bin/nc -X 5 -x 127.0.0.1:7897 %h %p`, batch mode, 15-second connect timeout and three missed 30-second keepalives. Retain Boat's identity and host-key checks. Run the following in a user shell from this directory. Stop on any error or wrapper mismatch. Leave existing per-box forwards in place during acceptance.
 
 ```sh
-systemctl disable --now devbox-browser.service devbox-browser-routes.timer && systemctl stop devbox-browser-routes.service
-rm -f /run/devbox-browser-routes/routes /run/devbox-browser-routes/next
+(
+  set -eu
+  wrapper="$HOME/.local/libexec/boat-clash"
+  agent="$HOME/Library/LaunchAgents/dev.cecilia.devbox-browser.plist"
+  mkdir -p "$wrapper" "$HOME/Library/LaunchAgents"
+  if [ ! -e "$wrapper/ssh" ]; then install -m 700 mac/ssh "$wrapper/ssh"; fi
+  test -x "$HOME/.ascii/bin/boat"
+  test -x "$wrapper/ssh"
+  test "$(mac/ssh -G -T user@192.0.2.1)" = "$("$wrapper/ssh" -G -T user@192.0.2.1)"
+  test ! -e "$agent"
+  plutil -lint mac/dev.cecilia.devbox-browser.plist
+  install -m 600 mac/dev.cecilia.devbox-browser.plist "$agent"
+  launchctl bootstrap "gui/$(id -u)" "$agent"
+)
 ```
+
+[The LaunchAgent](mac/dev.cecilia.devbox-browser.plist) requires the wrapper and puts it first on PATH. It runs `boat --no-update forward bx_vxv78h65 --bind 127.0.0.1 --local 19443 --remote 19443` at login and restarts on exit with a 30-second throttle. Each fresh Boat invocation resolves SSH by ID. An existing socket cannot migrate. Do not pin an endpoint or use the per-box helper targeting 3773. A replacement **gateway** with a new Boat ID needs a reviewed agent update.
+
+## Acceptance and rollback
+
+- Offline checks: `go test -race ./... && go vet ./...`. On Linux with user namespaces, iproute2, OpenSSL, Chrome, T3, Node 24 and playwright-core, run `NODE_PATH=/path/to/node_modules bash test/browser.sh`. This uses a simulated WhoIs server and CONNECT proxy. It checks wrong node with correct T3 ID, wrong T3 ID with correct node, withdrawal and clean replacement.
+- Live checks after approval: on the Mac with Tailscale off, confirm loopback-only binding, SSH through Clash and no direct fallback. Check that Chrome bypasses its proxy for localhost, rejects an unrelated issuer/name and cannot access the picker without a client certificate. Verify automatic selection, separate T3 pairing, a real text reply, WebSocket reconnect and cached assets. Use an isolated canary to test add/remove/replacement, old socket closure and fresh pairing. Check Mac login, sleep/wake, Clash restart and re-resolution after a controlled endpoint change. Never restart the live gateway just to test this. Enable persistence with `systemctl enable devbox-browser.service devbox-browser-routes.timer` after acceptance.
+- For a 502, inspect `journalctl -u devbox-browser.service` for the box ID and reason. Check node identity, T3 discovery ID or pairing policy. Renew before expiration and restart the browser service after rotating files. On device loss, stop the service and replace client trust before restoring access.
+- Roll back on the Mac with `launchctl bootout "gui/$(id -u)/dev.cecilia.devbox-browser"`, then remove only its installed plist, dedicated managed policy entries and client identity. Preserve the shared wrapper and prior forwards. On the gateway run `systemctl disable --now devbox-browser.service devbox-browser-routes.timer` and `systemctl stop devbox-browser-routes.service`. Restore prior files or remove only this install's units, binary, credentials and runtime snapshots. Run `systemctl daemon-reload` and verify MCP and controller health.
+
+Optional public ingress requires separate approval, a different domain and matching server certificate, scoped trust and client selection, and raw SNI pass-through to loopback. Leave it disabled for this setup.

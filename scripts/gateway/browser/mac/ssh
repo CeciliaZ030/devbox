@@ -1,0 +1,4 @@
+#!/bin/sh
+exec /usr/bin/ssh -F /dev/null \
+  -o 'ProxyCommand=/usr/bin/nc -X 5 -x 127.0.0.1:7897 %h %p' \
+  -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3 "$@"

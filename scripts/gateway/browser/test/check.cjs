@@ -86,6 +86,10 @@ async function run() {
     ws.on("framereceived", () => received++);
     ws.on("close", () => open--);
   });
+  // The first T3 environment matches. Only the tailnet identity is wrong.
+  peer = replacement.node;
+  assert.equal((await page.goto(old)).status(), 502);
+  peer = route.node;
   await page.goto(root);
   assert.equal(await page.locator("a").getAttribute("href"), old + "/");
   await page.locator("a").click();
