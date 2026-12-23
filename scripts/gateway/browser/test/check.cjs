@@ -4,14 +4,14 @@ const fs = require("node:fs");
 const http = require("node:http");
 const https = require("node:https");
 const { execFileSync, spawn } = require("node:child_process");
-const { createHash } = require("node:crypto");
+const { createHash, randomUUID } = require("node:crypto");
 const { setTimeout: sleep } = require("node:timers/promises");
 const { chromium } = require(process.env.PLAYWRIGHT);
 assert.equal(process.ppid, 1, "run inside browser.sh PID namespace");
 assert.equal(process.env.BROWSER_LISTEN, "127.0.0.1:19443");
 const root = "https://" + process.env.BROWSER_DOMAIN;
-const route = { name: "work", box: "bx_old", node: "node1", environment: "env1", ip: "100.64.1.1" };
-const replacement = { ...route, box: "bx_new", node: "node2", environment: "env2" };
+const route = { name: "work", box: "bx_old", node: "node1", environment: randomUUID(), ip: "100.64.1.1" };
+const replacement = { ...route, box: "bx_new", node: "node2", environment: randomUUID() };
 function origin(r) {
   const digest = createHash("sha256").update([r.box, r.node, r.environment].join(".")).digest("hex");
   return "https://vm-" + digest.slice(0, 32) + "." + process.env.BROWSER_DOMAIN;
@@ -45,21 +45,26 @@ async function publish(rows) {
   fs.renameSync("next", "routes");
   await sleep(1300);
 }
-async function start(base) {
-  fs.mkdirSync(base, {recursive:true});
+async function start(base, identity) {
+  fs.mkdirSync(base + "/userdata", { recursive: true });
+  fs.writeFileSync(base + "/userdata/environment-id", identity + "\n");
   const child = spawn(process.env.T3, ["serve", "--host", route.ip, "--port", "3773",
     "--base-dir", base, "--no-browser"], { stdio: "ignore", detached: true, env: { ...process.env, HOME: base } });
   for (let n = 0; n < 100; n++) {
     await sleep(250);
     assert.equal(child.exitCode, null);
     const res = await fetch("http://100.64.1.1:3773/api/auth/session").catch(() => null);
-    if (res?.ok && !(await res.json()).authenticated) return child;
+    if (res?.ok && !(await res.json()).authenticated) {
+      const info = await fetch("http://100.64.1.1:3773/.well-known/t3/environment");
+      assert.equal((await info.json()).environmentId, identity);
+      return child;
+    }
   }
   throw Error("T3 did not start");
 }
 
 async function run() {
-  const first = await start(process.cwd() + "/one");
+  const first = await start(process.cwd() + "/one", route.environment);
   setInterval(() => { if (fs.existsSync("routes")) fs.utimesSync("routes", new Date(), new Date()); }, 20000);
   await publish([route]);
   const refusal = await new Promise(resolve => {
@@ -106,9 +111,12 @@ async function run() {
   for (const [,pid] of listeners.matchAll(/pid=(\d+)/g)) process.kill(Number(pid), "SIGKILL");
   await sleep(500);
   peer = replacement.node;
-  await start(process.cwd() + "/two");
+  await start(process.cwd() + "/two", replacement.environment);
   await publish([route]);
   assert.equal((await page.goto(old)).status(), 502);
+  peer = route.node;
+  assert.equal((await page.goto(old)).status(), 502);
+  peer = replacement.node;
   await publish([replacement]);
   assert.equal((await page.goto(old)).status(), 404);
   await page.goto(root);

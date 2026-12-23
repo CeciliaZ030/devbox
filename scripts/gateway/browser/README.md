@@ -1,6 +1,10 @@
 # Persistent browser gateway for T3
 
-Opt-in mTLS HTTPS entry for interactive T3 workspaces (`browser.<domain>` picker and per-box `vm-<hash>.<domain>` origins) alongside the controller and MCP connector. Each new VM still requires independent T3 pairing over the private channel; never paste pairing codes into chat, URLs or commands.
+Opt-in mTLS HTTPS entry for interactive T3 workspaces (`browser.<domain>` picker and per-box `vm-<hash>.browser.<domain>` origins) alongside the controller and MCP connector. Each new VM still requires independent T3 pairing over the private channel; never paste pairing codes into chat, URLs or commands.
+
+Voice is unsupported because /ws/voice requires a wsTicket in the URL. Text sessions use cookies. Close idle workspace tabs to avoid extending billable uptime. By default, the five-minute idle check counts any established T3 connection on port 3773 as activity. The picker alone opens no upstream connection.
+
+For a 502, check `journalctl -u devbox-browser.service` for the box ID and reason. Check the Tailscale node, the registered ID against `/.well-known/t3/environment`, or T3 pairing policy as indicated. Never log request URLs or cookies.
 
 ## Preflight
 

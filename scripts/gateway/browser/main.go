@@ -31,7 +31,9 @@ var (
 	id         = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,80}$`)
 	tailnet    = netip.MustParsePrefix("100.64.0.0/10")
 	silent     = log.New(io.Discard, "", 0)
-	denied     = errors.New("unverified target")
+	denied     = errors.New("tailnet identity")
+	wrongEnv   = errors.New("T3 identity")
+	unsafeAuth = errors.New("T3 auth policy")
 	tailscaled = &http.Transport{IdleConnTimeout: 30 * time.Second, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", "/var/run/tailscale/tailscaled.sock")
 	}}
@@ -120,20 +122,26 @@ func whois(ctx context.Context, r route) error {
 	return nil
 }
 
-func requiresPairing(c net.Conn, addr string) bool {
-	if c.SetDeadline(time.Now().Add(5*time.Second)) != nil {
-		return false
-	}
-	req, _ := http.NewRequest("GET", "http://"+addr+"/api/auth/session", nil)
-	if req.Write(c) != nil {
-		return false
-	}
+// Both probes run on the pinned socket before any browser data is sent.
+func (r route) verify(c net.Conn, addr string) error {
 	br := bufio.NewReader(c)
-	res, err := http.ReadResponse(br, req)
-	if err != nil {
-		return false
+	get := func(path string, out any) bool {
+		req, _ := http.NewRequest("GET", "http://"+addr+path, nil)
+		if req.Write(c) != nil {
+			return false
+		}
+		res, err := http.ReadResponse(br, req)
+		if err != nil {
+			return false
+		}
+		defer res.Body.Close()
+		body, err := io.ReadAll(io.LimitReader(res.Body, 16385))
+		return err == nil && len(body) <= 16384 && br.Buffered() == 0 && res.StatusCode == 200 && !res.Close && json.Unmarshal(body, out) == nil
 	}
-	defer res.Body.Close()
+	var info struct{ EnvironmentID string }
+	if c.SetDeadline(time.Now().Add(5*time.Second)) != nil || !get("/.well-known/t3/environment", &info) || info.EnvironmentID != r.Environment {
+		return wrongEnv
+	}
 	var session struct {
 		Authenticated *bool
 		Auth          struct {
@@ -141,11 +149,12 @@ func requiresPairing(c net.Conn, addr string) bool {
 			BootstrapMethods []string
 		}
 	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, 16385))
-	return err == nil && len(body) <= 16384 && br.Buffered() == 0 && res.StatusCode == 200 && !res.Close &&
-		json.Unmarshal(body, &session) == nil && session.Authenticated != nil && !*session.Authenticated &&
-		session.Auth.Policy == "remote-reachable" && len(session.Auth.BootstrapMethods) == 1 &&
-		session.Auth.BootstrapMethods[0] == "one-time-token" && c.SetDeadline(time.Time{}) == nil
+	if !get("/api/auth/session", &session) || session.Authenticated == nil || *session.Authenticated ||
+		session.Auth.Policy != "remote-reachable" || len(session.Auth.BootstrapMethods) != 1 ||
+		session.Auth.BootstrapMethods[0] != "one-time-token" {
+		return unsafeAuth
+	}
+	return c.SetDeadline(time.Time{})
 }
 
 func reverse(r route) *httputil.ReverseProxy {
@@ -158,9 +167,12 @@ func reverse(r route) *httputil.ReverseProxy {
 			if err != nil {
 				return nil, err
 			}
-			if whois(ctx, r) != nil || !requiresPairing(c, addr) {
+			if err = whois(ctx, r); err == nil {
+				err = r.verify(c, addr)
+			}
+			if err != nil {
 				c.Close()
-				return nil, denied
+				return nil, err
 			}
 			return c, nil
 		}}
@@ -199,7 +211,20 @@ func reverse(r route) *httputil.ReverseProxy {
 			}
 			return nil
 		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) { http.Error(w, "Devbox unavailable", 502) },
+		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
+			reason := "upstream unavailable"
+			for _, known := range []error{denied, wrongEnv, unsafeAuth} {
+				if errors.Is(err, known) {
+					reason = known.Error()
+					break
+				}
+			}
+			if req.Context().Err() == nil {
+				log.Printf("box=%s reason=%s", r.Box, reason)
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			http.Error(w, "Devbox unavailable", 502)
+		},
 	}
 }
 
@@ -248,7 +273,13 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	defer context.AfterFunc(t.life, cancel)()
+	w.Header().Del("Cache-Control") // Preserve T3’s own cache policy on proxied responses.
 	t.proxy.ServeHTTP(w, r.WithContext(ctx))
+}
+
+func loopback(addr string) bool {
+	listen, err := netip.ParseAddrPort(addr)
+	return err == nil && listen.Addr().IsLoopback() && listen.Port() != 0
 }
 
 func main() {
@@ -256,8 +287,7 @@ func main() {
 	if !regexp.MustCompile(`^[a-z0-9-]+(\.[a-z0-9-]+)+(:[0-9]+)?$`).MatchString(domain) {
 		log.Fatal("invalid BROWSER_DOMAIN")
 	}
-	listen, err := netip.ParseAddrPort(addr)
-	if err != nil || !listen.Addr().IsLoopback() || listen.Port() == 0 || file == "" {
+	if !loopback(addr) || file == "" {
 		log.Fatal("need a loopback listener and registry")
 	}
 	dir := os.Getenv("CREDENTIALS_DIRECTORY")
