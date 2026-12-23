@@ -96,7 +96,7 @@ echo "$FIXTURE_PR"
   add(1,"user_message",{messageId:"m"});
   add(2,"assistant_message",{text:transcript});
   add(3,"reasoning",{text:canary});
-  add(4,"dynamic_tool",{toolName:"read", input:{path:"samples",password:canary},output:{text:"[Earlier output truncated]\n11\n23\n37",token:canary}});
+  add(4,"dynamic_tool",{toolName:"read", input:{path:"samples",author:"fixture"},output:{text:"[Earlier output truncated]\n11\n23\n37",token:canary}});
   add(5,"command_execution",{input:"op read op://Routine/example/credential", output:canary});
   add(6,"command_execution",{input:"cat samples",output:"11\n23\n37\nAuthorization: Bearer "+canary});
   add(7,"dynamic_tool",{toolName:"request_secret",input:{},output:canary});
@@ -104,7 +104,18 @@ echo "$FIXTURE_PR"
   add(9,"file_change",{fileName:"report",diffStr:canary});
   add(243,"dynamic_tool",{toolName:"read",input:{path:"report"},outputOmitted:true});
   add(244,"dynamic_tool",{toolName:"read",output:{mimeType:"image/jpeg",data:canary}});
-  for (let i=10;i<=240;i++) add(i,i%2 ? "user_message":"assistant_message",{text:"exchange "+i});
+  for (let i=10;i<=240;i++) {
+    if (i<21 || i>28) add(i,i%2 ? "user_message":"assistant_message",{text:"exchange "+i});
+  }
+  const probe = "SYNTHETIC_PROBE_ONLY";
+  add(21,"command_execution",{input:'echo "$API_KEY"',output:probe});
+  add(22,"dynamic_tool",{toolName:"read",input:{credential:probe},output:{text:probe}});
+  add(23,"command_execution",{input:"cat samples",output:"[Earlier output truncated]\n"+probe});
+  add(24,"dynamic_tool",{toolName:"read",input:{options:[{password:canary}]},output:{text:canary}});
+  add(25,"command_execution",{input:'some_command "${API_KEY}"',output:canary});
+  add(26,"dynamic_tool",{toolName:"getCredential",input:{},output:{text:canary}});
+  add(27,"dynamic_tool",{toolName:"read",input:{name:"API_KEY"},output:{text:canary}});
+  add(28,"dynamic_tool",{toolName:"read",input:{path:"op://Routine/fixture/value"},output:{text:canary}});
   add(241,"command_execution",{input:"touch "+temp+"/NEVER_REPLAY",output:"historical action only"});
   // Two unpaired messages between the first and second turns, and one after all activity.
   // Creation order differs from both lexical ID and last edit order.
@@ -125,6 +136,11 @@ echo "$FIXTURE_PR"
   const before = hash();
   const first = await cli("sync");
   assert.equal(first.threads,2);
+  const hits = await cli("page","fixture-env","fed","--contains",probe);
+  assert.deepEqual(hits.items.map(i=>i.id),["i23"]);
+  assert.ok(hits.items[0].truncated);
+  assert.match(hits.items[0].text,/cat samples/);
+  console.log("Only the ordinary truncated cat samples control retained the probe");
   assert.equal(hash(),before);
   assert.equal((await cli("sync")).chunks,0);
   assert.equal((await cli("sync","--reconcile")).chunks,first.chunks);
@@ -242,6 +258,9 @@ echo "$FIXTURE_PR"
   assert.ok(all.find(i=>i.id==="i243").truncated);
   assert.match(all.find(i=>i.id==="i4").text,/11.*23.*37/);
   assert.match(all.find(i=>i.id==="i6").text,/cat samples/);
+  for (const id of ["i21","i22","i24","i25","i26","i27","i28"]) {
+    assert.equal(all.find(i=>i.id===id).text,"[sensitive tool call and result withheld]");
+  }
   assert.ok(all.every(i=>i.model==="actual-late"));
   for (const table of ["sources","threads","items"]) {
     const contents = JSON.stringify((await db.prepare("SELECT * FROM "+table).all()).results);

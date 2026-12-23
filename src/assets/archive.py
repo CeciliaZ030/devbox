@@ -45,12 +45,13 @@ def request(action, **data):
 # Filter before splitting text, including secrets spanning more than one page.
 secret_name = (r"pass(?:word|wd|phrase|code)|(?:api|private|auth|access|ssh|signing|session|encryption)[ _-]?key(?:[ _-]?id)?|"
                r"token|secret|authorization|cookie|credentials?|mnemonic|seed(?:[_ -]?phrase)?|signature|"
-               r"(?:pairing|recovery)[ _-]?code|database[_-]?url|bearer|jwt|auth|session|(?:^|[\s_'\x22-])key")
+               r"(?:pairing|recovery)[ _-]?code|database[_-]?url|bearer|jwt|auth(?!or)|session|(?:^|[\s_'\x22-])key")
 secret = re.compile(secret_name, re.I)
 sensitive = re.compile(r"""(?ix)
-    (?:\bop\s+(?:read|item\s+get|run|inject)|\bprintenv\b|\benv\b\s*(?:[|;]|$)|\b(?:set|export)\s*\||gh\s+auth\s+token|
+    (?:\bop://|\bop\s+(?:read|item\s+get|run|inject)|\bprintenv\b|\benv\b\s*(?:[|;]|$)|\b(?:set|export)\s*\||gh\s+auth\s+token|
     /(?:\.ssh|\.aws|\.gnupg)/|(?:auth|credentials)\.json|(?:^|/|\s)\.(?:env|netrc|npmrc|pypirc)\b|op\.env|
     (?:secret|request_secret|password|credential|login|signing)[_-]?request|request_secret|
+    (?:get|read|fetch|lookup|reveal)[_-]?(?:secret|credential|password|api[_-]?key|access[_-]?token|token\b)|
     (?:echo|printf|os\.getenv|os\.environ|process\.env).*(?:secret|password|token|key|credential))
 """)
 unsafe_line = re.compile(r"(?:" + secret_name + r""" )["']*\s*(?:[:=]|\s+\S)|
@@ -71,12 +72,28 @@ def clean(text):
                      for line in text.split("\n"))
 
 
+def credential_label(value):
+    return any(isinstance(value.get(k), str) and secret.search(value[k]) for k in ("key", "name", "label"))
+
+
+def credential_input(value):
+    # A result can echo a credential without repeating its identifying field or variable name.
+    if isinstance(value, dict):
+        return credential_label(value) or any(secret.search(k) or credential_input(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(credential_input(v) for v in value)
+    if not isinstance(value, str):
+        return False
+    return (token in value or unsafe_line.search(value) or sensitive.search(value)
+            or any(secret.search(name) for name in re.findall(r"\$\{?[!#]?([a-zA-Z_]\w*)", value)))
+
+
 def sanitize(value):
     if isinstance(value, dict):
         if value.get("type") in ("image", "image_url", "audio", "video", "reasoning", "thinking", "file") or (
                 "data" in value and any(k in value for k in ("mimeType", "mime_type", "encoding"))):
             return "[attachment or private content omitted]"
-        if any(isinstance(value.get(k), str) and secret.search(value[k]) for k in ("key", "name", "label")):
+        if credential_label(value):
             return omitted
         return {clean(k): omitted if secret.search(k) or k.lower() in (
             "blob", "base64", "reasoning", "thinking", "analysis", "encrypted_content", "_meta", "rawoutput",
@@ -114,7 +131,7 @@ def chunks(row):
         evidence = {k: item[k] for k in fields[kind] if k in item}
         source = item.get("input", "")
         command = str(item.get("toolName", "")) + " " + str(source)
-        if (sensitive.search(command) or (isinstance(source, str) and unsafe_line.search(command))
+        if (sensitive.search(command) or credential_input(source)
                 or re.search(r"(?i)apply_patch|git diff|git show|begin patch|read_secret|auth status", command)):
             text = "[sensitive tool call and result withheld]"
         else:
