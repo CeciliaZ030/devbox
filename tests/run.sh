@@ -555,7 +555,7 @@ EOF
 cat >"$TMP/remote/bin/python3" <<'EOF'
 #!/usr/bin/env bash
 # Only emulate this known installer; never execute an arbitrary Python path.
-[ "$#" = 1 ] && [ "$1" = "$HOME/repos/backend/.agents/skills/aomi-workflow/scripts/install" ] || exit 102
+[ "$#" = 2 ] && [ "$2" = --no-links ] && [ "$1" = "$HOME/repos/backend/.agents/skills/aomi-workflow/scripts/install" ] || exit 102
 printf 'aomi-install: %s\n' "$1" >>"$REMOTE_LOG"
 [ "${FAIL_REMOTE_AOMI_INSTALL:-0}" = 0 ] || exit 103
 EOF

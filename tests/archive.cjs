@@ -1,0 +1,191 @@
+// Run from the devbox root after bun run build. All resources are disposable.
+const { Miniflare } = require("miniflare");
+const { DatabaseSync } = require("node:sqlite");
+const { randomBytes, createHash } = require("node:crypto");
+const { execFile } = require("node:child_process");
+const { promisify } = require("node:util");
+const fs = require("node:fs");
+const assert = require("node:assert/strict");
+const exec = promisify(execFile);
+const temp = fs.mkdtempSync("/tmp/devbox-archive-");
+const token = randomBytes(32).toString("hex");
+const mf = new Miniflare({ modules: true, scriptPath: "archive/worker.js",
+  compatibilityDate: "2026-01-01", d1Databases: ["DB"], bindings: { ARCHIVE_TOKEN: token } });
+
+async function drill() {
+  const url = String(await mf.ready);
+  const db = await mf.getD1Database("DB");
+  for (const sql of fs.readFileSync("archive/schema.sql","utf8").split(";")) {
+    if (sql.trim()) await db.prepare(sql).run();
+  }
+  for (const path of ["search","page","write","state","ack"]) {
+    for (const credential of ["", "Bearer " + "x".repeat(64)]) {
+      const result = await fetch(url+path, { method: "POST", headers: { authorization: credential } });
+      assert.equal(result.status, 401);
+    }
+  }
+  const repo = temp+"/fixture", source = temp+"/userdata", remote = temp+"/upstream.git";
+  const env = {
+    PATH: temp+":"+process.env.PATH, HOME: temp, T3CODE_HOME: temp, DEVBOX_CODE_DIR: temp,
+    GIT_ALLOW_PROTOCOL:"file", GIT_CONFIG_NOSYSTEM:"1", GIT_CONFIG_GLOBAL:"/dev/null",
+    GIT_CONFIG_COUNT:"1", GIT_CONFIG_KEY_0:"url.file://"+remote+".insteadOf",
+    GIT_CONFIG_VALUE_0:"https://github.com/example/fixture.git",
+    FIXTURE_URL:url, FIXTURE_AUTH:token,
+  };
+  fs.mkdirSync(temp+"/.config/devbox",{ recursive:true });
+  fs.writeFileSync(temp+"/.config/devbox/op.env","OP_SERVICE_ACCOUNT_TOKEN=fixture\n");
+  fs.writeFileSync(temp+"/op",`#!/bin/sh
+test "$1" = read || exit 1
+case "$2" in
+  'op://Routine/devbox thread archive/url') echo "$FIXTURE_URL";;
+  'op://Routine/devbox thread archive/credential') echo "$FIXTURE_AUTH";;
+  *) exit 1;;
+esac
+`,{mode:0o700});
+  fs.writeFileSync(temp+"/t3",'#!/bin/sh\ntest "$1" = --version || exit 42\necho "t3 v0.1.14"\n',{mode:0o700});
+  const git = async (...args) => (await exec("git",args,{env})).stdout.trim();
+  const cli = async (...args) => {
+    const { stdout } = await exec("./dist/devbox",["archive",...args],{env});
+    return JSON.parse(stdout);
+  };
+  await git("init","-q","--bare",remote);
+  await git("init","-q","-b","benchmark",repo);
+  await git("-C",repo,"remote","add","origin","https://github.com/example/fixture.git");
+  fs.writeFileSync(repo+"/samples","11\n23\n37\n");
+  await git("-C",repo,"add","samples");
+  await git("-C",repo,"-c","user.name=test","-c","user.email=test@example.invalid","commit","-qm","fixture");
+  await git("-C",repo,"push","-q","origin","benchmark");
+  const head = await git("-C",repo,"rev-parse","HEAD");
+  fs.mkdirSync(source);
+  fs.writeFileSync(source+"/environment-id","fixture-env\n");
+  const file = source+"/statev2.sqlite";
+  const t = new DatabaseSync(file);
+  t.exec(`CREATE TABLE orchestration_v2_projection_metadata(projection_name,last_sequence,schema_version);
+    INSERT INTO orchestration_v2_projection_metadata VALUES ('thread-projections',1,2);
+    CREATE TABLE orchestration_v2_projection_threads(thread_id,title,updated_at,project_id,payload_json,deleted_at);
+    INSERT INTO orchestration_v2_projection_threads VALUES
+      ('fed','Fed benchmark','2026-12-01','p','{"branch":"benchmark"}',NULL),
+      ('other','Fed benchmark retry','2026-12-02','p','{}',NULL);
+    CREATE TABLE projection_projects(project_id,title,workspace_root);
+    CREATE TABLE projection_thread_pull_requests(thread_id,url);
+    INSERT INTO projection_thread_pull_requests VALUES ('fed','https://github.com/example/fixture/pull/42');
+    CREATE TABLE orchestration_v2_projection_messages(message_id,thread_id,role,updated_at,run_id,payload_json);
+    CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id,thread_id,ordinal,type,status,updated_at,run_id,payload_json);
+    CREATE TABLE orchestration_v2_projection_runs(run_id,payload_json);
+    INSERT INTO orchestration_v2_projection_runs VALUES ('run','{"activeAttemptId":"attempt","model":"requested"}');
+    CREATE TABLE orchestration_v2_projection_provider_turns(thread_id,run_attempt_id,ordinal,payload_json);
+    INSERT INTO orchestration_v2_projection_provider_turns VALUES ('fed','attempt',1,'{"model":"executed"}');
+    CREATE TABLE orchestration_events(stream_id,sequence,application_event_version,aggregate_kind,event_type,payload_json);
+    INSERT INTO orchestration_events VALUES ('fed',1,2,'thread','thread.created','{}');`);
+  t.prepare("INSERT INTO projection_projects VALUES ('p','example',?)").run(repo);
+  const add = (i,type,data) => t.prepare("INSERT INTO orchestration_v2_projection_turn_items VALUES (?,'fed',?,?,'completed','2026-12-01','run',?)")
+    .run("i"+i,i,type,JSON.stringify(data));
+  const canary = "CANARY_NO_EXPORT";
+  const transcript = "A repeated benchmark observation. ".repeat(1200)+"End of long observation.";
+  t.prepare("INSERT INTO orchestration_v2_projection_messages VALUES ('m','fed','user','2026-12-01','run',?)")
+    .run(JSON.stringify({text:"Compute the median of samples.\n"+"API_KEY="+canary,
+      attachments:[{id:"s",name:"plot.png",mimeType:"image/png",data:canary}]}));
+  add(1,"user_message",{messageId:"m"});
+  add(2,"assistant_message",{text:transcript});
+  add(3,"reasoning",{text:canary});
+  add(4,"dynamic_tool",{toolName:"read", input:{path:"samples",password:canary},output:{text:"[Earlier output truncated]\n11\n23\n37",token:canary}});
+  add(5,"command_execution",{input:"op read op://Routine/example/credential", output:canary});
+  add(6,"command_execution",{input:"cat samples",output:"11\n23\n37\nAuthorization: Bearer "+canary});
+  add(7,"dynamic_tool",{toolName:"request_secret",input:{},output:canary});
+  add(8,"assistant_message",{text:"-----BEGIN PRIVATE KEY-----\n"+canary+"\n-----END PRIVATE KEY-----"});
+  add(9,"file_change",{fileName:"report",diffStr:canary});
+  add(243,"dynamic_tool",{toolName:"read",input:{path:"report"},outputOmitted:true});
+  add(244,"dynamic_tool",{toolName:"read",output:{mimeType:"image/jpeg",data:canary}});
+  for (let i=10;i<=240;i++) add(i,i%2 ? "user_message":"assistant_message",{text:"exchange "+i});
+  add(241,"command_execution",{input:"touch "+temp+"/NEVER_REPLAY",output:"historical action only"});
+  const hash = () => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  const before = hash();
+  const first = await cli("sync");
+  assert.equal(first.threads,2);
+  assert.equal(hash(),before);
+  assert.equal((await cli("sync")).chunks,0);
+  assert.equal((await cli("sync","--reconcile")).chunks,first.chunks);
+  assert.equal((await db.prepare("SELECT count(*) n FROM items").first()).n,first.chunks);
+  console.log("initial",first,"duplicate, read-only digest and authorization checks passed");
+  const key = ["fixture-env","fed"];
+  const pin = (await cli("verify",...key)).pins["example/fixture"];
+  assert.equal(pin.head,head);
+  await cli("sync","--pin","fed",repo);
+  assert.equal((await cli("verify",...key)).pins["example/fixture"].head,head);
+  await assert.rejects(cli("sync","--pin","absent",repo),/Unknown local thread/);
+  await assert.rejects(cli("page",...key,"--limit","9"),/invalid choice/);
+  t.exec(`UPDATE orchestration_v2_projection_metadata SET last_sequence=2;
+    UPDATE orchestration_v2_projection_turn_items SET payload_json='{"text":"updated"}' WHERE ordinal=240;
+    INSERT INTO orchestration_events VALUES ('fed',2,2,'thread','turn-item.updated','{"id":"i240"}');`);
+  await db.prepare("CREATE TRIGGER lost_ack BEFORE UPDATE ON sources BEGIN SELECT RAISE(IGNORE); END").run();
+  await assert.rejects(cli("sync"),/HTTP 409/);
+  assert.equal((await db.prepare("SELECT seq FROM sources").first()).seq,1);
+  assert.equal((await cli("show",...key)).pending,1);
+  await db.prepare("DROP TRIGGER lost_ack").run();
+  const update = await cli("sync");
+  assert.equal((await cli("show",...key)).pending,0);
+  assert.equal(update.chunks,1);
+  console.log("incremental",update);
+  t.exec(`DELETE FROM orchestration_events;
+    UPDATE orchestration_v2_projection_metadata SET last_sequence=4;
+    INSERT INTO orchestration_v2_projection_metadata VALUES ('event-log-pruned-through',3,2);`);
+  add(245,"user_message",{text:"Calculate that median using the earlier instructions."});
+  const reconciled = await cli("sync");
+  assert.equal(reconciled.pruned,true);
+  t.exec("UPDATE orchestration_v2_projection_metadata SET schema_version=99");
+  await assert.rejects(cli("sync"),/Unsupported T3 projection version/);
+  t.close();
+  fs.rmSync(source,{recursive:true});
+  fs.rmSync(repo,{recursive:true});
+  assert.equal(fs.existsSync(source),false);
+  const box = require("node:os").hostname();
+  assert.equal((await cli("find",box,"Fed benchmark")).resolution,"ambiguous");
+  const single = await cli("find",box,"benchmark retry");
+  assert.equal(single.resolution,"unique");
+  await assert.rejects(cli("verify","fixture-env","other"),/No verified pushed branch/);
+  assert.equal((await cli("find",box,"not present")).resolution,"missing");
+  const match = await cli("show",...key);
+  assert.equal(match.meta.prs.length,1);
+  const recent = await cli("page",...key,"--latest","--limit","1");
+  assert.match(recent.items[0].text,/Calculate that median/);
+  const earlier = await cli("page",...key,"--contains","Compute the median");
+  assert.equal(earlier.items.length,1);
+  assert.match(earlier.items[0].text,/reference only.*plot.png/);
+  let cursor="", all=[], pages=0;
+  do {
+    const page = await cli("page",...key,"--limit","8","--cursor",cursor);
+    assert.ok(page.items.length<=8);
+    all.push(...page.items);
+    cursor=page.next;
+    pages++;
+  } while (cursor && pages<100);
+  assert.equal(all.length,reconciled.chunks);
+  assert.equal(new Set(all.map(i=>i.pos)).size,all.length);
+  assert.equal(all.filter(i=>i.id==="i2").map(i=>i.text).join(""),transcript);
+  assert.equal(all.find(i=>i.id==="i240").text,"updated");
+  assert.ok(all.find(i=>i.id==="i4").truncated);
+  assert.ok(all.find(i=>i.id==="i243").truncated);
+  assert.match(all.find(i=>i.id==="i4").text,/11.*23.*37/);
+  assert.match(all.find(i=>i.id==="i6").text,/cat samples/);
+  assert.ok(all.every(i=>i.model==="executed"));
+  for (const table of ["sources","threads","items"]) {
+    const contents = JSON.stringify((await db.prepare("SELECT * FROM "+table).all()).results);
+    assert.ok(!contents.includes(canary) && !contents.includes(token));
+  }
+  await cli("verify",...key);
+  const dest=temp+"/destination";
+  await git("clone","-q","--branch",pin.branch,"https://github.com/"+pin.repo+".git",dest);
+  assert.equal(await git("-C",dest,"rev-parse","HEAD"),head);
+  const values=fs.readFileSync(dest+"/samples","utf8").trim().split("\n").map(Number).sort((a,b)=>a-b);
+  assert.equal(values[1],23);
+  assert.ok(!fs.existsSync(temp+"/NEVER_REPLAY"));
+  console.log({source:"removed",pages,chunks:all.length,branch:pin.branch,head,median:values[1]});
+  await git("-C",dest,"-c","user.name=test","-c","user.email=test@example.invalid","commit","-q","--allow-empty","-m","moved");
+  await git("-C",dest,"push","-q","origin","benchmark");
+  await assert.rejects(cli("verify",...key),/HEAD changed/);
+  await git("--git-dir="+remote,"update-ref","-d","refs/heads/benchmark");
+  await assert.rejects(cli("verify",...key),/branch missing/);
+  assert.ok((await cli("page",...key)).items.length);
+  console.log("failed ack retried, unsupported schema rejected, moved and missing branches blocked, transcript available");
+}
+drill().finally(async()=>{ await mf.dispose(); fs.rmSync(temp,{recursive:true,force:true}); });

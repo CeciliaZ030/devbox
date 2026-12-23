@@ -4,6 +4,9 @@ import { bootstrap } from "./commands/bootstrap";
 import { doctor } from "./commands/doctor";
 import { golden } from "./commands/golden";
 import { handoff } from "./commands/handoff";
+import archive from "./assets/archive.py" with { type: "text" };
+import { selfPath } from "./core/self";
+import { must } from "./core/proc";
 import { idle } from "./commands/idle";
 import { join } from "./commands/join";
 import { done, open, resume, stop } from "./commands/lifecycle";
@@ -31,6 +34,7 @@ controller: new, done and golden run there, and every other host sends them to i
 
   devbox bootstrap        golden build box: install every tool (devbox golden runs it)
   devbox doctor           on a box: check tools, Tailscale, T3 and 1Password
+  devbox archive <action> sync, find, show, page or verify archived T3 history
   devbox handoff [-n]     run on any host; commits WIP and pushes worktrees
   devbox op <args>        run on the VM; the 1Password CLI with the VM token
   devbox enroll <box>    provision ledger access
@@ -66,6 +70,10 @@ type Command = (cfg: Config, args: string[]) => Promise<void> | void;
 
 /** Every command, the documented ones first, then the ones devbox runs on a box by itself. */
 const COMMANDS: Record<string, Command> = {
+  archive: async (cfg, args) => {
+    await must(["python3", "-I", "-c", archive, selfPath(), cfg.t3Home, cfg.codeDir, ...args],
+      { env: { GH_CONFIG_DIR: cfg.ghConfigDir, PATH: `${cfg.home}/.local/bin:${process.env.PATH}` } });
+  },
   enroll: enrollNamed,
   bootstrap,
   doctor,
