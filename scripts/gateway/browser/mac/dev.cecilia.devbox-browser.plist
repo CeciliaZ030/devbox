@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.cecilia.devbox-browser</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-ec</string>
+    <string>
+      wrapper="$HOME/.local/libexec/boat-clash"
+      test -x "$wrapper/ssh"
+      export PATH="$wrapper:/usr/bin:/bin"
+      exec "$HOME/.ascii/bin/boat" --no-update forward bx_vxv78h65 --bind 127.0.0.1 --local 19443 --remote 19443
+    </string>
+  </array>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+</dict>
+</plist>

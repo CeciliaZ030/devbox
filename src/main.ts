@@ -1,3 +1,4 @@
+import { exportBrowserRoutes } from "./commands/browser-routes";
 import { enrollNamed } from "./commands/personal";
 import { boot } from "./commands/boot";
 import { bootstrap } from "./commands/bootstrap";
@@ -96,6 +97,7 @@ const COMMANDS: Record<string, Command> = {
   fleet,
   desktop,
   reconcile,
+  "browser-routes": exportBrowserRoutes,
   "check-active": checkActive,
   idle,
   join: (cfg) => join(cfg),

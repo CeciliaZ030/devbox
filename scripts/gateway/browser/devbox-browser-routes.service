@@ -1,0 +1,14 @@
+[Unit]
+Description=Publish current devbox browser destinations
+
+[Service]
+Type=oneshot
+User=devbox-controller
+Group=devbox-browser
+Environment=HOME=/var/lib/devbox-controller PATH=/opt/devbox-controller/bin:/usr/local/bin:/usr/bin:/bin
+RuntimeDirectory=devbox-browser-routes
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+UMask=0027
+TimeoutStartSec=50
+ExecStart=/bin/sh -ec 'cd /run/devbox-browser-routes && devbox browser-routes >next && mv -f next routes'

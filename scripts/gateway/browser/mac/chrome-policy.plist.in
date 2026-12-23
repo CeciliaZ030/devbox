@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CACertificatesWithConstraints</key>
+  <array><dict>
+    <key>certificate</key><string>SERVER_CA_DER_BASE64</string>
+    <key>constraints</key>
+    <dict>
+      <key>permitted_dns_names</key><array><string>gateway.localhost</string></array>
+      <key>permitted_cidrs</key><array><string>127.0.0.1/32</string><string>::1/128</string></array>
+    </dict>
+  </dict></array>
+  <key>AutoSelectCertificateForUrls</key>
+  <array>
+    <string>{"pattern":"https://[*.]gateway.localhost:19443","filter":{"ISSUER":{"CN":"Devbox Browser Client CA"},"SUBJECT":{"CN":"Devbox Browser Owner"}}}</string>
+  </array>
+</dict>
+</plist>
