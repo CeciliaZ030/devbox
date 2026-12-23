@@ -52,5 +52,5 @@ for repo in "$box_backend" "$box_frontend"; do
   git -C "$repo" checkout -q -B "@@BRANCH@@" origin/main
 done
 cd "$box_backend"
-python3 "$box_backend/.agents/skills/aomi-workflow/scripts/install" --no-links
+python3 "$box_backend/.agents/skills/aomi-workflow/scripts/install"
 echo "=== new setup done $(date -u +%FT%TZ)"

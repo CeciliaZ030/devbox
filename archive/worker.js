@@ -3,6 +3,7 @@ const reply = (data, status = 200) => Response.json(data, {
   status, headers: { "Cache-Control": "no-store" },
 });
 const valid = s => typeof s === "string" && s.length > 0 && s.length <= 512 && !/[\x00-\x1f]/.test(s);
+const repoName = s => valid(s) && /^[\w.-]+\/[\w.-]+$/.test(s);
 const number = n => Number.isSafeInteger(n) && n >= 0;
 
 export default {
@@ -14,7 +15,8 @@ export default {
         !crypto.subtle.timingSafeEqual(got, expected)) return reply({ error: "unauthorized" }, 401);
     if (request.method !== "POST") return reply({}, 405);
     const bad = () => reply({ error: "invalid request" }, 400);
-    if (!request.headers.has("content-length") || Number(request.headers.get("content-length")) > 1000000) return bad();
+    const len = request.headers.get("content-length");
+    if (len !== null && (!/^\d+$/.test(len) || Number(len) > 1000000)) return bad();
     const raw = await request.text();
     if (raw.length > 1000000) return bad();
     let data;
@@ -25,10 +27,13 @@ export default {
     const path = new URL(request.url).pathname;
     if (path === "/search") {
       if (env ? !valid(env) || !valid(thread) : !valid(box) || !valid(query)) return bad();
-      const { results } = await sql(`SELECT t.env,s.box,t.thread,t.title,t.updated,t.meta,t.pins,
-          s.captured,s.reconciled,t.seq > s.seq AS pending
-        FROM threads t JOIN sources s ON t.env=s.env
-        WHERE (${env ? "t.env=? AND t.thread=?" : "s.box=? AND (t.thread=? OR instr(lower(t.title),lower(?))>0)"})
+      const { results } = await sql(`SELECT t.env,coalesce(s.box,json_extract(t.meta,'$.box'),'') AS box,
+          t.thread,t.title,t.updated,t.meta,t.pins,
+          coalesce(s.captured,'') AS captured,coalesce(s.reconciled,0) AS reconciled,
+          CASE WHEN s.seq IS NULL THEN 1 ELSE t.seq > s.seq END AS pending
+        FROM threads t LEFT JOIN sources s ON t.env=s.env
+        WHERE (${env ? "t.env=? AND t.thread=?"
+          : "coalesce(s.box,json_extract(t.meta,'$.box'))=? AND (t.thread=? OR instr(lower(t.title),lower(?))>0)"})
         ORDER BY t.updated DESC LIMIT 21`, ...(env ? [env, thread] : [box, query, query])).all();
       return reply({ matches: results.slice(0,20).map(r => ({
         ...r, meta: JSON.parse(r.meta), pins: JSON.parse(r.pins),
@@ -59,7 +64,7 @@ export default {
         next: results.length > limit ? page.at(-1).pos : null });
     }
     if (path !== "/write" || !number(seq) || !valid(meta?.title) || !valid(meta.updated) ||
-        !Array.isArray(rows) || rows.length > 40 || (pin && !valid(pin.repo))) return bad();
+        !Array.isArray(rows) || rows.length > 40 || (pin && !repoName(pin.repo))) return bad();
     // Check inside the batch, including deletes and inserts with no conflicting row.
     // The thread can be ahead of the source cursor while a sync is still in flight.
     const current = `NOT EXISTS (SELECT 1 FROM sources WHERE env=? AND seq>?)
