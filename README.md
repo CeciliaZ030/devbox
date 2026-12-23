@@ -44,3 +44,9 @@ TypeScript on [Bun](https://bun.sh) with no runtime dependencies. Every boat ima
 ### Optional persistent browser gateway
 
 [Browser ingress and rollback](scripts/gateway/browser/README.md) covers one HTTPS bookmark for interactive T3 workspaces. This is a separate, opt-in service. Installing the controller alone leaves it disabled.
+
+## Repair a revoked Codex login
+
+From a feature box with working ChatGPT access, run `bun scripts/sync-codex.ts <peer> [<peer> ...]` in this checkout. Name only trusted, online devboxes intended to share that session. Each check sends a small live Codex request and uses subscription quota. Local login status alone can report success for a revoked session.
+
+The script checks the source, skips healthy peers, and repairs only explicit login failures. It sends the session over mesh SSH on stdin, refuses an existing different account or API key, replaces the private login file atomically and checks Codex again. It leaves T3 and other providers running. This is a one-time copy. Refresh or revocation can invalidate copies, and new boxes still use the controller's configured session.
