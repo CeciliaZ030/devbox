@@ -4,8 +4,13 @@
     persist_config off
 }
 :{$EDGE_PORT:18081} {
-    @exposed path /.well-known/oauth-authorization-server /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/mcp /mcp /oauth/mcp/authorize /oauth/mcp/token /oauth/mcp/register /oauth/mcp/approval /oauth/mcp/decision /oauth/mcp/revoke /connect-agent /favicon.ico /manifest.webmanifest /apple-touch-icon.png /assets/*
+    @badSession {
+        path /api/auth/session
+        not method GET
+    }
+    @exposed path /api/auth/session /.well-known/oauth-authorization-server /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/mcp /mcp /oauth/mcp/authorize /oauth/mcp/token /oauth/mcp/register /oauth/mcp/approval /oauth/mcp/decision /oauth/mcp/revoke /connect-agent /favicon.ico /manifest.webmanifest /apple-touch-icon.png /assets/*
     route {
+        respond @badSession 404
         reverse_proxy @exposed 127.0.0.1:{$T3_PORT:13783} {
             header_up Host {$EDGE_HOST}
             header_up X-Forwarded-Host {$EDGE_HOST}

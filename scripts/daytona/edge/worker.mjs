@@ -1,5 +1,7 @@
 // Dedicated HTTPS Worker. A separate Gateway-only Daytona project owns this key.
 const methods = new Map([
+  // T3 0.1.18 checks browser session state before rendering /connect-agent.
+  ["/api/auth/session", ["GET"]],
   ["/mcp", ["GET", "POST", "DELETE"]],
   ...["oauth-authorization-server", "oauth-protected-resource", "oauth-protected-resource/mcp"]
     .map(name => ["/.well-known/" + name, ["GET"]]),

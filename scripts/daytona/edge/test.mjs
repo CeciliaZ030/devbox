@@ -63,4 +63,31 @@ globalThis.fetch = async target => {
   return new Response("ok");
 };
 assert.equal((await edgeRequest("/.well-known/oauth-authorization-server","GET")).status,200);
+// T3's root loader runs before the consent surface, even for an unpaired browser.
+const consent = [
+  ["GET", "/connect-agent?client_id=fixture&state=opaque"],
+  ["GET", "/assets/ownerWindow-yERPV0Qm.js"],
+  ["GET", "/api/auth/session"],
+  ["POST", "/oauth/mcp/approval"],
+  ["POST", "/oauth/mcp/decision"],
+];
+let step = 0;
+globalThis.fetch = async (target, init) => {
+  const [method, path] = consent[step++];
+  assert.equal(target, env.PREVIEW_ORIGIN + path);
+  assert.equal(init.method, method);
+  return Response.json(path === "/api/auth/session" ? {authenticated:false} : {});
+};
+for (const [method, path] of consent) {
+  const response = await edgeRequest(path, method);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  if (path === "/api/auth/session") assert.equal((await response.json()).authenticated, false);
+}
+for (const path of ["/api/auth/session/", "/api/auth/sessions", "/api/auth/browser-session",
+                    "/api/auth/pairing", "/api/auth/session/anything", "/ws"]) {
+  assert.equal((await edgeRequest(path, "GET")).status, 404);
+  assert.equal((await edgeRequest(path, "POST")).status, 404);
+}
+assert.equal(step, consent.length);
 console.log("Worker fixture passed");
