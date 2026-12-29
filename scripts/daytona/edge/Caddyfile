@@ -1,0 +1,18 @@
+{
+    admin off
+    auto_https off
+    persist_config off
+}
+:{$EDGE_PORT:18081} {
+    @exposed path /.well-known/oauth-authorization-server /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/mcp /mcp /oauth/mcp/authorize /oauth/mcp/token /oauth/mcp/register /oauth/mcp/approval /oauth/mcp/decision /oauth/mcp/revoke /connect-agent /favicon.ico /manifest.webmanifest /apple-touch-icon.png /assets/*
+    route {
+        reverse_proxy @exposed 127.0.0.1:{$T3_PORT:13783} {
+            header_up Host {$EDGE_HOST}
+            header_up X-Forwarded-Host {$EDGE_HOST}
+            header_up X-Forwarded-Proto https
+            header_up -Forwarded
+            header_up -X-Daytona-Preview-Token
+        }
+        respond 404
+    }
+}
