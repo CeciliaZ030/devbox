@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 mode = sys.argv[1:] or ["serve"]
 if mode not in (["serve"], ["sync-serve"], ["archive"]):
@@ -26,6 +27,11 @@ base = Path(env.setdefault("T3CODE_HOME", str(home / ".t3")))
 
 if mode == ["archive"]:
     os.execvp("devbox", ["devbox", "archive", "sync", "--if-enabled"])
+# The cloud runner enrolls through Toolbox after the platform reaches running.
+# Keep the listener closed until all staged inputs are installed.
+if env.pop("DEVBOX_WAIT_ENROLLMENT", None) == "1":
+    while not (home / ".config/devbox/enrollment/complete").is_file():
+        time.sleep(0.5)
 if mode == ["sync-serve"]:
     subprocess.run(["devbox", "sync"], check=True)
 

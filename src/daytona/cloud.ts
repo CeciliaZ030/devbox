@@ -28,6 +28,23 @@ const initialize = 'd="$HOME/.config/devbox"; mkdir -p "$d"; ' +
 const probe = 'for i in 1 2 3 4 5 6 7 8 9 10; do /usr/local/bin/ready 2>/dev/null && exit 0; sleep 2; done; exec /usr/local/bin/ready';
 const stackOff = '[ -f "$HOME/.config/devbox/stack-off" ]';
 
+// Record both steps before running either. A failed step remains pending even
+// when the next resume finds a running sandbox. Paused jobs keep their stack.
+const restore = `d="$HOME/.config/devbox"
+mkdir -p "$d"
+if [ "$1" != running ]; then
+  if [ "$1" = stopped ] && [ ! -f "$d/stack-off" ]; then touch "$d/stack-pending"; fi
+  if [ -f "$d/enrollment/complete" ]; then touch "$d/sync-pending"; fi
+fi
+if [ -f "$d/sync-pending" ]; then
+  devbox sync
+  rm -f "$d/sync-pending"
+fi
+if [ -f "$d/stack-pending" ]; then
+  if [ ! -f "$d/stack-off" ]; then devbox stack; fi
+  rm -f "$d/stack-pending"
+fi`;
+
 // A durable per-box claim prevents concurrent or uncertain retries from
 // overwriting refreshed credentials. Leave an incomplete claim for inspection.
 const claim = 'cd "$HOME/.config/devbox"; if [ -f enrollment/complete ]; then echo enrolled; ' +
@@ -69,7 +86,7 @@ export async function executeCloud(api: DaytonaLifecycle, exec: Exec, verb: Verb
     const image = settings.image ?? die("Set DEVBOX_DAYTONA_IMAGE to the workspace image");
     const same = (await api.list()).filter(b => b.name === name && b.status !== "deleted");
     if (same.length > 1 || same.some(b => !b.managed || b.requestId !== requestId)) die("Sandbox name in use");
-    const created = await api.create({ name, requestId, image, timeoutSeconds: settings.timeoutSeconds ?? 3600 });
+    const created = await api.create({ name, requestId, image, waitEnrollment: !!program, timeoutSeconds: settings.timeoutSeconds ?? 3600 });
     const box = managed(await api.wait(created.id, "running"));
     if (box.requestId !== requestId || box.name !== name) die("Unexpected created workspace");
     await exec(box.id, "sh", "-ec", initialize);
@@ -92,9 +109,8 @@ export async function executeCloud(api: DaytonaLifecycle, exec: Exec, verb: Verb
     if (box.status !== "running") {
       await api.resume(id);
       managed(await api.wait(id, "running"));
-      await exec(id, "devbox", "sync");
-      if (box.status === "stopped") await exec(id, "sh", "-ec", stackOff + " || devbox stack");
     }
+    await exec(id, "sh", "-ec", restore, "restore", box.status);
     await exec(id, "sh", "-ec", probe);
     return id + "\t" + pending;
   }

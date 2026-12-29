@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test } from "bun:test";
 import { executeCloud } from "../../src/daytona/cloud";
 import { DaytonaLifecycle } from "../../src/daytona/lifecycle";
@@ -8,6 +11,9 @@ function scenario(responses: unknown[], failAt = "", enrollProgram?: string, sta
   const calls: string[] = [];
   const api = new DaytonaLifecycle("test", async (url, init) => {
     calls.push(init.method + " " + url.slice("https://api.daytona.com/sandboxes".length));
+    if (init.method === "POST" && typeof init.body === "string") {
+      expect(JSON.parse(init.body).env).toEqual(enrollProgram ? { DEVBOX_WAIT_ENROLLMENT: "1" } : undefined);
+    }
     if (!responses.length) throw new Error("unexpected request");
     return Response.json(responses.shift());
   });
@@ -68,7 +74,7 @@ test("stop and cold start respect stack-off", async () => {
   const resume = scenario([listed, stopped, stopped, { ...box, status: "queued" }, box], "", "/bin/true");
   await resume.run("resume", "abc");
   expect(resume.calls).toContain("POST /abc/start");
-  expect(resume.calls.at(-2)).toContain('stack-off" ] || devbox stack');
+  expect(resume.calls.at(-2)).toContain("restore stopped");
 });
 
 test("missing and relative enrollment programs fail before provisioning a private checkout", async () => {
@@ -93,4 +99,34 @@ test("enrollment failure prevents checkout, completed retries skip delivery and 
   const retry = scenario([listed, box, box], "", "/bin/false", "enrolled");
   expect(await retry.run("new", ...args)).toContain("enrollment completed");
   expect(retry.calls.at(-2)).toContain("checkout");
+});
+
+test("failed sync and stack retry while running, bare resume skips private sync", async () => {
+  const home = mkdtempSync(join(tmpdir(), "daytona-restore-"));
+  try {
+    const d = join(home, ".config/devbox");
+    mkdirSync(join(d, "enrollment"), { recursive: true });
+    writeFileSync(join(d, "enrollment/complete"), "");
+    writeFileSync(join(home, "devbox"), '#!/bin/sh\necho "$1" >> "$HOME/log"\n[ "$1" != "$FAIL" ]\n', { mode: 0o755 });
+    const restoreCalls = async (initial: string, fail: string) => {
+      const current = { ...box, status: initial };
+      const responses = [listed, current, current, box, box];
+      const api = new DaytonaLifecycle("test", async () => Response.json(responses.shift()));
+      await executeCloud(api, async (_, ...args) => {
+        if (args[3] !== "restore") return;
+        const result = Bun.spawnSync(args, { env: { HOME: home, PATH: home + ":/usr/bin:/bin", FAIL: fail } });
+        if (!result.success) throw new Error("restore failed");
+      }, "resume", ["abc"], {});
+    };
+    await expect(restoreCalls("stopped", "sync")).rejects.toThrow("restore failed");
+    await expect(restoreCalls("running", "stack")).rejects.toThrow("restore failed");
+    await restoreCalls("running", "");
+    await restoreCalls("running", "");
+    rmSync(join(d, "enrollment/complete"));
+    writeFileSync(join(d, "stack-off"), "");
+    await restoreCalls("stopped", "sync");
+    expect(readFileSync(join(home, "log"), "utf8")).toBe("sync\nsync\nstack\nstack\n");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });

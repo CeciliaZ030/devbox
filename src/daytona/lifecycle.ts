@@ -7,6 +7,7 @@ export type CreateSandbox = {
   timeoutSeconds: number;
   /** Keep across retries. Choose a new ID to rebuild a deleted box. */
   requestId: string;
+  waitEnrollment?: boolean;
 };
 
 function sandbox(value: unknown): Sandbox {
@@ -49,7 +50,7 @@ export class DaytonaLifecycle {
     return response.json();
   }
 
-  async create({ name, image, timeoutSeconds, requestId }: CreateSandbox): Promise<Sandbox> {
+  async create({ name, image, timeoutSeconds, requestId, waitEnrollment }: CreateSandbox): Promise<Sandbox> {
     if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(name) || !image.trim() ||
         !Number.isSafeInteger(timeoutSeconds) || timeoutSeconds < 1 ||
         !/^[a-zA-Z0-9_.:-]{1,200}$/.test(requestId)) {
@@ -57,6 +58,7 @@ export class DaytonaLifecycle {
     }
     return sandbox(await this.request("POST", "", {
       name, image, persistent: true, spot: false,
+      ...(waitEnrollment ? { env: { DEVBOX_WAIT_ENROLLMENT: "1" } } : {}),
       labels: { managed_by: "devbox", request_id: requestId },
       idempotency_key: `devbox:${name}:${requestId}`,
       lifecycle_policy: {

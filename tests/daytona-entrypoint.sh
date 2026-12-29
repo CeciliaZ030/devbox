@@ -43,4 +43,15 @@ echo '[]' > "$settings"
 if run serve 2>/dev/null; then exit 1; fi
 [[ $(cat "$settings") == '[]' ]]
 [[ $(cat "$tmp/log") == $'sync\nserve\narchive sync --if-enabled\nserve\nsync' ]]
+# Start without credentials. Verify the wait before staging a synthetic token.
+rm "$settings" "$tmp/.config/devbox/agents.env"
+mkdir -p "$tmp/.config/devbox/enrollment"
+run serve DEVBOX_WAIT_ENROLLMENT=1 &
+pid=$!
+sleep 0.3
+if [[ -f $settings ]]; then wait "$pid" || true; exit 1; fi
+printf '%s\n' 'CLAUDE_CODE_OAUTH_TOKEN=fixture' > "$tmp/.config/devbox/agents.env"
+touch "$tmp/.config/devbox/enrollment/complete"
+wait "$pid"
+[[ -f $settings ]]
 echo "Daytona entrypoint offline tests passed"
