@@ -36,6 +36,16 @@ export default {
     const origin = request.headers.get("Origin");
     if (origin && origin !== url.origin) return new Response(null, {status: 403});
     try {
+      // These routes precede OAuth. Do not spend a Preview lease on a denied request.
+      const binding = url.pathname.startsWith("/.well-known/") ? "DISCOVERY_LIMIT" :
+        url.pathname === "/oauth/mcp/register" ? "REGISTRATION_LIMIT" : null;
+      if (binding) {
+        const key = request.headers.get("CF-Connecting-IP") || "unknown";
+        const { success } = await env[binding].limit({ key });
+        if (!success) return new Response(null, { status: 429, headers: {
+          "Retry-After": "60", "Cache-Control": "no-store",
+        }});
+      }
       const target = new URL(env.PREVIEW_ORIGIN);
       const port = Number(env.EDGE_PORT || "18081");
       if (target.protocol !== "https:" || target.username || target.password || target.port ||

@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
 import worker from "./worker.mjs";
+import { readFileSync } from "node:fs";
+const config = readFileSync(new URL("./wrangler.toml", import.meta.url), "utf8");
+assert.match(config, /^compatibility_flags\s*=.*"fetch_redirect_error"/m);
+const hits = [];
+for (const name of ["DISCOVERY_LIMIT", "REGISTRATION_LIMIT"]) {
+  assert.ok(config.includes('name = "' + name + '"'));
+}
 const env = {SANDBOX_ID:"sbx_fixture", DAYTONA_API_KEY:"fixture",
   EDGE_HOST:"gateway.example.invalid", PREVIEW_ORIGIN:"https://18081-x.ash-1.daytonaproxy03.net"};
 let calls = 0, mints = 0;
 globalThis.fetch = async (target, init) => {
   if (target === "https://api.daytona.com/sandboxes/sbx_fixture/access-token") {
+    assert.equal(init.redirect, "error");
     ++mints;
     assert.deepEqual(JSON.parse(init.body), {operations:[],ports:[18081],ttl_seconds:600});
     return Response.json({access_token:"test-only", operations:[], ports:[18081],
@@ -25,10 +33,34 @@ const req = path => worker.fetch(new Request("https://"+env.EDGE_HOST+path, {
 for (const path of ["/", "/mcp?daytona_token=bad", "/api/auth/session", "//evil.invalid", "/assets/file.js"]) {
   assert.equal((await req(path)).status,404);
 }
+for (const name of ["DISCOVERY_LIMIT", "REGISTRATION_LIMIT"]) {
+  env[name] = {limit: async ({key}) => {
+    assert.equal(key, "192.0.2.1");
+    hits.push(name);
+    return {success:false};
+  }};
+}
+const edgeRequest = (path, method) => worker.fetch(new Request("https://"+env.EDGE_HOST+path,
+  {method, headers:{"CF-Connecting-IP":"192.0.2.1"}}), env);
+for (const path of ["/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource",
+                    "/.well-known/oauth-protected-resource/mcp", "/oauth/mcp/register"]) {
+  const denied = await edgeRequest(path, path.startsWith("/oauth/") ? "POST" : "GET");
+  assert.equal(denied.status, 429);
+  assert.equal(denied.headers.get("Retry-After"), "60");
+}
+assert.deepEqual(hits, ["DISCOVERY_LIMIT","DISCOVERY_LIMIT","DISCOVERY_LIMIT","REGISTRATION_LIMIT"]);
+assert.equal(mints,0);
+assert.equal(calls,0);
 const response=await req("/mcp");
 assert.equal(response.status,401);
 assert.equal(response.headers.get("www-authenticate"),"Bearer");
 assert.equal((await req("/mcp")).status,503);
 assert.equal(calls,2);
 assert.equal(mints,1);
+env.DISCOVERY_LIMIT.limit = async () => ({success:true});
+globalThis.fetch = async target => {
+  assert.equal(target, env.PREVIEW_ORIGIN+"/.well-known/oauth-authorization-server");
+  return new Response("ok");
+};
+assert.equal((await edgeRequest("/.well-known/oauth-authorization-server","GET")).status,200);
 console.log("Worker fixture passed");

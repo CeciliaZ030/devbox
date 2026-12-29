@@ -11,4 +11,8 @@ Use a separate Daytona project containing **only the Gateway**. Use an isolated,
 
 This is on-demand recovery, not an always-on guarantee. Pausing interrupts long-lived streams. A scheduled operation that has no incoming request needs a trigger independent of the Gateway. Test cold start and tunnel recovery separately. On rollback disable the edge route and revoke its project key, then unexpose the private Preview port. Keep T3 state and existing work.
 
-Run `node test.mjs` for the mocked Worker contract. The private Caddy-to-T3 path was exercised separately on the pilot, including actual lifetime expiry. The public Worker, its project key and owner OAuth grant have not been deployed.
+Run `node test.mjs` for the mocked Worker contract. The private Caddy-to-T3 path was exercised separately on the pilot, including actual lifetime expiry. Keep `fetch_redirect_error` enabled at compatibility date 2026-12-01. Without it, the token request fails with 503.
+
+## Rate limits
+
+Deploy the Worker and its Wrangler config together. Two independent [Cloudflare rate limit bindings](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/) count anonymous discovery (120 per minute across all three paths) and OAuth client registration (10 per minute). Each counts per connecting IP per Cloudflare location. Shared networks share the allowance. These approximate limits do not apply to MCP calls or token exchange. Denied requests return 429 before any Daytona request. Verify the two namespace IDs are unused in the account before rollout. Test under a separate hostname or in local Wrangler, without flooding the live endpoint. Keep the prior Worker version available for rollback.
