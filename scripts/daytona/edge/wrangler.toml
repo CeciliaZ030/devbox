@@ -2,6 +2,7 @@ name = "t3-gateway"
 main = "worker.mjs"
 account_id = "3acf0eafbe0c64428f1c0edabfcbfa29"
 compatibility_date = "2026-12-01"
+compatibility_flags = ["fetch_redirect_error"]
 workers_dev = true
 preview_urls = false
 
