@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Requires Settings > Labs > Linked environments on the gateway.
+# This script never changes that setting. Start tunnel first.
+set -euo pipefail
+usage() { echo 'usage: register SANDBOX_ID LOCAL_PORT (1024-65535)' >&2; exit 2; }
+[[ $# == 2 && $1 =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ && $2 =~ ^[1-9][0-9]{3,4}$ ]] || usage
+(( $2 >= 1024 && $2 <= 65535 )) || usage
+dir=$(dirname "$0")
+url="http://127.0.0.1:$2"
+expected=$(daytona sandbox exec "$1" -- ready) || exit 1
+[[ $expected =~ ^[a-zA-Z0-9._-]{1,128}$ ]] || { echo 'Invalid remote T3 identity' >&2; exit 1; }
+python3 -I - "$dir/ready" "$2" "$expected" <<'PY'
+from http.client import HTTPConnection
+import runpy
+import sys
+probe = runpy.run_path(sys.argv[1])["probe"]
+conn = HTTPConnection("127.0.0.1", int(sys.argv[2]), timeout=5)
+try:
+    if probe(conn) != sys.argv[3]:
+        sys.exit("Tunnel points to another environment")
+except Exception:
+    sys.exit("Tunnel readiness probe failed")
+finally:
+    conn.close()
+PY
+status=0
+"$dir/check-link" --preflight "$expected" "$url" || status=$?
+# Only an unambiguous absence allows us to mint a code.
+[[ $status == 3 ]] || exit "$status"
+daytona sandbox exec "$1" -- t3 auth pairing create --ttl 5m --json 2>/dev/null |
+  "$dir/check-link" --pair-stdin "$expected" "$url"

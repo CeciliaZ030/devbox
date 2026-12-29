@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Explicitly billable. Only run in an approved test project with the v2 CLI.
+set -euo pipefail
+[[ $# == 2 && $1 == --test-project && -n $2 ]] || { echo 'usage: smoke --test-project PROJECT_ID' >&2; exit 2; }
+export DAYTONA_PROJECT=$2
+name="devbox-smoke-$(date +%s)-$$"
+id=
+cleanup() {
+  if [[ -n $id ]]; then
+    daytona sandbox delete "$id" --yes --timeout 90s >/dev/null || {
+      echo "Check test sandbox $id for cleanup" >&2
+      return 1
+    }
+    id=
+  fi
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+for run in 1 2; do
+  # The test box is disposable. Bound its lifetime even if the client disconnects.
+  id=$(daytona sandbox create --name "$name" --idempotency-key "$name-$run" \
+    --persistent --cpu 1 --memory 2048 --create-timeout 60s \
+    --lifecycle-timeout 10m --on-lifecycle-timeout delete --no-wait -o json |
+    python3 -c 'import json,re,sys
+value=json.load(sys.stdin)["id"]
+if not re.fullmatch("[a-zA-Z0-9_-]+",value): sys.exit(1)
+print(value)')
+  daytona sandbox wait "$id" --for running --timeout 90s >/dev/null
+  daytona sandbox exec "$id" -- sh -ec '
+    test ! -e "$HOME/.devbox-smoke"
+    echo "PID 1: $(cat /proc/1/comm)"
+    for tool in node git python3 t3 systemctl; do
+      if command -v "$tool" >/dev/null; then echo "$tool installed"; fi
+    done
+    touch "$HOME/.devbox-smoke"'
+  if [[ $run == 1 ]]; then
+    daytona sandbox pause "$id" --timeout 90s >/dev/null
+    daytona sandbox resume "$id" --timeout 90s >/dev/null
+    daytona sandbox stop "$id" --timeout 90s >/dev/null
+    daytona sandbox start "$id" --timeout 90s >/dev/null
+    daytona sandbox exec "$id" -- sh -ec 'test -f "$HOME/.devbox-smoke"'
+    echo 'Disk marker survived pause/resume and stop/start'
+  fi
+  cleanup
+  echo "Deleted test sandbox $run"
+done

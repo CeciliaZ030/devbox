@@ -1,0 +1,92 @@
+#!/usr/bin/python3 -I
+"""Verify the link inventory. Optional --pair-stdin consumes pairing JSON once."""
+from datetime import datetime, timezone
+import json
+import re
+import subprocess
+import sys
+from urllib.parse import urlsplit
+
+
+def origin(value):
+    # T3 links use a bare Preview or tailnet origin. Never accept a token URL.
+    if not isinstance(value, str) or not re.fullmatch(
+        r"https?://[A-Za-z0-9.-]+(?::[0-9]{1,5})?/?", value
+    ):
+        raise ValueError
+    url = urlsplit(value)
+    if not url.hostname or url.port == 0:
+        raise ValueError
+    return url.scheme, url.hostname, url.port or (443 if url.scheme == "https" else 80)
+
+
+def pair(url):
+    # Only the cloud-local SSH forward may use HTTP.
+    scheme, host, port = origin(url)
+    if scheme != "https" and not (host == "127.0.0.1" and port >= 1024):
+        raise ValueError
+    try:
+        payload = json.load(sys.stdin)
+    except ValueError:
+        sys.exit("Invalid pairing JSON")
+    if not isinstance(payload, dict):
+        raise ValueError
+    code = payload.get("credential") or payload.get("token")
+    if not isinstance(code, str) or not re.fullmatch(r"[!-~]+", code):
+        sys.exit("Invalid pairing credential format")
+    result = subprocess.run(
+        ["t3", "environment", "link", "--from", "-", "--access", "full-access"],
+        input=f"{url} {code}\n".encode(), timeout=30,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+    if result.returncode:
+        # Never echo CLI diagnostics: a batch entry contains a pairing code.
+        if b"Linked environments is off" in result.stdout:
+            sys.exit("Enable Linked environments in Settings > Labs on the gateway")
+        sys.exit(f"T3 link failed (exit {result.returncode})")
+
+
+def check(expected_id, url, allow_missing=False):
+    target = origin(url)
+    inventory = json.loads(subprocess.run(
+        ["t3", "environment", "list", "--json"], check=True, timeout=15,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ).stdout)
+    if not isinstance(inventory, list):
+        sys.exit("Invalid T3 inventory")
+    # Labels can be reused after a rebuild. Neither identity nor origin can.
+    matches = []
+    for env in inventory:
+        if not isinstance(env, dict) or not isinstance(env.get("urls"), list):
+            sys.exit("Invalid T3 environment")
+        same_id = env.get("environmentId") == expected_id
+        same_url = target in [origin(u) for u in env["urls"]]
+        if same_id != same_url:
+            sys.exit("T3 identity and origin disagree")
+        if same_id:
+            matches.append(env)
+    if not matches and allow_missing:
+        sys.exit(3)
+    if len(matches) != 1:
+        sys.exit("Missing or duplicate T3 link")
+    expiry = matches[0].get("expiresAt")
+    if not isinstance(expiry, str):
+        sys.exit("Missing T3 link expiration")
+    deadline = datetime.fromisoformat(expiry.replace("Z", "+00:00"))
+    if deadline.tzinfo is None or deadline <= datetime.now(timezone.utc):
+        sys.exit("Expired or ambiguous T3 link expiration")
+    print("T3 link inventory verified")
+
+
+if __name__ == "__main__":
+    register = sys.argv[1:2] == ["--pair-stdin"]
+    preflight = sys.argv[1:2] == ["--preflight"]
+    args = sys.argv[2:] if register or preflight else sys.argv[1:]
+    if len(args) != 2 or not args[0].strip():
+        sys.exit("usage: check-link [--pair-stdin|--preflight] ENVIRONMENT_ID ORIGIN")
+    try:
+        if register:
+            pair(args[1])
+        check(*args, allow_missing=preflight)
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+        sys.exit("Cannot verify T3 link")

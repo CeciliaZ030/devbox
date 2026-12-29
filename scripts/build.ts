@@ -1,5 +1,4 @@
-// Build the single-file devbox at dist/devbox, the same file `devbox new`
-// uploads to a box.
+// Build dist/devbox for the cloud runner and Daytona workspace image.
 import { mkdirSync } from "node:fs";
 import { buildSelf } from "../src/core/self";
 

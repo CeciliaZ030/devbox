@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Run under the cloud gateway's supervisor, never on a user's Mac.
+# https://www.daytona.com/docs/ssh-access#forward-ports
+set -euo pipefail
+usage() { echo 'usage: tunnel SANDBOX_ID LOCAL_PORT (1024-65535)' >&2; exit 2; }
+[[ $# == 2 && $1 =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ && $2 =~ ^[1-9][0-9]{3,4}$ ]] || usage
+(( $2 >= 1024 && $2 <= 65535 )) || usage
+command -v daytona >/dev/null || { echo 'Daytona CLI required' >&2; exit 127; }
+# The CLI passes arguments after the ID to ssh. Keep the CLI-generated SSH configuration
+# for its gateway alias. SSH diagnostics may include the credential-bearing gateway username.
+exec daytona sandbox ssh "$1" -N -T \
+  -o "UserKnownHostsFile=$HOME/.daytona-known-hosts" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+  -L "127.0.0.1:$2:127.0.0.1:3773" </dev/null >/dev/null 2>&1

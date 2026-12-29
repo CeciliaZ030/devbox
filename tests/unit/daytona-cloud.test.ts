@@ -1,0 +1,96 @@
+import { expect, test } from "bun:test";
+import { executeCloud } from "../../src/daytona/cloud";
+import { DaytonaLifecycle } from "../../src/daytona/lifecycle";
+
+const box = { id: "abc", name: "demo", status: "running", labels: { managed_by: "devbox", request_id: "job1" } };
+const listed = { sandboxes: [box] };
+function scenario(responses: unknown[], failAt = "", enrollProgram?: string, state = "claimed") {
+  const calls: string[] = [];
+  const api = new DaytonaLifecycle("test", async (url, init) => {
+    calls.push(init.method + " " + url.slice("https://api.daytona.com/sandboxes".length));
+    if (!responses.length) throw new Error("unexpected request");
+    return Response.json(responses.shift());
+  });
+  const exec = async (id: string, ...args: string[]) => {
+    expect(id).toBe(box.id);
+    const command = args.join(" ");
+    calls.push(command);
+    if (command.includes("mkdir enrollment")) return state;
+    if (command === failAt) throw new Error("remote failed");
+  };
+  return { calls, run: (verb: Parameters<typeof executeCloud>[2], ...args: string[]) =>
+    executeCloud(api, exec, verb, args, { image: "base", enrollProgram }) };
+}
+
+test("new waits on ID, sets stack-off only once, and distinguishes T3 reachability from pairing", async () => {
+  const { calls, run } = scenario([listed, { id: box.id, status: "queued" }, box], "", "/bin/true");
+  expect(await run("new", "demo", "--request-id", "job1", "--repo", "aomi", "--ref", "main")).toContain("not verified");
+  expect(calls[2]).toContain("GET /abc?wait_exact=running");
+  expect(calls[3]).toContain('if [ ! -f "$d/initialized" ]');
+  expect(calls.at(-2)).toBe("/usr/local/bin/checkout aomi main");
+  expect(calls.at(-1)).toContain("exec /usr/local/bin/ready");
+  await expect(scenario([listed]).run("new", "demo", "--request-id", "job2")).rejects.toThrow("in use");
+});
+
+test("reject ambiguous targets, unmanaged boxes, stale labels and missing confirmation", async () => {
+  const other = { ...box, labels: {}, id: "other" };
+  await expect(scenario([{sandboxes: [box, other]}]).run("stop", "demo")).rejects.toThrow("exactly one");
+  await expect(scenario([{sandboxes: [other]}]).run("stop", "other")).rejects.toThrow("not managed");
+  await expect(scenario([listed, {...box, labels: {}}]).run("stop", "abc")).rejects.toThrow("not managed");
+  await expect(scenario([]).run("done", "abc")).rejects.toThrow("Cloud runner");
+  expect(await scenario([{sandboxes: [box, other]}]).run("list")).toEqual("abc\tdemo\trunning");
+});
+
+test("active checks and handoff must succeed before destructive operations", async () => {
+  for (const verb of ["done", "stop"] as const) {
+    const { run, calls } = scenario([listed, box], "devbox check-active");
+    await expect(run(verb, "demo", ...(verb === "done" ? ["--yes"] : []))).rejects.toThrow("remote failed");
+    expect(calls.at(-1)).toBe("devbox check-active");
+  }
+  const { run, calls } = scenario([listed, box], "devbox handoff");
+  await expect(run("done", "abc", "--yes")).rejects.toThrow("remote failed");
+  expect(calls.at(-1)).toBe("devbox handoff");
+});
+
+test("done checks again after handoff and waits for deletion", async () => {
+  const { run, calls } = scenario([listed, box, { ...box, status: "deleting" }, { ...box, status: "deleted" }]);
+  expect(await run("done", "abc", "--yes")).toBe("abc\tdeleted");
+  expect(calls.slice(2, 6)).toEqual(["devbox check-active", "devbox handoff", "devbox check-active", "DELETE /abc"]);
+  expect(calls.at(-1)).toContain("wait_exact=deleted");
+});
+
+test("stop and cold start respect stack-off", async () => {
+  const stopped = { ...box, status: "stopped" };
+  const stop = scenario([listed, box, { ...box, status: "stopping" }, stopped]);
+  await stop.run("stop", "abc");
+  expect(stop.calls[3]).toContain('stack-off" ] || aomi-dev down vm');
+  expect(stop.calls.at(-1)).toContain("wait_exact=stopped");
+  const resume = scenario([listed, stopped, stopped, { ...box, status: "queued" }, box], "", "/bin/true");
+  await resume.run("resume", "abc");
+  expect(resume.calls).toContain("POST /abc/start");
+  expect(resume.calls.at(-2)).toContain('stack-off" ] || devbox stack');
+});
+
+test("missing and relative enrollment programs fail before provisioning a private checkout", async () => {
+  for (const program of [undefined, "relative"]) {
+    const { calls, run } = scenario([], "", program);
+    await expect(run("new", "demo", "--request-id", "job1", "--repo", "aomi", "--ref", "main"))
+      .rejects.toThrow("DEVBOX_ENROLL_PROGRAM");
+    expect(calls).toEqual([]);
+  }
+  const bare = scenario([listed, box, box]);
+  await expect(bare.run("new", "demo", "--request-id", "job1")).resolves.toContain("not verified");
+  expect(bare.calls.join(" ")).not.toContain("checkout");
+});
+
+test("enrollment failure prevents checkout, completed retries skip delivery and uncertain retries stop", async () => {
+  const args = ["demo", "--request-id", "job1", "--repo", "aomi", "--ref", "main"];
+  const failed = scenario([listed, box, box], "", "/bin/false");
+  await expect(failed.run("new", ...args)).rejects.toThrow("Enrollment failed");
+  expect(failed.calls.join(" ")).not.toContain("checkout");
+  const pending = scenario([listed, box, box], "", "/bin/true", "pending");
+  await expect(pending.run("new", ...args)).rejects.toThrow("incomplete enrollment");
+  const retry = scenario([listed, box, box], "", "/bin/false", "enrolled");
+  expect(await retry.run("new", ...args)).toContain("enrollment completed");
+  expect(retry.calls.at(-2)).toContain("checkout");
+});

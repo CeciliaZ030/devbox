@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Run once after cloud enrollment, before registering the workspace with T3.
+set -euo pipefail
+fail() { echo "$1" >&2; exit 1; }
+[[ $# == 2 ]] || fail 'usage: checkout <aomi|product-mono> <pushed-branch>'
+repo=$1 branch=$2
+case "$repo" in
+  aomi|product-mono) ;;
+  *) fail 'unsupported repository' ;;
+esac
+[[ $branch != -* && $branch != HEAD ]] && git check-ref-format "refs/heads/$branch" || fail 'invalid branch'
+export GIT_TERMINAL_PROMPT=0
+if [[ -d $HOME/.config/gh-devbox ]]; then
+  export GH_CONFIG_DIR="$HOME/.config/gh-devbox"
+  unset GH_TOKEN GITHUB_TOKEN
+fi
+root=${DEVBOX_CODE_DIR:-$HOME/code}
+target="$root/$repo"
+url="https://github.com/aomi-labs/$repo.git"
+mkdir -p "$root"
+if [[ ! -e $target && ! -L $target ]]; then
+  git clone --quiet --branch "$branch" -- "$url" "$target"
+fi
+# A retry must never switch a live checkout or discard changes.
+[[ ! -L $target && -d $target/.git && $(git -C "$target" config --get remote.origin.url) == "$url" ]] || fail 'unexpected checkout'
+[[ $(git -C "$target" branch --show-current) == "$branch" ]] || fail 'branch mismatch'
+sha=$(git -C "$target" rev-parse --verify HEAD)
+devbox sync >&2
+devbox sync --check >&2
+printf '%s\n' "$sha"

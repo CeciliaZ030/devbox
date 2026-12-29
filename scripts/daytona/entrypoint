@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Run as the workspace user. Expose 3773 only through a private preview.
+
+Use 'serve' for a bare probe, 'sync-serve' after enrollment, and 'archive'
+as a separate scheduled job on running boxes. No controller key is required.
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+mode = sys.argv[1:] or ["serve"]
+if mode not in (["serve"], ["sync-serve"], ["archive"]):
+    sys.exit("usage: entrypoint [serve|sync-serve|archive]")
+
+home = Path.home()
+env = os.environ
+for key in ("DAYTONA_API_KEY", "DEVBOX_FLEET_KEY", "OPENAI_API_KEY",
+            "CODEX_API_KEY", "ANTHROPIC_API_KEY", "GITHUB_TOKEN"):
+    env.pop(key, None)
+env.setdefault("GH_CONFIG_DIR", str(home / ".config/gh-devbox"))
+env.setdefault("CODEX_HOME", str(home / ".codex"))
+base = Path(env.setdefault("T3CODE_HOME", str(home / ".t3")))
+
+if mode == ["archive"]:
+    os.execvp("devbox", ["devbox", "archive", "sync", "--if-enabled"])
+if mode == ["sync-serve"]:
+    subprocess.run(["devbox", "sync"], check=True)
+
+# auth.ts writes this one literal assignment. Never source a workspace file.
+agents = home / ".config/devbox/agents.env"
+if agents.exists():
+    for line in agents.read_text().splitlines():
+        if line.startswith("CLAUDE_CODE_OAUTH_TOKEN="):
+            env["CLAUDE_CODE_OAUTH_TOKEN"] = line.partition("=")[2]
+
+# Match join.ts and core/t3settings.ts without t3 up or user systemd.
+path = base / "userdata/settings.json"
+settings = json.loads(path.read_text()) if path.exists() else {}
+if not isinstance(settings, dict):
+    sys.exit("T3 settings must be a JSON object")
+if settings.get("linkedEnvironmentsEnabled") is not True:
+    settings["linkedEnvironmentsEnabled"] = True
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as tmp:
+        json.dump(settings, tmp)
+        tmp.write("\n")
+    os.replace(tmp.name, path)
+
+# T3 may print pairing details on either stream. Use ready for diagnostics.
+with open(os.devnull, "wb") as sink:
+    os.dup2(sink.fileno(), 1)
+    os.dup2(sink.fileno(), 2)
+
+# Foreground invocation verified with T3 0.1.18.
+os.execvp("t3", ["t3", "serve", "--host", "0.0.0.0", "--port", "3773",
+                  "--base-dir", str(base), "--no-browser"])
