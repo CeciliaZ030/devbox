@@ -125,16 +125,26 @@ else fail "submodule change left untouched"; fi
 
 echo
 echo "warm"
-# A fake browser: the first load sleeps 2 seconds (Vite's cold bundle), later
-# loads return at once. Each call appends its URL to a log. A fake curl
+# Advance a per-case clock in the fake browser. Real wall-clock seconds can
+# roll over even for an instant load. Each call logs its URL. A fake curl
 # answers the status in FAKE_CURL_STATUS (default 200), one per line, in
 # order, repeating the last one.
 mkdir -p "$TMP/bin"
+cat >"$TMP/warm-clock.js" <<'EOF'
+import { readFileSync } from "node:fs";
+Date.now = () => Number(readFileSync(process.env.FAKE_CHROME_LOG + ".clock", "utf8")) * 1000;
+EOF
 cat >"$TMP/bin/fake-chrome" <<'EOF'
 #!/usr/bin/env bash
 log="${FAKE_CHROME_LOG:?}"
 printf '%s\n' "${@: -1}" >>"$log"
-[ "$(wc -l <"$log")" -gt 1 ] || sleep 2
+# A cold load costs two seconds, a warm one zero. Error pages keep
+# consuming the budget, even with retry sleeps disabled.
+if [[ -n ${FAKE_CHROME_DOM:-} ]]; then
+  echo "$(( $(cat "$log.clock") + 5 ))" >"$log.clock"
+elif [[ $(wc -l <"$log") -eq 1 ]]; then
+  echo 2 >"$log.clock"
+fi
 echo "${FAKE_CHROME_DOM:-<html><script></script></html>}"
 EOF
 cat >"$TMP/bin/curl" <<'EOF'
@@ -148,7 +158,9 @@ chmod +x "$TMP/bin/fake-chrome" "$TMP/bin/curl"
 warm() { # warm <out> [args]
   local out="$1"
   shift
-  PATH="$TMP/bin:$PATH" DEVBOX_CONFIG=/nonexistent DEVBOX_WARM_BROWSER="$TMP/bin/fake-chrome" "$REPO/bin/devbox" warm "$@" >"$out" 2>&1 || echo "exit $?" >>"$out"
+  echo 0 >"$FAKE_CHROME_LOG.clock"
+  PATH="$TMP/bin:$PATH" DEVBOX_CONFIG=/nonexistent DEVBOX_POLL_SCALE=0 DEVBOX_WARM_BROWSER="$TMP/bin/fake-chrome" \
+    bun --preload "$TMP/warm-clock.js" "$REPO/bin/devbox" warm "$@" >"$out" 2>&1 || echo "exit $?" >>"$out"
 }
 
 export FAKE_CHROME_LOG="$TMP/chrome-1.log"
