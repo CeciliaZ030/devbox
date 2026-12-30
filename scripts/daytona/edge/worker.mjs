@@ -56,9 +56,15 @@ export default {
       const key = env.SANDBOX_ID + ":" + target.origin;
       if (lease?.key !== key || lease.until <= Date.now()) lease = {key, ...await mint(env, port)};
       const headers = new Headers();
-      for (const name of ["accept", "content-type", "authorization", "origin", "cookie",
+      for (const name of ["accept", "content-type", "origin", "cookie",
                           "mcp-session-id", "mcp-protocol-version", "last-event-id"]) {
         if (request.headers.has(name)) headers.set(name, request.headers.get(name));
+      }
+      // Private Preview consumes Authorization. Only the original client bearer
+      // may populate the internal header, and only on the fixed MCP route.
+      const auth = request.headers.get("authorization");
+      if (url.pathname === "/mcp" && auth && /^Bearer +[^\s,]+$/i.test(auth)) {
+        headers.set("X-T3-Edge-Authorization", auth);
       }
       headers.set("X-Daytona-Preview-Token", lease.token);
       const upstream = await fetch(target.origin + url.pathname + url.search, {
@@ -66,6 +72,7 @@ export default {
       });
       const response = new Response(upstream.body, upstream);
       response.headers.delete("X-Daytona-Preview-Token");
+      response.headers.delete("X-T3-Edge-Authorization");
       response.headers.set("Cache-Control", "no-store");
       return response;
     } catch { return new Response(null, {status: 503}); }

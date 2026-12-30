@@ -8,10 +8,18 @@
         path /api/auth/session
         not method GET
     }
+    @mcpBearer {
+        path /mcp
+        header X-T3-Edge-Authorization *
+    }
     @exposed path /api/auth/session /.well-known/oauth-authorization-server /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/mcp /mcp /oauth/mcp/authorize /oauth/mcp/token /oauth/mcp/register /oauth/mcp/approval /oauth/mcp/decision /oauth/mcp/revoke /connect-agent /favicon.ico /manifest.webmanifest /apple-touch-icon.png /assets/*
     route {
         respond @badSession 404
+        request_header @mcpBearer Authorization "{http.request.header.X-T3-Edge-Authorization}"
+        request_header -X-T3-Edge-Authorization
         reverse_proxy @exposed 127.0.0.1:{$T3_PORT:13783} {
+            header_up -X-T3-Edge-Authorization
+            header_down -X-T3-Edge-Authorization
             header_up Host {$EDGE_HOST}
             header_up X-Forwarded-Host {$EDGE_HOST}
             header_up X-Forwarded-Proto https

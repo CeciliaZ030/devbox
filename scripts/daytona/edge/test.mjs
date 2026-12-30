@@ -21,14 +21,15 @@ globalThis.fetch = async (target, init) => {
   ++calls;
   assert.equal(target, env.PREVIEW_ORIGIN+"/mcp");
   assert.equal(init.redirect, "manual");
-  assert.equal(init.headers.get("authorization"), "Bearer t3-fixture");
+  assert(!init.headers.has("authorization"));
+  assert.equal(init.headers.get("X-T3-Edge-Authorization"), "Bearer t3-fixture");
   assert.equal(init.headers.get("X-Daytona-Preview-Token"), "test-only");
   assert(!init.headers.has("x-forwarded-host"));
   if (calls === 2) throw Error();
-  return new Response("denied", {status:401, headers:{"WWW-Authenticate":"Bearer"}});
+  return new Response("denied", {status:401, headers:{"WWW-Authenticate":"Bearer","X-T3-Edge-Authorization":"never-return"}});
 };
 const req = path => worker.fetch(new Request("https://"+env.EDGE_HOST+path, {
-  method:"POST", headers:{authorization:"Bearer t3-fixture","X-Daytona-Preview-Token":"untrusted",
+  method:"POST", headers:{authorization:"Bearer t3-fixture","X-T3-Edge-Authorization":"spoofed","X-Daytona-Preview-Token":"untrusted",
     "x-forwarded-host":"malicious.invalid"},body:"{}"}),env);
 for (const path of ["/", "/mcp?daytona_token=bad", "/api/auth/session", "//evil.invalid", "/assets/file.js"]) {
   assert.equal((await req(path)).status,404);
@@ -54,6 +55,7 @@ assert.equal(calls,0);
 const response=await req("/mcp");
 assert.equal(response.status,401);
 assert.equal(response.headers.get("www-authenticate"),"Bearer");
+assert(!response.headers.has("X-T3-Edge-Authorization"));
 assert.equal((await req("/mcp")).status,503);
 assert.equal(calls,2);
 assert.equal(mints,1);
@@ -90,4 +92,21 @@ for (const path of ["/api/auth/session/", "/api/auth/sessions", "/api/auth/brows
   assert.equal((await edgeRequest(path, "POST")).status, 404);
 }
 assert.equal(step, consent.length);
+// Preview consumes Authorization. Model the private hop and check that
+// supplying the internal header directly never grants a bearer.
+for (const [path, auth, expected] of [
+  ["/mcp", null, null], ["/mcp", "Basic bogus", null],
+  ["/mcp", "Bearer a, Bearer b", null], ["/mcp", "bearer valid", "bearer valid"],
+  ["/oauth/mcp/token", "Bearer unrelated", null],
+]) {
+  const headers = new Headers({"X-T3-Edge-Authorization":"Bearer forged"});
+  if (auth) headers.set("Authorization", auth);
+  globalThis.fetch = async (_, init) => {
+    assert(!init.headers.has("Authorization"));
+    assert.equal(init.headers.get("X-T3-Edge-Authorization"), expected);
+    return new Response(null, {status:204});
+  };
+  assert.equal((await worker.fetch(new Request("https://"+env.EDGE_HOST+path,
+    {method:"POST",headers}),env)).status,204);
+}
 console.log("Worker fixture passed");
