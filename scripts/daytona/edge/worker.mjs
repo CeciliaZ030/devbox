@@ -27,8 +27,38 @@ async function mint(env, port) {
   return {token: t.access_token, until: Date.parse(t.expires_at) - 30000};
 }
 
+// T3's request trace records the HTTP status but not the JSON-RPC rejection.
+// Emit only fixed categories. Never log client data, URLs, headers or message text.
+async function rejection(response, shape) {
+  let reason = "other";
+  try {
+    const reader = response.body?.getReader();
+    if (reader) {
+      const decoder = new TextDecoder();
+      let text = "";
+      while (text.length <= 4096) {
+        const {value, done} = await reader.read();
+        if (done) break;
+        if (value.length > 4096) { text = ""; break; }
+        text += decoder.decode(value, {stream:true});
+      }
+      void reader.cancel().catch(() => {});
+      const message = JSON.parse(text)?.error?.message;
+      if (typeof message === "string") {
+        if (message.startsWith("Mcp-Method")) reason = "method";
+        else if (message.startsWith("Mcp-Name")) reason = "name";
+        else if (/protocol.version/i.test(message)) reason = "version";
+        else if (/metadata/i.test(message)) reason = "metadata";
+        else if (/session/i.test(message)) reason = "session";
+        else if (/batch/i.test(message)) reason = "batch";
+      }
+    }
+  } catch {}
+  console.warn("MCP 400: " + reason + shape);
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const allowed = methods.get(url.pathname)?.includes(request.method) ||
       (request.method === "GET" && /^\/assets\/[a-zA-Z0-9._/-]+$/.test(url.pathname));
@@ -60,6 +90,13 @@ export default {
                           "mcp-session-id", "mcp-protocol-version", "last-event-id"]) {
         if (request.headers.has(name)) headers.set(name, request.headers.get(name));
       }
+      // Stateless MCP binds these headers to the JSON-RPC body. Preserve the
+      // original encoded values and let T3 validate them, never synthesize them.
+      if (url.pathname === "/mcp") {
+        for (const name of ["mcp-method", "mcp-name"]) {
+          if (request.headers.has(name)) headers.set(name, request.headers.get(name));
+        }
+      }
       // Private Preview consumes Authorization. Only the original client bearer
       // may populate the internal header, and only on the fixed MCP route.
       const auth = request.headers.get("authorization");
@@ -70,6 +107,15 @@ export default {
       const upstream = await fetch(target.origin + url.pathname + url.search, {
         method: request.method, headers, body: request.body, redirect: "manual"
       });
+      if (ctx && url.pathname === "/mcp" && upstream.status === 400) {
+        const shape = ["mcp-session-id", "mcp-protocol-version", "mcp-method", "mcp-name"]
+          .map(k => headers.has(k) ? "1" : "0").join("");
+        if (upstream.headers.get("content-type")?.toLowerCase().startsWith("application/json")) {
+          ctx.waitUntil(rejection(upstream.clone(), " " + shape));
+        } else {
+          console.warn("MCP 400: non-json " + shape);
+        }
+      }
       const response = new Response(upstream.body, upstream);
       response.headers.delete("X-Daytona-Preview-Token");
       response.headers.delete("X-T3-Edge-Authorization");

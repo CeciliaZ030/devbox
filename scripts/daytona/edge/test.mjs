@@ -109,4 +109,36 @@ for (const [path, auth, expected] of [
   assert.equal((await worker.fetch(new Request("https://"+env.EDGE_HOST+path,
     {method:"POST",headers}),env)).status,204);
 }
+// Stateless requests need both routing headers. The name can be encoded.
+const routeHeaders = {"Mcp-Method":"tools/call", "Mcp-Name":"test%2Fname",
+  "MCP-Protocol-Version":"2026-07-28"};
+for (const path of ["/mcp", "/oauth/mcp/token"]) {
+  globalThis.fetch = async (_, init) => {
+    for (const name of ["Mcp-Method", "Mcp-Name"]) {
+      assert.equal(init.headers.get(name), path === "/mcp" ? routeHeaders[name] : null);
+    }
+    assert.equal(init.headers.get("MCP-Protocol-Version"), "2026-07-28");
+    return Response.json({ok:true});
+  };
+  assert.equal((await worker.fetch(new Request("https://"+env.EDGE_HOST+path,
+    {method:"POST", headers:routeHeaders}),env)).status,200);
+}
+const warnings=[], tasks=[];
+const warn = console.warn;
+try {
+  console.warn = (...args) => warnings.push(args);
+  for (const msg of ["Mcp-Method header does not match request method", "session private-fixture", "private-fixture"]) {
+    globalThis.fetch = async () => Response.json({error:{message:msg}}, {status:400});
+    const result = await worker.fetch(new Request("https://"+env.EDGE_HOST+"/mcp",
+      {method:"POST"}),env,{waitUntil: t=>tasks.push(t)});
+    assert.equal(result.status,400);
+    assert.equal((await result.json()).error.message,msg);
+  }
+  globalThis.fetch = async () => new Response(null, {status:400});
+  assert.equal((await worker.fetch(new Request("https://"+env.EDGE_HOST+"/mcp",
+    {method:"POST", headers:routeHeaders}),env,{})).status,400);
+  await Promise.all(tasks);
+} finally { console.warn = warn; }
+assert.deepEqual(warnings.flat().sort(), ["MCP 400: method 0000", "MCP 400: non-json 0111",
+  "MCP 400: other 0000", "MCP 400: session 0000"]);
 console.log("Worker fixture passed");

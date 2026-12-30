@@ -16,3 +16,9 @@ Run `node test.mjs` for the mocked Worker contract. The private Caddy-to-T3 path
 ## Rate limits
 
 Deploy the Worker and its Wrangler config together. Two independent [Cloudflare rate limit bindings](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/) count anonymous discovery (120 per minute across all three paths) and OAuth client registration (10 per minute). Each counts per connecting IP per Cloudflare location. Shared networks share the allowance. These approximate limits do not apply to MCP calls or token exchange. Denied requests return 429 before any Daytona request. Verify the two namespace IDs are unused in the account before rollout. Test under a separate hostname or in local Wrangler, without flooding the live endpoint. Keep the prior Worker version available for rollback.
+
+## Authenticated HTTP 400
+
+Deploy worker.mjs with the existing config and secret. Keep the matching Caddyfile. The Worker forwards Mcp-Method and Mcp-Name only on /mcp so T3 can validate stateless requests against the JSON-RPC body. Existing stateful clients must still initialize and send their negotiated session ID.
+
+For a 400, the Worker emits a fixed category followed by four presence bits in order of MCP-Session-Id, MCP-Protocol-Version, Mcp-Method and Mcp-Name. For example, 0111 means no session header and all three routing headers present. Inspect only the filtered MCP 400 console message. Never export raw request traces or headers. A successful authorization code exchange and a verified bearer followed by 400 indicate a transport problem. Confirm success with a real tools list and read-only call before retiring the bridge.
