@@ -163,6 +163,14 @@ async function drill() {
   await assert.rejects(exec("./dist/devbox", ["archive", "sync", "--if-enabled"], { env }), /marker missing/);
   assert.equal(fs.existsSync(temp + "/op.calls"), false);
   fs.writeFileSync(temp + "/.config/devbox/archive-enabled", "");
+  await assert.rejects(cli("sync", "--only-thread", "missing"), /Unknown local thread/);
+  const scoped = await cli("sync", "--only-thread", "fed", "--text-only");
+  const scopedRows = (await db.prepare("SELECT body FROM items WHERE env=?").bind(scoped.env).all()).results;
+  assert.ok(scopedRows.length > 0 && scopedRows.every(r => ["assistant_message", "user_message"].includes(JSON.parse(r.body).kind)));
+  assert.equal(scoped.env, "fixture-env:thread:" + createHash("sha256").update("fed").digest("hex"));
+  assert.equal(scoped.threads, 1);
+  assert.equal(await db.prepare("SELECT seq FROM sources WHERE env='fixture-env'").first(), null);
+  assert.equal((await cli("show", scoped.env, "fed")).pending, 0);
   const t0 = Date.now(), first = await cli("sync", "--if-enabled");
   assert.ok(Date.now() - t0 < 15000, "sync too slow on 20KB token");
   const checkRedaction = async () => {

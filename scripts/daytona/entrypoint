@@ -2,7 +2,7 @@
 """Run as the workspace user. Expose 3773 only through a private preview.
 
 Use 'serve' for a bare probe, 'sync-serve' after enrollment, and 'archive'
-for a one-off sync. Enrolled archive-enabled workers also sync every five minutes. No controller key is required.
+for a manual checkpoint. Enrolled workspaces start their own scheduler. No controller key is required.
 """
 import json
 import os
@@ -26,7 +26,7 @@ env.setdefault("CODEX_HOME", str(home / ".codex"))
 base = Path(env.setdefault("T3CODE_HOME", str(home / ".t3")))
 
 if mode == ["archive"]:
-    os.execvp("devbox", ["devbox", "archive", "sync", "--if-enabled"])
+    os.execvp("archive-agent", ["archive-agent", "checkpoint"])
 # The cloud runner enrolls through Toolbox after the platform reaches running.
 # Keep the listener closed until all staged inputs are installed.
 if env.pop("DEVBOX_WAIT_ENROLLMENT", None) == "1":
@@ -69,22 +69,10 @@ if staged_ts_key.is_file() and not staged_ts_key.is_symlink():
 if mode == ["sync-serve"]:
     subprocess.run(["devbox", "sync"], check=True)
 
-# Follow the foreground T3 process, including across pause/resume. Do not
-# propagate subscription tokens to the optional archive scheduler.
-if (home / ".config/devbox/archive-enabled").is_file():
-    pid = os.getpid()
-    if os.fork() == 0:
-        while os.getppid() == pid:
-            time.sleep(300)
-            if os.getppid() != pid:
-                break
-            try:
-                subprocess.run(["devbox", "archive", "sync", "--if-enabled"],
-                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, timeout=900)
-            except (OSError, subprocess.TimeoutExpired):
-                continue
-        os._exit(0)
+# Bare cold-start probes have neither credentials nor a workspace agent.
+config = home / ".config/devbox"
+if (config / "archive-scope").is_file():
+    subprocess.run(["archive-agent", "start"], check=True)
 
 # auth.ts writes this one literal assignment. Never source a workspace file.
 agents = home / ".config/devbox/agents.env"

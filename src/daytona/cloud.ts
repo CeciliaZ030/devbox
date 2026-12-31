@@ -1,3 +1,5 @@
+import archiveReader from "../assets/archive.py" with { type: "text" };
+import archiveAgent from "../../scripts/daytona/archive-agent" with { type: "text" };
 import { isAbsolute } from "node:path";
 import { parseArgs } from "node:util";
 import { die } from "../core/errors";
@@ -26,6 +28,27 @@ const initialize = 'd="$HOME/.config/devbox"; mkdir -p "$d"; ' +
   'if [ ! -f "$d/initialized" ]; then touch "$d/stack-off"; touch "$d/initialized"; fi';
 // running precedes the T3 listener. Retry only the read-only probe, never setup.
 const probe = 'for i in 1 2 3 4 5 6 7 8 9 10; do /usr/local/bin/ready 2>/dev/null && exit 0; sleep 2; done; exec /usr/local/bin/ready';
+// Bootstrap older images too. Never deliver credentials through sandbox exec.
+const installArchive = `d="$HOME/.config/devbox"
+if [ -f "$d/enrollment/complete" ] || [ -f "$d/op.env" ]; then
+  mkdir -p "$HOME/.local/bin"
+  tmp=$(mktemp "$HOME/.local/bin/archive-agent.XXXXXX")
+  cat > "$tmp" <<'ARCHIVE_READER'
+${archiveReader}
+ARCHIVE_READER
+  mv "$tmp" "$HOME/.local/bin/archive-reader.py"
+  tmp=$(mktemp "$HOME/.local/bin/archive-agent.XXXXXX")
+  cat > "$tmp" <<'ARCHIVE_AGENT'
+${archiveAgent}
+ARCHIVE_AGENT
+  chmod 700 "$tmp"
+  mv "$tmp" "$HOME/.local/bin/archive-agent"
+  exec "$HOME/.local/bin/archive-agent" install
+fi`;
+const finalArchive = `d="$HOME/.config/devbox"
+if [ -f "$d/enrollment/complete" ] || [ -f "$d/op.env" ] || [ -f "$d/archive-enabled" ]; then
+  exec "$HOME/.local/bin/archive-agent" checkpoint
+fi`;
 const stackOff = '[ -f "$HOME/.config/devbox/stack-off" ]';
 
 // Record both steps before running either. A failed step remains pending even
@@ -89,10 +112,14 @@ export async function executeCloud(api: DaytonaLifecycle, exec: Exec, verb: Verb
     const created = await api.create({ name, requestId, image, waitEnrollment: !!program, timeoutSeconds: settings.timeoutSeconds ?? 3600 });
     const box = managed(await api.wait(created.id, "running"));
     if (box.requestId !== requestId || box.name !== name) die("Unexpected created workspace");
-    await exec(box.id, "sh", "-ec", initialize);
+    // A retry against a legacy workspace must never broaden its scope.
+    const defaults = !same.length && program
+      ? '; if [ ! -e "$d/archive-scope" ]; then echo all > "$d/archive-scope"; fi' : "";
+    await exec(box.id, "sh", "-ec", initialize + defaults);
     if (program) await enroll(exec, box.id, program);
     if (repo && ref) await exec(box.id, "/usr/local/bin/checkout", repo, ref);
     await exec(box.id, "sh", "-ec", probe);
+    await exec(box.id, "sh", "-ec", installArchive);
     return [box.id, name, program ? "running; enrollment completed, T3 link not verified" : pending].join("\t");
   }
 
@@ -112,6 +139,7 @@ export async function executeCloud(api: DaytonaLifecycle, exec: Exec, verb: Verb
     }
     await exec(id, "sh", "-ec", restore, "restore", box.status);
     await exec(id, "sh", "-ec", probe);
+    await exec(id, "sh", "-ec", installArchive);
     return id + "\t" + pending;
   }
   if (verb === "stop" && box.status === "stopped") return id + "\tstopped";
@@ -119,12 +147,14 @@ export async function executeCloud(api: DaytonaLifecycle, exec: Exec, verb: Verb
   await exec(id, "devbox", "check-active");
   if (verb === "stop") {
     await exec(id, "sh", "-ec", stackOff + " || aomi-dev down vm");
+    await exec(id, "sh", "-ec", finalArchive);
     await api.stop(id);
     await api.wait(id, "stopped");
     return id + "\tstopped";
   }
   await exec(id, "devbox", "handoff");
   await exec(id, "devbox", "check-active");
+  await exec(id, "sh", "-ec", finalArchive);
   await api.done(id);
   await api.wait(id, "deleted");
   return id + "\tdeleted";
