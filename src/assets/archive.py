@@ -50,6 +50,7 @@ FLAG_RE = re.compile(r"(?:^|\s)--?" + SECRET_IDENT + r"(?:\s+\S|\s*=)", re.I)
 XML_SECRET_RE = re.compile(r"(?is)<(" + SECRET_IDENT + r")(?:\s[^>]*)?>.*?(?:</\1\s*>|$)")
 UNSAFE_VAL_RE = re.compile(r"""(?ix)\b(?:bearer|basic)\s+\S+|\b[a-z][a-z0-9+.-]{0,20}://[^/\s@]*:[^/\s@]+@|
     (?:gh[pousr]_|github_pat_|sk-(?:live-|proj-|ant-)?|ops_|tskey-|AKIA|ASIA|xox[baprs]-|AIza|glpat-|npm_)[\w-]{8,}|
+    (?<![0-9])[0-9]{5,16}(?::|%3a)[a-z0-9_-]{30,}|
     \beyJ[\w-]+\.[\w-]+\.|data:[^,\s]*;base64,|\b(?:0x)?[0-9a-f]{64}\b""")
 SENSITIVE_RE = re.compile(r"""(?ix)(?:\bop://|\bop\s+(?:read|item\s+get|run|inject)|\bprintenv\b|\benv\b\s*(?:[|;]|$)|
     \b(?:set|export)\s*\||gh\s+auth\s+(?:token|status)|/(?:\.ssh|\.aws|\.gnupg)/|(?:auth|credentials)\.json|
@@ -436,7 +437,7 @@ for action in ("show", "verify", "page"):
         sub.add_argument("--limit", type=int, choices=range(1, 9), default=3)
 args = cli.parse_args(sys.argv[4:])
 if args.action == "sync" and args.if_enabled and not (Path.home() / ".config/devbox/archive-enabled").exists():
-    sys.exit(0)
+    raise SystemExit("Archive sync skipped: archive-enabled marker missing")
 os.environ["GIT_TERMINAL_PROMPT"] = "0"
 try:
     ref = "op://Routine/devbox thread archive/"
