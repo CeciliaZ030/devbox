@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,7 +38,13 @@ def checkpoint():
             env = (userdata / "environment-id").read_text().strip()
             if not env:
                 raise ValueError()
-            result = subprocess.run(["devbox", "archive", "sync"], capture_output=True,
+            # Upgrade the sanitizer independently of immutable legacy images.
+            reader = Path(__file__).with_name("archive-reader.py")
+            command = ["devbox", "archive", "sync"]
+            if reader.exists():
+                command = [sys.executable, "-I", str(reader), shutil.which("devbox") or "devbox",
+                           str(userdata.parent), os.getenv("DEVBOX_CODE_DIR", str(Path.home() / "code")), "sync"]
+            result = subprocess.run(command, capture_output=True,
                                     stdin=subprocess.DEVNULL, timeout=240, check=True)
             ack = json.loads(result.stdout)
             if ack["env"] != env or type(ack["seq"]) is not int or ack["seq"] < 0:
