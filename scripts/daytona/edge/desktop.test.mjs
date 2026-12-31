@@ -23,7 +23,7 @@ const pair = {
   client_label:"Test machine", client_device_type:"desktop",client_os:"macos"
 };
 const form = (obj = pair) => new URLSearchParams(obj);
-const ws = "/ws?wsTicket=test&dpop="+proof+"&clientOs=macos&clientSurface=desktop&clientAppVersion=0.1.13&clientDeviceType=desktop&connectionMethod=direct&clientOwner=owner&clientDevice=dev&orchestrationProtocol=2";
+const ws = "/ws?wsTicket=test&dpop="+proof+"&clientOs=macos&clientSurface=desktop&clientAppVersion=0.1.13&clientDeviceType=desktop&connectionMethod=direct&clientOwner=owner&clientDevice=dev&orchestrationProtocol=2&clientCapabilities=settingsSecretReferences%2ChttpUsageLimitSources";
 const upgrade = {upgrade:"websocket"};
 const invoke = (path,method="GET",headers={},body=undefined) =>
   desktop(new Request(new URL(path,origin),{method,body,headers:{
@@ -46,6 +46,8 @@ for (const path of ["/mcp","/","/api/auth/session/","//another.invalid/oauth/tok
 for (const r of [await invoke(ticket,"POST"), await invoke(session),
   await invoke(session,"GET",{...auth,authorization:"Bearer unbound"}),
   await invoke("/ws","GET",upgrade),await invoke(ws+"&dpop="+proof,"GET",upgrade),
+  await invoke(ws+"&clientCapabilities=extra","GET",upgrade),
+  await invoke(ws.replace("orchestrationProtocol=2","orchestrationProtocol=1"),"GET",upgrade),
   await invoke(ws+"&daytona_token=bad","GET",upgrade),await invoke(ws),
   await invoke("/oauth/token","POST",{},form())]) assert.equal(r.status,401);
 for (const data of [form({...pair,grant_type:"refresh_token"}),form({...pair,client_secret:"no"}),

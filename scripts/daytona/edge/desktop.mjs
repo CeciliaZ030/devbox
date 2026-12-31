@@ -12,7 +12,7 @@ const access = "urn:ietf:params:oauth:token-type:access_token";
 const bootstrap = "urn:t3:params:oauth:token-type:environment-bootstrap";
 const fields = new Set(["grant_type","subject_token","subject_token_type","requested_token_type",
   "scope","client_label","client_device_type","client_os"]);
-const params = new Set(["wsTicket","dpop","orchestrationProtocol","clientSurface","clientAppVersion",
+const params = new Set(["wsTicket","dpop","orchestrationProtocol","clientCapabilities","clientSurface","clientAppVersion",
   "clientDeviceType","clientOs","clientOwner","clientDevice","connectionMethod"]);
 const proof = value => !!value && value.length <= 4096 && /^[\w-]+\.[\w-]+\.[\w-]+$/.test(value);
 const deny = status => new Response(null, {status, headers:{"Cache-Control":"no-store"}});
