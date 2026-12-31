@@ -33,8 +33,9 @@ test("new waits on ID, sets stack-off only once, and distinguishes T3 reachabili
   expect(await run("new", "demo", "--request-id", "job1", "--repo", "aomi", "--ref", "main")).toContain("not verified");
   expect(calls[2]).toContain("GET /abc?wait_exact=running");
   expect(calls[3]).toContain('if [ ! -f "$d/initialized" ]');
-  expect(calls.at(-2)).toBe("/usr/local/bin/checkout aomi main");
-  expect(calls.at(-1)).toContain("exec /usr/local/bin/ready");
+  expect(calls.at(-3)).toBe("/usr/local/bin/checkout aomi main");
+  expect(calls.at(-2)).toContain("exec /usr/local/bin/ready");
+  expect(calls.at(-1)).toContain('archive-agent" install');
   await expect(scenario([listed]).run("new", "demo", "--request-id", "job2")).rejects.toThrow("in use");
 });
 
@@ -61,7 +62,9 @@ test("active checks and handoff must succeed before destructive operations", asy
 test("done checks again after handoff and waits for deletion", async () => {
   const { run, calls } = scenario([listed, box, { ...box, status: "deleting" }, { ...box, status: "deleted" }]);
   expect(await run("done", "abc", "--yes")).toBe("abc\tdeleted");
-  expect(calls.slice(2, 6)).toEqual(["devbox check-active", "devbox handoff", "devbox check-active", "DELETE /abc"]);
+  expect(calls.slice(2, 5)).toEqual(["devbox check-active", "devbox handoff", "devbox check-active"]);
+  expect(calls[5]).toContain('archive-agent" checkpoint');
+  expect(calls[6]).toBe("DELETE /abc");
   expect(calls.at(-1)).toContain("wait_exact=deleted");
 });
 
@@ -70,11 +73,13 @@ test("stop and cold start respect stack-off", async () => {
   const stop = scenario([listed, box, { ...box, status: "stopping" }, stopped]);
   await stop.run("stop", "abc");
   expect(stop.calls[3]).toContain('stack-off" ] || aomi-dev down vm');
+  expect(stop.calls[4]).toContain('archive-agent" checkpoint');
   expect(stop.calls.at(-1)).toContain("wait_exact=stopped");
   const resume = scenario([listed, stopped, stopped, { ...box, status: "queued" }, box], "", "/bin/true");
   await resume.run("resume", "abc");
   expect(resume.calls).toContain("POST /abc/start");
-  expect(resume.calls.at(-2)).toContain("restore stopped");
+  expect(resume.calls.at(-1)).toContain('archive-agent" install');
+  expect(resume.calls.at(-3)).toContain("restore stopped");
 });
 
 test("missing and relative enrollment programs fail before provisioning a private checkout", async () => {
@@ -86,19 +91,19 @@ test("missing and relative enrollment programs fail before provisioning a privat
   }
   const bare = scenario([listed, box, box]);
   await expect(bare.run("new", "demo", "--request-id", "job1")).resolves.toContain("not verified");
-  expect(bare.calls.join(" ")).not.toContain("checkout");
+  expect(bare.calls.join(" ")).not.toContain("/usr/local/bin/checkout");
 });
 
 test("enrollment failure prevents checkout, completed retries skip delivery and uncertain retries stop", async () => {
   const args = ["demo", "--request-id", "job1", "--repo", "aomi", "--ref", "main"];
   const failed = scenario([listed, box, box], "", "/bin/false");
   await expect(failed.run("new", ...args)).rejects.toThrow("Enrollment failed");
-  expect(failed.calls.join(" ")).not.toContain("checkout");
+  expect(failed.calls.join(" ")).not.toContain("/usr/local/bin/checkout");
   const pending = scenario([listed, box, box], "", "/bin/true", "pending");
   await expect(pending.run("new", ...args)).rejects.toThrow("incomplete enrollment");
   const retry = scenario([listed, box, box], "", "/bin/false", "enrolled");
   expect(await retry.run("new", ...args)).toContain("enrollment completed");
-  expect(retry.calls.at(-2)).toContain("checkout");
+  expect(retry.calls.at(-3)).toContain("checkout");
 });
 
 test("failed sync and stack retry while running, bare resume skips private sync", async () => {
@@ -128,5 +133,27 @@ test("failed sync and stack retry while running, bare resume skips private sync"
     expect(readFileSync(join(home, "log"), "utf8")).toBe("sync\nsync\nstack\nstack\n");
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("only a fresh enrolled machine defaults to all message text", async () => {
+  const fresh = scenario([{ sandboxes: [] }, box, box], "", "/bin/true");
+  await fresh.run("new", "demo", "--request-id", "job1");
+  expect(fresh.calls[3]).toContain("echo all");
+  const existing = scenario([listed, box, box], "", "/bin/true", "enrolled");
+  await existing.run("new", "demo", "--request-id", "job1");
+  expect(existing.calls[3]).not.toContain("echo all");
+});
+
+test("failed final checkpoint prevents stop and delete", async () => {
+  for (const verb of ["done", "stop"] as const) {
+    const args = verb === "done" ? ["--yes"] : [];
+    const api = new DaytonaLifecycle("test", async (_, init) => {
+      if (init.method !== "GET") throw new Error("destructive request");
+      return Response.json({ ...box, ...listed });
+    });
+    await expect(executeCloud(api, async (_, ...cmd) => {
+      if (cmd.join(" ").includes('archive-agent" checkpoint')) throw new Error("checkpoint failed");
+    }, verb, ["abc", ...args], {})).rejects.toThrow("checkpoint failed");
   }
 });
