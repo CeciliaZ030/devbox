@@ -15,6 +15,7 @@ import time
 REPO = Path(__file__).resolve().parents[1]
 TAILSCALE_UP = REPO / "scripts/daytona/tailscale-up"
 DESKTOP_OFFER = REPO / "scripts/daytona/gateway/desktop-offer"
+GATEWAY_SERVE = REPO / "scripts/daytona/gateway/serve"
 ENTRYPOINT = REPO / "scripts/daytona/entrypoint"
 
 
@@ -303,11 +304,80 @@ with open({str(ts_record)!r}, "w") as fh:
         }, f"unexpected tailscale-up invocation: {data}"
 
 
+def test_gateway_serve_sets_t3_label_from_ts_hostname() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        gw_dir = root / "gateway"
+        gw_dir.mkdir()
+        mock_bin = root / "bin"
+        mock_bin.mkdir()
+        state = root / "state"
+        state.mkdir(mode=0o700)
+        (state / "ts-hostname").write_text("daytona-gateway\n")
+        serve_copy = gw_dir / "serve"
+        serve_copy.write_text(GATEWAY_SERVE.read_text())
+        serve_copy.chmod(0o755)
+
+        t3_record = root / "t3-env.json"
+        make_executable(
+            mock_bin / "t3",
+            f"""#!/usr/bin/env python3
+import json, os, signal, sys, time
+with open({str(t3_record)!r}, "w") as fh:
+    json.dump({{
+        "argv": sys.argv[1:],
+        "T3CODE_ENVIRONMENT_LABEL": os.environ.get("T3CODE_ENVIRONMENT_LABEL"),
+    }}, fh)
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGTERM, stop)
+while running:
+    time.sleep(0.05)
+""",
+        )
+        make_executable(
+            root / "tailscale-up",
+            """#!/usr/bin/env python3
+import signal, time
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGTERM, stop)
+while running:
+    time.sleep(0.05)
+""",
+        )
+
+        env = {
+            "HOME": str(root),
+            "PATH": os.environ["PATH"],
+            "DEVBOX_GATEWAY_STATE": str(state),
+            "GATEWAY_PORT": "16391",
+            "EDGE_PORT": "16392",
+        }
+        proc = subprocess.Popen([str(serve_copy)], env=env)
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and not t3_record.exists():
+                time.sleep(0.05)
+            assert t3_record.exists(), "gateway/serve did not launch t3"
+            data = json.loads(t3_record.read_text())
+            assert data["T3CODE_ENVIRONMENT_LABEL"] == "daytona-gateway", f"unexpected t3 env: {data}"
+            assert data["argv"][:2] == ["serve", "--host"], f"unexpected t3 argv: {data}"
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=5)
+
+
 def main() -> int:
     test_tailscale_up_validation()
     test_tailscale_up_lifecycle()
     test_desktop_offer_contract_and_rate_limit()
     test_entrypoint_starts_tailscale()
+    test_gateway_serve_sets_t3_label_from_ts_hostname()
     print("Daytona Tailscale & desktop-offer offline tests passed")
     return 0
 

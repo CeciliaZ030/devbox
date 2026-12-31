@@ -237,8 +237,10 @@ try:
         if server is None or server.poll() is not None:
             stop(server)
             retry.clear()
+            t3_extra = {"T3CODE_ENVIRONMENT_LABEL": ts_hostname} if ts_hostname else {}
             server = launch("t3", "serve", "--host", "127.0.0.1",
-                            "--port", str(port), "--base-dir", str(base), "--no-browser")
+                            "--port", str(port), "--base-dir", str(base), "--no-browser",
+                            **t3_extra)
             time.sleep(3)
             continue
         if edge_host and (proxy is None or proxy.poll() is not None):
