@@ -159,9 +159,8 @@ async function drill() {
   t.prepare("UPDATE orchestration_v2_projection_turn_items SET turn_item_id=? WHERE ordinal=241").run(longId);
 
   const hash = () => createHash("sha256").update(fs.readFileSync(file)).digest("hex"), before = hash();
-  // Absent opt-in marker: --if-enabled exits 0 silently with zero Routine/op reads.
-  const skipped = await exec("./dist/devbox", ["archive", "sync", "--if-enabled"], { env });
-  assert.equal(skipped.stdout, "");
+  // Missing markers fail visibly before any Routine lookup.
+  await assert.rejects(exec("./dist/devbox", ["archive", "sync", "--if-enabled"], { env }), /marker missing/);
   assert.equal(fs.existsSync(temp + "/op.calls"), false);
   fs.writeFileSync(temp + "/.config/devbox/archive-enabled", "");
   const t0 = Date.now(), first = await cli("sync", "--if-enabled");
