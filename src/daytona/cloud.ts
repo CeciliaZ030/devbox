@@ -29,8 +29,12 @@ const initialize = 'd="$HOME/.config/devbox"; mkdir -p "$d"; ' +
 // running precedes the T3 listener. Retry only the read-only probe, never setup.
 const probe = 'for i in 1 2 3 4 5 6 7 8 9 10; do /usr/local/bin/ready 2>/dev/null && exit 0; sleep 2; done; exec /usr/local/bin/ready';
 // Bootstrap older images too. Never deliver credentials through sandbox exec.
-const installArchive = `d="$HOME/.config/devbox"
-if [ -f "$d/enrollment/complete" ] || [ -f "$d/op.env" ]; then
+const archiveScope = `d="$HOME/.config/devbox"
+if [ ! -e "$d/archive-scope" ]; then
+  echo "Archive not enrolled: select archive-agent install --only-thread THREAD or --all" >&2
+  exit 0
+fi`;
+const installArchive = `${archiveScope}
   mkdir -p "$HOME/.local/bin"
   tmp=$(mktemp "$HOME/.local/bin/archive-agent.XXXXXX")
   cat > "$tmp" <<'ARCHIVE_READER'
@@ -43,12 +47,9 @@ ${archiveAgent}
 ARCHIVE_AGENT
   chmod 700 "$tmp"
   mv "$tmp" "$HOME/.local/bin/archive-agent"
-  exec "$HOME/.local/bin/archive-agent" install
-fi`;
-const finalArchive = `d="$HOME/.config/devbox"
-if [ -f "$d/enrollment/complete" ] || [ -f "$d/op.env" ] || [ -f "$d/archive-enabled" ]; then
-  exec "$HOME/.local/bin/archive-agent" checkpoint
-fi`;
+  exec "$HOME/.local/bin/archive-agent" install`;
+const finalArchive = `${archiveScope}
+exec "$HOME/.local/bin/archive-agent" checkpoint`;
 const stackOff = '[ -f "$HOME/.config/devbox/stack-off" ]';
 
 // Record both steps before running either. A failed step remains pending even
@@ -146,8 +147,8 @@ export async function executeCloud(api: DaytonaLifecycle, exec: Exec, verb: Verb
   if (box.status !== "running") die("Resume this workspace before checking active work");
   await exec(id, "devbox", "check-active");
   if (verb === "stop") {
-    await exec(id, "sh", "-ec", stackOff + " || aomi-dev down vm");
     await exec(id, "sh", "-ec", finalArchive);
+    await exec(id, "sh", "-ec", stackOff + " || aomi-dev down vm");
     await api.stop(id);
     await api.wait(id, "stopped");
     return id + "\tstopped";
