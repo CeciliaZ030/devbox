@@ -52,7 +52,7 @@ verify(Data(f.body.utf8), f.status, f.allow)
 let url = pairingLink(Data(f.offer.utf8))
 guard URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first?.value ==
     gateway + "/pair#token=TEST_ONLY_123" else { stop("Encoding mismatch.") }
-#elif os(macOS)
+#elseif os(macOS)
 final class NoRedirect: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,
