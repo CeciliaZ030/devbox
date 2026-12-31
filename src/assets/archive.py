@@ -283,6 +283,11 @@ def sync(args):
     with open(lock_path, "a+") as lk:
         fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
         env, box = (userdata / "environment-id").read_text().strip(), socket.gethostname()
+        if args.only_thread is not None:
+            if not args.only_thread or (args.pin and args.pin[0] != args.only_thread):
+                raise SystemExit("Expected a single matching thread")
+            env += ":thread:" + hashlib.sha256(args.only_thread.encode()).hexdigest()
+            box += "-scoped"
         state = request("state", env=env)
         since = state["seq"] if state else 0
         db = sqlite3.connect((userdata / "statev2.sqlite").as_uri() + "?mode=ro", uri=True)
@@ -297,7 +302,7 @@ def sync(args):
         if since > through:
             raise SystemExit("Local history behind archive. Check source identity.")
         pruned = since < marks.get("event-log-pruned-through", 0)
-        full = not state or pruned or args.reconcile
+        full = bool(args.only_thread) or not state or pruned or args.reconcile
         if through == since and not args.pin and not full:
             db.close()
             return dict(env=env, previous=since, seq=through, threads=0, chunks=0, mode="incremental")
@@ -306,7 +311,10 @@ def sync(args):
         if args.pin:
             changed.add(args.pin[0])
         threads = db.execute("""SELECT t.thread_id,t.title,t.updated_at,t.project_id,t.payload_json,p.title project,p.workspace_root
-            FROM orchestration_v2_projection_threads t LEFT JOIN projection_projects p USING(project_id) WHERE t.deleted_at IS NULL""").fetchall()
+            FROM orchestration_v2_projection_threads t LEFT JOIN projection_projects p USING(project_id) WHERE t.deleted_at IS NULL
+            AND (? IS NULL OR t.thread_id=?)""", (args.only_thread, args.only_thread)).fetchall()
+        if args.only_thread and len(threads) != 1:
+            raise SystemExit("Unknown local thread")
         if args.pin and not any(t["thread_id"] == args.pin[0] for t in threads):
             raise SystemExit("Unknown local thread")
         spool, pr_candidates, count, sent = tempfile.TemporaryFile(mode="w+"), {}, 0, 0
@@ -420,6 +428,7 @@ userdata, code = Path(home) / "userdata", Path(root).resolve()
 cli = argparse.ArgumentParser(prog="devbox archive")
 commands = cli.add_subparsers(dest="action", required=True)
 capture = commands.add_parser("sync", help="copy sanitized changes from this box")
+capture.add_argument("--only-thread", metavar="THREAD", help="use a separate source cursor for this thread only")
 capture.add_argument("--reconcile", action="store_true")
 capture.add_argument("--if-enabled", action="store_true")
 capture.add_argument("--pin", nargs=2, metavar=("THREAD", "REPO"))
