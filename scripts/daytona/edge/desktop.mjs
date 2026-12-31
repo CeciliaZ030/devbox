@@ -45,7 +45,8 @@ async function grant(request) {
 
 // T3 Desktop 0.1.13 runs in Electron at t3code://app. No browser cookies.
 const desktopOrigin = "t3code://app";
-const corsHeaders = ["authorization","content-type","dpop"];
+// Effect's HTTP client sends both trace headers even on discovery. Keep them at the edge.
+const corsHeaders = ["authorization","content-type","dpop","b3","traceparent"];
 export async function desktop(request,env,previewToken) {
   const origin = request.headers.get("Origin");
   const url = new URL(request.url);

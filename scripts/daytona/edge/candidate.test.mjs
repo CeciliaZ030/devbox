@@ -38,10 +38,14 @@ const preflight=(path,method,origin=desktopOrigin,fields="authorization, dpop, c
 const originBase=origin;
 for(const [path,method] of [["/.well-known/t3/environment","GET"],["/oauth/token","POST"],
   ["/api/auth/session","GET"],["/api/auth/websocket-ticket/rpc","POST"]]) {
-  const r=await preflight(path,method);
+  const fields=path==="/.well-known/t3/environment" ? "b3,traceparent" : "authorization, B3, content-type, dpop, Traceparent";
+  const r=await preflight(path,method,desktopOrigin,fields);
   assert.equal(r.status,204);
   assert.equal(r.headers.get("access-control-allow-origin"),desktopOrigin);
   assert.equal(r.headers.get("access-control-allow-methods"),method);
+  const allowed=r.headers.get("access-control-allow-headers").split(/,\s*/);
+  for(const field of fields.toLowerCase().split(/,\s*/)) assert.ok(allowed.includes(field));
+  assert.equal((await preflight(path,method,desktopOrigin,fields+", x-unknown")).status,403);
   assert.equal((await preflight(path,method,"https://other.invalid")).status,403);
   assert.equal((await preflight(path,method,desktopOrigin,"cookie")).status,403);
 }
