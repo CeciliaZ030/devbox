@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Daytona workspace archive scheduler. No systemd or controller key needed."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+os.umask(0o077)
+config = Path.home() / ".config/devbox"
+config.mkdir(parents=True, exist_ok=True)
+status = config / "archive-status.json"
+enabled = config / "archive-enabled"
+userdata = Path(os.getenv("T3CODE_HOME", Path.home() / ".t3")) / "userdata"
+interval = 300
+
+
+def read():
+    return json.loads(status.read_text()) if status.exists() else {}
+
+
+def write(record):
+    with tempfile.NamedTemporaryFile("w", dir=config, delete=False) as tmp:
+        json.dump(record, tmp)
+    os.replace(tmp.name, status)
+
+
+def checkpoint():
+    with (config / "archive-checkpoint.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        record = {"attempt": int(time.time()), "state": "syncing", "lastAck": read().get("lastAck")}
+        write(record)
+        try:
+            env = (userdata / "environment-id").read_text().strip()
+            if not env:
+                raise ValueError()
+            result = subprocess.run(["devbox", "archive", "sync"], capture_output=True,
+                                    stdin=subprocess.DEVNULL, timeout=240, check=True)
+            ack = json.loads(result.stdout)
+            if ack["env"] != env or type(ack["seq"]) is not int or ack["seq"] < 0:
+                raise ValueError()
+            record.update(state="ok", lastAck={"env": env, "seq": ack["seq"], "at": int(time.time())})
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+            record.update(state="failed", error=type(exc).__name__)
+            if isinstance(exc, subprocess.CalledProcessError):
+                record["exit"] = exc.returncode
+        write(record)
+        print(json.dumps(record), flush=True)
+        return record["state"] == "ok"
+
+
+def scheduler_lock():
+    lock = (config / "archive-agent.lock").open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        return None
+    return lock
+
+
+def start():
+    enabled.touch()
+    lock = scheduler_lock()
+    if lock:
+        subprocess.Popen([sys.executable, "-I", __file__, "loop", str(lock.fileno())],
+                         pass_fds=(lock.fileno(),), start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        lock.close()
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    if args == ["start"]:
+        start()
+    elif args == ["install"]:
+        start()
+        sys.exit(0 if checkpoint() else 1)
+    elif args == ["checkpoint"]:
+        sys.exit(0 if checkpoint() else 1)
+    elif args == ["status"]:
+        record = read()
+        record["running"] = scheduler_lock() is None
+        ack = record.get("lastAck")
+        healthy = (record["running"] and enabled.exists() and record.get("state") == "ok"
+                   and ack and 0 <= time.time() - ack["at"] < 2 * interval
+                   and ack["env"] == (userdata / "environment-id").read_text().strip())
+        print(json.dumps(dict(record, healthy=bool(healthy))))
+        sys.exit(0 if healthy else 1)
+    elif len(args) == 2 and args[0] == "loop":
+        os.fstat(int(args[1]))  # inherited singleton lock survives exec
+        while enabled.exists():
+            time.sleep(15)
+            if not enabled.exists():
+                break
+            previous = read()
+            delay = 60 if previous.get("state") == "failed" else interval
+            if time.time() - previous.get("attempt", 0) >= delay:
+                checkpoint()
+    else:
+        sys.exit("usage: archive-agent install|start|checkpoint|status")
+
