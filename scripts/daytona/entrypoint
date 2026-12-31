@@ -2,7 +2,7 @@
 """Run as the workspace user. Expose 3773 only through a private preview.
 
 Use 'serve' for a bare probe, 'sync-serve' after enrollment, and 'archive'
-as a separate scheduled job on running boxes. No controller key is required.
+for a manual checkpoint. Enrolled workspaces start their own scheduler. No controller key is required.
 """
 import json
 import os
@@ -26,7 +26,7 @@ env.setdefault("CODEX_HOME", str(home / ".codex"))
 base = Path(env.setdefault("T3CODE_HOME", str(home / ".t3")))
 
 if mode == ["archive"]:
-    os.execvp("devbox", ["devbox", "archive", "sync", "--if-enabled"])
+    os.execvp("archive-agent", ["archive-agent", "checkpoint"])
 # The cloud runner enrolls through Toolbox after the platform reaches running.
 # Keep the listener closed until all staged inputs are installed.
 if env.pop("DEVBOX_WAIT_ENROLLMENT", None) == "1":
@@ -34,6 +34,11 @@ if env.pop("DEVBOX_WAIT_ENROLLMENT", None) == "1":
         time.sleep(0.5)
 if mode == ["sync-serve"]:
     subprocess.run(["devbox", "sync"], check=True)
+
+# Bare cold-start probes have neither credentials nor a workspace agent.
+config = home / ".config/devbox"
+if (config / "archive-scope").is_file():
+    subprocess.run(["archive-agent", "start"], check=True)
 
 # auth.ts writes this one literal assignment. Never source a workspace file.
 agents = home / ".config/devbox/agents.env"

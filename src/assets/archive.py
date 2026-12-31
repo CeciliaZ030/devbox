@@ -332,6 +332,8 @@ def sync(args):
                         prs=[l["url"] for l in links][:20], branch=raw_branch if valid_branch(raw_branch) else "")
             batches, batch, size = [], [], 0
             for row in history(db, tid, since, through, full):
+                if args.text_only and row["type"] not in ("assistant_message", "user_message"):
+                    continue
                 for chunk in chunks(row):
                     csz = len(json.dumps(chunk, ensure_ascii=False))
                     if batch and (size + csz > 400000 or len(batch) == 40):
@@ -497,6 +499,7 @@ userdata, code = Path(home) / "userdata", Path(root).resolve()
 cli = argparse.ArgumentParser(prog="devbox archive")
 commands = cli.add_subparsers(dest="action", required=True)
 capture = commands.add_parser("sync", help="copy sanitized changes from this box")
+capture.add_argument("--text-only", action="store_true", help="omit tool records")
 capture.add_argument("--only-thread", metavar="THREAD", help="use a separate source cursor for this thread only")
 capture.add_argument("--reconcile", action="store_true")
 capture.add_argument("--if-enabled", action="store_true")

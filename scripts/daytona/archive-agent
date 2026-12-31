@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Daytona workspace archive scheduler. No systemd or controller key needed."""
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,27 @@ config.mkdir(parents=True, exist_ok=True)
 status = config / "archive-status.json"
 enabled = config / "archive-enabled"
 userdata = Path(os.getenv("T3CODE_HOME", Path.home() / ".t3")) / "userdata"
+scope = config / "archive-scope"
 interval = 300
+
+
+def selection():
+    if not scope.is_file():
+        sys.exit("Archive scope required: install --all or install --only-thread THREAD")
+    choice = scope.read_text().strip()
+    if choice == "all":
+        return []
+    if choice.startswith("thread:") and choice[7:]:
+        return ["--only-thread", choice[7:]]
+    sys.exit("Invalid archive scope")
+
+
+def source():
+    env = (userdata / "environment-id").read_text().strip()
+    if not env:
+        raise ValueError()
+    args = selection()
+    return env + ":thread:" + hashlib.sha256(args[1].encode()).hexdigest() if args else env
 
 
 def read():
@@ -35,15 +56,14 @@ def checkpoint():
         record = {"attempt": int(time.time()), "state": "syncing", "lastAck": read().get("lastAck")}
         write(record)
         try:
-            env = (userdata / "environment-id").read_text().strip()
-            if not env:
-                raise ValueError()
+            env = source()
             # Upgrade the sanitizer independently of immutable legacy images.
             reader = Path(__file__).with_name("archive-reader.py")
             command = ["devbox", "archive", "sync"]
             if reader.exists():
                 command = [sys.executable, "-I", str(reader), shutil.which("devbox") or "devbox",
                            str(userdata.parent), os.getenv("DEVBOX_CODE_DIR", str(Path.home() / "code")), "sync"]
+            command.extend(["--text-only", *selection()])
             result = subprocess.run(command, capture_output=True,
                                     stdin=subprocess.DEVNULL, timeout=240, check=True)
             ack = json.loads(result.stdout)
@@ -54,6 +74,12 @@ def checkpoint():
             record.update(state="failed", error=type(exc).__name__)
             if isinstance(exc, subprocess.CalledProcessError):
                 record["exit"] = exc.returncode
+                if b"Missing Routine" in exc.stderr:
+                    record["error"] = "Routine archive access unavailable"
+                elif b"Unsupported T3 projection" in exc.stderr:
+                    record["error"] = "Unsupported T3 projection"
+                elif b"unrecognized arguments" in exc.stderr:
+                    record["error"] = "Upgrade archive reader"
         write(record)
         print(json.dumps(record), flush=True)
         return record["state"] == "ok"
@@ -70,6 +96,7 @@ def scheduler_lock():
 
 
 def start():
+    selection()
     enabled.touch()
     lock = scheduler_lock()
     if lock:
@@ -83,18 +110,38 @@ if __name__ == "__main__":
     args = sys.argv[1:]
     if args == ["start"]:
         start()
-    elif args == ["install"]:
+    elif args[:1] == ["install"]:
+        if args[1:] == ["--all"]:
+            choice = "all"
+        elif len(args) == 3 and args[1] == "--only-thread" and args[2].strip():
+            choice = "thread:" + args[2]
+        elif len(args) == 1:
+            selection()
+            choice = scope.read_text().strip()
+        else:
+            sys.exit("Expected --all or --only-thread THREAD")
+        if scope.exists() and scope.read_text().strip() != choice:
+            sys.exit("Archive scope differs. Review before changing it.")
+        if not scope.exists():
+            with scope.open("x") as f:
+                f.write(choice)
+
         start()
         sys.exit(0 if checkpoint() else 1)
     elif args == ["checkpoint"]:
+        selection()
         sys.exit(0 if checkpoint() else 1)
     elif args == ["status"]:
         record = read()
         record["running"] = scheduler_lock() is None
+        if not scope.exists():
+            record["error"] = "Archive scope required"
+        elif not Path(os.getenv("DEVBOX_OP_TOKEN_FILE", config / "op.env")).is_file():
+            record["error"] = "Routine enrollment missing"
         ack = record.get("lastAck")
-        healthy = (record["running"] and enabled.exists() and record.get("state") == "ok"
+        healthy = ("error" not in record and record["running"] and enabled.exists() and record.get("state") == "ok"
                    and ack and 0 <= time.time() - ack["at"] < 2 * interval
-                   and ack["env"] == (userdata / "environment-id").read_text().strip())
+                   and scope.exists() and (userdata / "environment-id").exists() and ack["env"] == source())
         print(json.dumps(dict(record, healthy=bool(healthy))))
         sys.exit(0 if healthy else 1)
     elif len(args) == 2 and args[0] == "loop":
@@ -108,5 +155,5 @@ if __name__ == "__main__":
             if time.time() - previous.get("attempt", 0) >= delay:
                 checkpoint()
     else:
-        sys.exit("usage: archive-agent install|start|checkpoint|status")
+        sys.exit("usage: archive-agent install [--all|--only-thread THREAD]|start|checkpoint|status")
 
