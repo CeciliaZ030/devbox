@@ -72,8 +72,8 @@ test("stop and cold start respect stack-off", async () => {
   const stopped = { ...box, status: "stopped" };
   const stop = scenario([listed, box, { ...box, status: "stopping" }, stopped]);
   await stop.run("stop", "abc");
-  expect(stop.calls[3]).toContain('stack-off" ] || aomi-dev down vm');
-  expect(stop.calls[4]).toContain('archive-agent" checkpoint');
+  expect(stop.calls[4]).toContain('stack-off" ] || aomi-dev down vm');
+  expect(stop.calls[3]).toContain('archive-agent" checkpoint');
   expect(stop.calls.at(-1)).toContain("wait_exact=stopped");
   const resume = scenario([listed, stopped, stopped, { ...box, status: "queued" }, box], "", "/bin/true");
   await resume.run("resume", "abc");
@@ -153,7 +153,36 @@ test("failed final checkpoint prevents stop and delete", async () => {
       return Response.json({ ...box, ...listed });
     });
     await expect(executeCloud(api, async (_, ...cmd) => {
+      if (cmd.join(" ").includes("aomi-dev down")) throw new Error("premature shutdown");
       if (cmd.join(" ").includes('archive-agent" checkpoint')) throw new Error("checkpoint failed");
     }, verb, ["abc", ...args], {})).rejects.toThrow("checkpoint failed");
+  }
+});
+
+test("legacy Routine access never implies archive scope on resume, stop or done", async () => {
+  const home = mkdtempSync(join(tmpdir(), "daytona-legacy-"));
+  try {
+    const d = join(home, ".config/devbox");
+    mkdirSync(join(d, "enrollment"), { recursive: true });
+    for (const f of ["op.env", "enrollment/complete", "archive-enabled"]) writeFileSync(join(d, f), "");
+    for (const verb of ["resume", "stop", "done"] as const) {
+      const end = { ...box, status: verb === "done" ? "deleted" : "stopped" };
+      const { run, calls } = scenario([listed, box, end, end]);
+      await run(verb, "abc", ...(verb === "done" ? ["--yes"] : []));
+      const shell = calls.find(c => c.includes("Archive not enrolled"))!;
+      const invoke = () => Bun.spawnSync(["sh", "-ec", shell.slice("sh -ec ".length)], {
+        env: { HOME: home, PATH: "/usr/bin:/bin" },
+      });
+      const skipped = invoke();
+      expect(skipped.success).toBe(true);
+      expect(skipped.stderr.toString()).toContain("Archive not enrolled");
+      if (verb !== "resume") {
+        writeFileSync(join(d, "archive-scope"), "all");
+        expect(invoke().success).toBe(false); // registered, missing agent
+        rmSync(join(d, "archive-scope"));
+      }
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });
