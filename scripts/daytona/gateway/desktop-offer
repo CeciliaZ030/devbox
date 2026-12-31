@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -168,6 +169,50 @@ def load_targets(state: Path) -> list[tuple[str, str | None]]:
     return targets
 
 
+def resolve_t3_bin() -> str:
+    found = shutil.which("t3")
+    if found:
+        return found
+    local = Path.home() / ".local/bin/t3"
+    if local.is_file():
+        return str(local)
+    return "t3"
+
+
+def resolve_worker_hostname(
+    fallback: str,
+    sandbox: str,
+    state: Path,
+    daytona_bin: str,
+    timeout: int = 15,
+) -> str:
+    env = dict(os.environ, DEVBOX_GATEWAY_STATE=str(state))
+    try:
+        res = subprocess.run(
+            [
+                daytona_bin,
+                "sandbox",
+                "exec",
+                sandbox,
+                "--",
+                "cat",
+                "/home/user/.config/devbox/ts-hostname",
+            ],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return fallback
+    if res.returncode != 0:
+        return fallback
+    return sanitize_hostname(res.stdout) or fallback
+
+
 def run_t3(
     args: list[str],
     sandbox: str | None,
@@ -176,7 +221,7 @@ def run_t3(
     timeout: int = 30,
 ) -> str | None:
     if sandbox is None:
-        cmd = ["t3", *args]
+        cmd = [resolve_t3_bin(), *args]
         env = dict(os.environ, T3CODE_HOME=str(state / "t3"))
     else:
         cmd = [daytona_bin, "sandbox", "exec", sandbox, "--", "t3", *args]
@@ -227,6 +272,8 @@ def main() -> int:
     dirty = False
 
     for name, sandbox in load_targets(state):
+        if sandbox is not None:
+            name = resolve_worker_hostname(name, sandbox, state, daytona_bin)
         key = f"{name} {client_ip}"
         if now_ms - offered.get(key, 0) < OFFER_EVERY_MS:
             continue
