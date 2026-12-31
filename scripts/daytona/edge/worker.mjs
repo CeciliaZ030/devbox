@@ -13,7 +13,7 @@ const methods = new Map([
 ]);
 
 let lease;
-async function mint(env, port) {
+export async function mint(env, port) {
   const response = await fetch("https://api.daytona.com/sandboxes/" + env.SANDBOX_ID + "/access-token", {
     method: "POST", redirect: "error", headers: {
       "Content-Type": "application/json", Authorization: "Bearer " + env.DAYTONA_API_KEY,

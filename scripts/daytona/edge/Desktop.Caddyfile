@@ -1,0 +1,60 @@
+{
+    admin off
+    auto_https off
+    persist_config off
+    log {
+        output discard
+    }
+}
+:18082 {
+    @discover {
+        method GET
+        path /.well-known/t3/environment
+    }
+    @exchange {
+        method POST
+        path /oauth/token
+        header DPoP *
+    }
+    @session {
+        method GET
+        path /api/auth/session
+        header DPoP *
+        header X-T3-Edge-Authorization "DPoP *"
+    }
+    @ticket {
+        method POST
+        path /api/auth/websocket-ticket/rpc
+        header DPoP *
+        header X-T3-Edge-Authorization "DPoP *"
+    }
+    @ws {
+        method GET
+        path /ws
+        header Upgrade websocket
+        query wsTicket=*
+        query dpop=*
+    }
+    route {
+        request_header -Authorization
+        request_header @session Authorization "{http.request.header.X-T3-Edge-Authorization}"
+        request_header @ticket Authorization "{http.request.header.X-T3-Edge-Authorization}"
+        vars @discover allowed yes
+        vars @exchange allowed yes
+        vars @session allowed yes
+        vars @ticket allowed yes
+        vars @ws allowed yes
+        @allowed vars allowed yes
+        reverse_proxy @allowed 127.0.0.1:29142 {
+            header_up Host {$EDGE_HOST}
+            header_up X-Forwarded-Host {$EDGE_HOST}
+            header_up X-Forwarded-Proto https
+            header_up -Forwarded
+            header_up -Cookie
+            header_up -X-Daytona-Preview-Token
+            header_up -X-T3-Edge-Authorization
+            header_down -Set-Cookie
+        }
+        respond 404
+    }
+}
