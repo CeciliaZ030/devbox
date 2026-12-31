@@ -1,0 +1,15 @@
+[Unit]
+Description=Checkpoint one approved Daytona conversation
+
+[Service]
+Type=oneshot
+User=devbox-daytona
+EnvironmentFile=/etc/devbox-archive-relay.conf
+ExecStart=/usr/bin/python3 -I /opt/devbox-archive-relay/archive-relay ${SOURCE} ${ENVIRONMENT} ${THREAD} ${CONSUMER} ${TARGET}
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+LimitCORE=0
+UMask=0077
+TimeoutStartSec=220
