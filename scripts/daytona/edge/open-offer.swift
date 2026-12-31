@@ -93,10 +93,14 @@ let options = NSWorkspace.OpenConfiguration()
 options.activates = false
 options.addsToRecentItems = false
 options.createsNewApplicationInstance = false
-do {
-    _ = try await NSWorkspace.shared.open([link], withApplicationAt: app, configuration: options)
-    print("Pairing offer sent to T3 Code (Beta).")
-} catch { stop("Could not deliver the pairing offer.") }
+// The completion-handler overload can otherwise return before Launch Services delivers the URL.
+let delivered: Bool = await withCheckedContinuation { continuation in
+    NSWorkspace.shared.open([link], withApplicationAt: app, configuration: options) { running, error in
+        continuation.resume(returning: error == nil && running?.bundleURL?.path == app.path)
+    }
+}
+guard delivered else { stop("Could not deliver the pairing offer.") }
+print("Launch Services confirmed delivery to T3 Code (Beta).")
 #else
 stop("Requires macOS.")
 #endif
