@@ -1,5 +1,5 @@
 # Use a fresh staging directory containing ONLY this file as Dockerfile,
-# entrypoint, ready, checkout, and the bundled dist/devbox as devbox.
+# entrypoint, ready, checkout, archive-agent, and the bundled dist/devbox as devbox.
 FROM oven/bun:1.3.14 AS bun
 FROM node:22-trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -15,7 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd --create-home --shell /bin/bash user
 RUN npm install -g @openai/codex @anthropic-ai/claude-code pnpm@10 && npm cache clean --force
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
-COPY --chmod=0755 entrypoint ready checkout devbox /usr/local/bin/
+COPY --chmod=0755 entrypoint ready checkout archive-agent devbox /usr/local/bin/
 USER user
 ENV HOME=/home/user PATH="/home/user/.local/bin:/home/user/.cargo/bin:/usr/lib/postgresql/17/bin:${PATH}" GH_CONFIG_DIR=/home/user/.config/gh-devbox
 WORKDIR /home/user

@@ -6,6 +6,7 @@ bash tests/daytona-image.sh
 bash tests/daytona-tunnel.sh
 bash tests/daytona-checkout.sh
 bash tests/daytona-entrypoint.sh
+bash tests/daytona-archive.sh
 python3 -I tests/daytona-ready.py
 bash tests/daytona-check-link.sh
 bash tests/daytona-register.sh

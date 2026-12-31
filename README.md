@@ -33,7 +33,7 @@ The default lifetime is 3,600 seconds. Override with `DEVBOX_DAYTONA_TIMEOUT_SEC
 4. Run `devbox doctor` to check the listener and configured integrations. Verify provider access on the target, then launch a small task on the selected project. The minimal probe image does not contain the workspace CLI or provider tools.
 5. Where the product toolchain, shared database, credentials and browser are available, run `devbox stack` from the workspace. It uses product-mono, `aomi-dev`, `devbox prime` and `devbox warm`. The Portal defaults to port 8078. Validate its private route and login callback separately.
 
-Optional [thread history](archive/README.md) runs independently. Schedule `/usr/local/bin/entrypoint archive` separately on opted-in workspaces if needed.
+Enrolled workspaces automatically [archive thread history](archive/README.md). A failed checkpoint fails new/resume and blocks stop/deletion. Run `archive-agent status` inside the workspace to check the scheduler and last acknowledged sequence.
 
 ## Connect T3
 
@@ -60,7 +60,7 @@ The tests use local Git fixtures and simulated platform responses. Image contrac
 ```sh
 context=$(mktemp -d)
 cp scripts/daytona/Dockerfile.workspace "$context/Dockerfile"
-cp scripts/daytona/{entrypoint,ready,checkout} dist/devbox "$context/"
+cp scripts/daytona/{entrypoint,ready,checkout,archive-agent} dist/devbox "$context/"
 docker build -t devbox-workspace:pilot "$context"
 ```
 
