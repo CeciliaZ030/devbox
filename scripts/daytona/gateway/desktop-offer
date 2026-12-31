@@ -1,0 +1,269 @@
+#!/usr/bin/python3 -I
+"""Forced-command SSH handler implementing `devbox desktop` pairing offers.
+
+Matches origin/main's `devbox desktop` JSON contract:
+  [{"name": "<host>", "pairingUrl": "http://<host>.<tsDomain>:3773/pair#token=<code>"}]
+"""
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+HOSTNAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$")
+RENEW_DESKTOP_SEC = 2 * 24 * 3600
+OFFER_EVERY_MS = 10 * 60 * 1000
+T3_PORT = 3773
+LOOPBACK_IPS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
+
+
+def sanitize_hostname(raw: str) -> str | None:
+    cleaned = re.sub(r"[^a-z0-9-]+", "-", raw.strip().lower()).strip("-")
+    if len(cleaned) > 40:
+        cleaned = cleaned[:40].rstrip("-")
+    if not HOSTNAME_RE.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def parse_expires_at(value: object) -> float:
+    if not isinstance(value, str) or not value:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return 0.0
+
+
+def is_paired(sessions_json: str, client_ip: str, now_sec: float | None = None) -> bool:
+    try:
+        sessions = json.loads(sessions_json)
+    except ValueError:
+        return False
+    if not isinstance(sessions, list):
+        return False
+    now = time.time() if now_sec is None else now_sec
+    allowed_ips = set(LOOPBACK_IPS)
+    if client_ip:
+        allowed_ips.add(client_ip)
+    for raw in sessions:
+        if not isinstance(raw, dict):
+            continue
+        client = raw.get("client")
+        if not isinstance(client, dict) or client.get("deviceType") != "desktop":
+            continue
+        ip = client.get("ipAddress")
+        if not isinstance(ip, str):
+            continue
+        expires = parse_expires_at(raw.get("expiresAt"))
+        if expires - now <= RENEW_DESKTOP_SEC:
+            continue
+        if ip in allowed_ips or client_ip in LOOPBACK_IPS:
+            return True
+    return False
+
+
+def extract_pairing_code(raw_json: str) -> str | None:
+    try:
+        data = json.loads(raw_json)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    for key in ("credential", "token"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def read_offered(path: Path) -> dict[str, int]:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    result: dict[str, int] = {}
+    for k, v in data.items():
+        if isinstance(k, str) and isinstance(v, (int, float)):
+            result[k] = int(v)
+    return result
+
+
+def write_offered(path: Path, offered: dict[str, int]) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".desktop-offered.")
+    try:
+        os.chmod(tmp_name, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump(offered, fh)
+            fh.write("\n")
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def load_targets(state: Path) -> list[tuple[str, str | None]]:
+    """Return list of (ts_hostname, sandbox_id_or_None_for_gateway)."""
+    targets: list[tuple[str, str | None]] = []
+    seen: set[str] = set()
+
+    gw_host_file = state / "ts-hostname"
+    gw_raw = (
+        gw_host_file.read_text().strip()
+        if gw_host_file.is_file()
+        else os.environ.get("GATEWAY_TS_HOSTNAME", "").strip()
+    )
+    if gw_raw:
+        gw_host = sanitize_hostname(gw_raw)
+        if gw_host:
+            targets.append((gw_host, None))
+            seen.add(gw_host)
+
+    db_path = state / "assignments.sqlite"
+    if db_path.is_file():
+        try:
+            with sqlite3.connect(db_path) as conn:
+                tables = {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                if "assignments" in tables:
+                    cols = {
+                        row[1]
+                        for row in conn.execute("PRAGMA table_info(assignments)").fetchall()
+                    }
+                    has_ts = "ts_hostname" in cols
+                    select_cols = "manager, sandbox, ts_hostname" if has_ts else "manager, sandbox, NULL"
+                    if "suspended" in tables:
+                        query = (
+                            f"SELECT {select_cols} FROM assignments "
+                            "WHERE manager NOT IN (SELECT manager FROM suspended) "
+                            "ORDER BY manager"
+                        )
+                    else:
+                        query = f"SELECT {select_cols} FROM assignments ORDER BY manager"
+                    for manager, sandbox, ts_host in conn.execute(query).fetchall():
+                        candidate = sanitize_hostname(ts_host or manager or "")
+                        if candidate and sandbox and candidate not in seen:
+                            targets.append((candidate, str(sandbox)))
+                            seen.add(candidate)
+        except sqlite3.Error:
+            pass
+    return targets
+
+
+def run_t3(
+    args: list[str],
+    sandbox: str | None,
+    state: Path,
+    daytona_bin: str,
+    timeout: int = 30,
+) -> str | None:
+    if sandbox is None:
+        cmd = ["t3", *args]
+        env = dict(os.environ, T3CODE_HOME=str(state / "t3"))
+    else:
+        cmd = [daytona_bin, "sandbox", "exec", sandbox, "--", "t3", *args]
+        env = dict(os.environ, DEVBOX_GATEWAY_STATE=str(state))
+    try:
+        res = subprocess.run(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    return res.stdout
+
+
+def main() -> int:
+    os.umask(0o077)
+    original = os.environ.get("SSH_ORIGINAL_COMMAND", "").strip()
+    if original != "desktop":
+        print(f"Unsupported command: {original!r}", file=sys.stderr)
+        return 1
+
+    root = Path(__file__).resolve().parents[1]
+    state = Path(os.environ.get("DEVBOX_GATEWAY_STATE", str(root / "state")))
+    ts_domain = os.environ.get("TS_DOMAIN", "ratfish-drum.ts.net").strip() or "ratfish-drum.ts.net"
+    default_daytona = root / "bin/daytona"
+    daytona_bin = os.environ.get(
+        "DAYTONA_BIN",
+        str(default_daytona) if default_daytona.is_file() else "daytona",
+    )
+
+    ssh_conn = os.environ.get("SSH_CONNECTION", "").strip()
+    client_ip = ssh_conn.split()[0] if ssh_conn else "127.0.0.1"
+
+    offered_path = state / "desktop-offered.json"
+    offered = read_offered(offered_path)
+    now_sec = time.time()
+    now_ms = int(now_sec * 1000)
+
+    offers: list[dict[str, str]] = []
+    dirty = False
+
+    for name, sandbox in load_targets(state):
+        key = f"{name} {client_ip}"
+        if now_ms - offered.get(key, 0) < OFFER_EVERY_MS:
+            continue
+
+        sessions_out = run_t3(["auth", "session", "list", "--json"], sandbox, state, daytona_bin)
+        if sessions_out is None:
+            continue
+        if is_paired(sessions_out, client_ip, now_sec):
+            continue
+
+        pair_out = run_t3(
+            ["auth", "pairing", "create", "--ttl", "5m", "--json"],
+            sandbox,
+            state,
+            daytona_bin,
+        )
+        if pair_out is None:
+            continue
+        code = extract_pairing_code(pair_out)
+        if not code:
+            continue
+
+        offered[key] = now_ms
+        dirty = True
+        offers.append(
+            {
+                "name": name,
+                "pairingUrl": f"http://{name}.{ts_domain}:{T3_PORT}/pair#token={code}",
+            }
+        )
+
+    if dirty:
+        write_offered(offered_path, offered)
+
+    print(json.dumps(offers))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

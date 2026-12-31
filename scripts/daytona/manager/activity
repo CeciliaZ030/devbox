@@ -1,0 +1,70 @@
+#!/usr/bin/python3 -I
+"""One sample for a provisioned manager. Exit 0 to route, 3 to leave asleep."""
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+import subprocess
+import sys
+
+CLI = Path(__file__).resolve().parents[1] / "bin/daytona"
+# Read only activity metadata. A running stack or explicit hold protects interactive work.
+PROBE = """
+import os, sqlite3
+from pathlib import Path
+base = Path(os.environ.get("T3CODE_HOME", Path.home()/".t3"))
+config = Path.home()/".config/devbox"
+import fcntl
+lock = Path.home()/".config/devbox/stack.lock"
+if lock.exists():
+    with lock.open("rb") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("active")
+            raise SystemExit(0)
+with sqlite3.connect((base/"userdata/statev2.sqlite").as_uri()+"?mode=ro", uri=True) as db:
+    busy, last = db.execute('''SELECT count(*) FILTER (WHERE completed_at IS NULL
+        OR status IN ('preparing','queued','starting','running','waiting')),
+        max(unixepoch(completed_at)) FROM orchestration_v2_projection_runs''').fetchone()
+    resumed = config/"resumed-at"
+    last = max(last or 0, int(resumed.stat().st_mtime) if resumed.exists() else 0)
+    print("active" if busy or (config/"keep-awake").exists() or not (config/"stack-off").exists()
+          else last or 0)
+"""
+
+def cli(*args):
+    return subprocess.run([CLI, "sandbox", *args], check=True, timeout=30,
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout.strip()
+
+def age(ts, now):
+    return now - datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+
+def sample(owner, sid, now):
+    box = json.loads(cli("get", sid, "-o", "json"))
+    labels = box.get("labels") or {}
+    if (box["id"] != sid or labels.get("managed_by") != "devbox"
+            or labels.get("manager_id") != owner or labels.get("request_id") != owner
+            or not box["persistent"] or box["status"] != "running"):
+        return 3
+    policy = box["lifecycle_policy"]
+    if policy["on_timeout"] != "pause" or policy["on_idle_timeout"] != "pause":
+        return 3
+    idle = policy["idle_expiry_seconds"]
+    near_expiry = age(policy["timeout_at"], now) >= -1800
+    if not near_expiry and age(box["started_at"], now) < idle:
+        return 0
+    activity = cli("exec", sid, "--", "python3", "-I", "-c", PROBE)
+    if activity != "active" and min(age(box["started_at"], now), now-int(activity)) >= idle:
+        # Recheck at the boundary. Never stop/delete a disk on an idle decision.
+        cli("exec", sid, "--", "devbox", "check-active")
+        cli("pause", sid)
+        return 3
+    if near_expiry:
+        cli("update", sid, "--lifecycle-timeout", str(policy["timeout_seconds"])+"s")
+    return 0
+
+if __name__ == "__main__":
+    try:
+        sys.exit(sample(*sys.argv[1:], datetime.now(timezone.utc).timestamp()))
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        sys.exit(1)

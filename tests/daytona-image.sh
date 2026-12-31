@@ -27,11 +27,11 @@ workspace = Path("Dockerfile.workspace").read_text()
 assert workspace.split("# The official installer")[1] == Path("Dockerfile").read_text().split("# The official installer")[1]
 assert [s for s in workspace.splitlines() if s.startswith(("COPY ", "ADD "))] == [
     "COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun",
-    "COPY --chmod=0755 entrypoint ready checkout devbox /usr/local/bin/",
+    "COPY --chmod=0755 entrypoint ready checkout devbox-login activate-routine check-routine.py tailscale-up devbox /usr/local/bin/",
 ]
 assert "USER user" in workspace and "devbox --help" in workspace
 assert "1password-cli" in workspace and "gh --version" in workspace
-for tool in ("postgresql-17", "rustc", "@openai/codex", "@anthropic-ai/claude-code", "chromium"):
+for tool in ("postgresql-17", "rustc", "@openai/codex", "@anthropic-ai/claude-code", "chromium", "tailscale"):
     assert tool in workspace
 PY
 echo 'Daytona image contract passed (offline)'

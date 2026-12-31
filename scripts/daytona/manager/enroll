@@ -1,0 +1,107 @@
+#!/bin/bash
+# Called only by provision after checking the worker identity and reservation.
+# Supports native ~/.devbox-new/* credential injection (pre-staged in the worker
+# or supplied via DEVBOX_JOIN_INPUTS_DIR / DEVBOX_*_FILE) with manual devbox-login fallback.
+set -euo pipefail
+umask 077
+[[ $# == 3 && $1 =~ ^sbx_[a-zA-Z0-9_-]+$ && ( $2 == aomi || $2 == product-mono ) ]] || exit 2
+git check-ref-format --branch "$3" >/dev/null
+
+DAYTONA_BIN="${DAYTONA_BIN:-/opt/daytona-gateway/bin/daytona}"
+stage_tmp=""
+cleanup() {
+  if [[ -n "$stage_tmp" ]]; then
+    rm -rf "$stage_tmp"
+  fi
+}
+trap cleanup EXIT
+
+stage_file() {
+  local src="$1" name="$2"
+  [[ -n "$src" && -f "$src" && ! -L "$src" && -s "$src" ]] || return 0
+  if [[ -z "$stage_tmp" ]]; then
+    stage_tmp=$(mktemp -d)
+    chmod 700 "$stage_tmp"
+  fi
+  install -m 0600 "$src" "$stage_tmp/$name"
+}
+
+if [[ -n "${DEVBOX_JOIN_INPUTS_DIR:-}" && -d "${DEVBOX_JOIN_INPUTS_DIR}" && ! -L "${DEVBOX_JOIN_INPUTS_DIR}" ]]; then
+  for name in op.env gh-token codex-auth.json claude-token ts-hostname ts-authkey; do
+    if [[ "$name" == "claude-token" && "${DEVBOX_ENROLL_ROLE:-worker}" == "gateway" ]]; then
+      continue
+    fi
+    stage_file "${DEVBOX_JOIN_INPUTS_DIR}/$name" "$name"
+  done
+fi
+
+stage_file "${DEVBOX_OP_TOKEN_FILE:-}" "op.env"
+stage_file "${DEVBOX_GH_TOKEN_FILE:-}" "gh-token"
+stage_file "${DEVBOX_CODEX_AUTH_FILE:-}" "codex-auth.json"
+if [[ "${DEVBOX_ENROLL_ROLE:-worker}" != "gateway" ]]; then
+  stage_file "${DEVBOX_CLAUDE_TOKEN_FILE:-}" "claude-token"
+fi
+stage_file "${DEVBOX_TS_AUTHKEY_FILE:-}" "ts-authkey"
+if [[ -n "${DEVBOX_TS_HOSTNAME:-}" ]]; then
+  if [[ -z "$stage_tmp" ]]; then
+    stage_tmp=$(mktemp -d)
+    chmod 700 "$stage_tmp"
+  fi
+  printf '%s\n' "${DEVBOX_TS_HOSTNAME}" > "$stage_tmp/ts-hostname"
+  chmod 600 "$stage_tmp/ts-hostname"
+fi
+
+if [[ -n "$stage_tmp" ]]; then
+  staged_names=()
+  for name in op.env gh-token codex-auth.json claude-token ts-hostname ts-authkey; do
+    if [[ -f "$stage_tmp/$name" ]]; then
+      staged_names+=("$name")
+    fi
+  done
+  if (( ${#staged_names[@]} > 0 )); then
+    tar -C "$stage_tmp" -cf - "${staged_names[@]}" \
+      | "$DAYTONA_BIN" sandbox exec "$1" -- sh -ec '
+          umask 077
+          mkdir -p "$HOME/.devbox-new"
+          chmod 700 "$HOME/.devbox-new"
+          tar -C "$HOME/.devbox-new" --no-same-owner --no-same-permissions -xf -
+        ' >/dev/null 2>&1
+  fi
+  rm -rf "$stage_tmp"
+  stage_tmp=""
+fi
+
+exec "$DAYTONA_BIN" sandbox exec "$1" -- sh -ec '
+  unset GH_TOKEN GITHUB_TOKEN OPENAI_API_KEY CODEX_API_KEY ANTHROPIC_API_KEY
+  export GH_CONFIG_DIR="$HOME/.config/gh-devbox" CODEX_HOME="$HOME/.codex"
+  export GH_PROMPT_DISABLED=1 GIT_TERMINAL_PROMPT=0
+  test -d "$HOME/.config/devbox/enrollment"
+  for staged in op.env gh-token codex-auth.json claude-token; do
+    if [ -f "$HOME/.devbox-new/$staged" ] && [ ! -L "$HOME/.devbox-new/$staged" ]; then
+      devbox auth --install >/dev/null 2>&1
+      break
+    fi
+  done
+  gh auth status --hostname github.com >/dev/null 2>&1
+  gh api user --silent >/dev/null
+  codex login status >/dev/null 2>&1
+  # A successful CLI status alone can also mean an API key.
+  test -s "$CODEX_HOME/auth.json"
+  devbox auth >/dev/null 2>&1
+  gh auth setup-git --hostname github.com >/dev/null
+  # The image checkout helper checks origin and branch, syncs skills and runs --check.
+  case "$1" in
+    aomi) peer=product-mono ;;
+    product-mono) peer=aomi ;;
+  esac
+  /usr/local/bin/checkout "$1" "$2" >/dev/null
+  /usr/local/bin/checkout "$peer" main >/dev/null
+  for file in "$HOME/.config/devbox/op.env" "$HOME/.devbox-new/op.env"; do
+    if [ -e "$file" ] || [ -L "$file" ]; then
+      /usr/local/bin/activate-routine >/dev/null
+      echo routine-verified
+      exit 0
+    fi
+  done
+  echo routine-pending
+' enroll "$2" "$3" </dev/null 2>/dev/null

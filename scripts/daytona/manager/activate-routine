@@ -1,0 +1,52 @@
+#!/usr/bin/python3 -I
+"""Activate a trusted local enrollment on this worker only. No token input or transport."""
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+
+home = Path.home()
+stage = home / ".devbox-new"
+state = home / ".config/devbox"
+source = stage / "op.env"
+target = state / "op.env"
+
+def require(ok, message):
+    if not ok:
+        sys.exit(message)
+
+def private(path, mode):
+    info = path.lstat()
+    return (path.resolve() == path and info.st_uid == os.getuid()
+            and info.st_mode == mode)
+
+def activate():
+    require(len(sys.argv) == 1, "No arguments accepted")
+    require(private(state, stat.S_IFDIR | 0o700), "Expected a private devbox state directory")
+    existing = os.path.lexists(target)
+    path = target if existing else source
+    require(not existing or not os.path.lexists(source), "Refusing to replace existing enrollment")
+    if not existing:
+        require(private(stage, stat.S_IFDIR | 0o700), "Expected private enrollment directory")
+    require(private(path, stat.S_IFREG | 0o600) and path.stat().st_nlink == 1,
+            "Expected a private regular enrollment file")
+    require(re.fullmatch(rb"OP_SERVICE_ACCOUNT_TOKEN=[A-Za-z0-9._=-]+\n?", path.read_bytes()),
+            "Unexpected enrollment file format")
+    env = dict(HOME=str(home), PATH="/usr/local/bin:/usr/bin:/bin",
+               DEVBOX_CONFIG="/dev/null", DEVBOX_OP_TOKEN_FILE=str(path))
+    check = Path(__file__).resolve().with_name("check-routine.py")
+    subprocess.run(["/usr/bin/python3", "-I", check], env=env, stdin=subprocess.DEVNULL,
+                   check=True, timeout=160)
+    if not existing:
+        # Atomic no-overwrite publication on the same persistent filesystem.
+        os.link(source, target, follow_symlinks=False)
+        source.unlink()
+    print("Routine enrollment verified")
+
+if __name__ == "__main__":
+    try:
+        activate()
+    except (OSError, subprocess.SubprocessError):
+        sys.exit("Routine activation blocked. Check local provisioning and account access.")

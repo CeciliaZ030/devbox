@@ -1,0 +1,19 @@
+#!/bin/bash
+# Dedicated Gateway operator CLI. Never run workspace setup with a fleet key.
+set -euo pipefail
+root=/opt/daytona-gateway
+case ${1:-} in
+  new) shift; exec "$root/manager/provision" "$@" ;;
+  sync) [[ $# -ge 2 && ( $2 == --all || $2 != -* ) ]] || { echo "usage: devbox sync TARGET|--all [--check]" >&2; exit 2; } ;;
+  list|status|open|portal|stop|resume|done|down) ;;
+  *) echo 'devbox new MANAGER REPO BRANCH | new --resume MANAGER | list | status | sync | open | portal | stop | resume | done | down'; exit 2 ;;
+esac
+key=${DEVBOX_GATEWAY_STATE:?}/runner.key
+[[ -f $key && ! -L $key && $(stat -c '%u:%a' "$key") == "$UID:600" ]] || exit 78
+DAYTONA_API_KEY=$(<"$key")
+[[ -n $DAYTONA_API_KEY ]] || exit 78
+export DAYTONA_API_KEY PATH="$root/bin:$PATH"
+case $1 in
+  stop|done|down|resume) exec "$root/gateway/serve" lifecycle "$@" ;;
+  *) exec "$root/devbox" "$@" ;;
+esac
