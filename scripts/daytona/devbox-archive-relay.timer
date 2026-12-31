@@ -1,0 +1,10 @@
+[Unit]
+Description=Checkpoint approved Daytona conversation every five minutes
+
+[Timer]
+OnActiveSec=30s
+OnUnitInactiveSec=5min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

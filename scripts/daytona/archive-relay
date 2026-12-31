@@ -1,0 +1,39 @@
+#!/usr/bin/python3 -I
+"""Run one allowlisted text checkpoint. Never log conversation or subprocess output."""
+import base64, hashlib, json, os, subprocess, sys, zlib
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+source, env, thread, consumer, target = sys.argv[1:]
+cli = ["/opt/devbox-daytona/daytona", "sandbox", "exec"]
+key = os.urandom(32)
+code = base64.b64encode(zlib.compress((here / "archive.py").read_bytes())).decode()
+bootstrap = f"import zlib,base64;exec(zlib.decompress(base64.b64decode('{code}')))"
+# Daytona may retain exec stdout. Wrap it before it crosses the process boundary.
+wrapper = (here / "archive-relay.cjs").read_text()
+
+def execute(box, action, data=b""):
+    cmd = cli + [box, "--", "/usr/local/bin/node", "-e", wrapper, action, env, thread, target, bootstrap]
+    try:
+        result = subprocess.run(cmd, input=key + data, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=100)
+    except subprocess.TimeoutExpired:
+        sys.exit(action + " timed out")
+    if result.returncode:
+        sys.exit(action + " failed: check sandbox availability, identity, permissions and archive access")
+    return result.stdout
+
+encrypted = execute(source, "export-text")
+if not 28 < len(encrypted) <= 16 * 1024 * 1024 + 28:
+    sys.exit("invalid encrypted export size")
+try:
+    ack = json.loads(execute(consumer, "import-text", encrypted))
+    scope = env + ":text:" + hashlib.sha256(thread.encode()).hexdigest()
+    if ack["env"] != scope or ack["thread"] != thread or ack["mode"] != "text-only":
+        sys.exit("unexpected checkpoint identity")
+    fields = {k: ack[k] for k in ("seq", "messages", "chunks")}
+    if any(type(v) is not int or v <= 0 for v in fields.values()):
+        sys.exit("invalid checkpoint counts")
+except (ValueError, TypeError, KeyError):
+    sys.exit("missing or malformed archive acknowledgment")
+print(json.dumps(dict(scope=scope, **fields)))

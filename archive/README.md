@@ -56,3 +56,50 @@ Regular checkpoints omit tool records. For manual text-only sync use `devbox arc
 - Skips reasoning and T3 control items (`checkpoint`, `notification`, `system_notice`, interrupt/link/handoff requests), and omits raw shell command outputs and patch/diff tool bodies (keeping command input, exit code, and truncation markers).
 - Serializes local syncs with `flock` and enforces atomic D1 stale-sequence guards (`409`). Unacked threads remain searchable with `pending: 1`; failed writes never advance the cursor.
 - Redacts labelled credentials, XML tags, CLI flag continuations, multiline values, private keys, URL query strings, known token formats, and explicit secret-access commands before upload. **Pattern matching cannot guarantee detection of arbitrary unlabeled secrets, natural-language prose (`the password is X`), or unlabeled text inside dynamic tool inputs/outputs (e.g. file edit strings).**
+
+### One approved thread on a source without Routine
+
+Use a trusted transport to pipe the first command's stdout to the second
+command's stdin. Supply the independently verified source environment and
+thread IDs on **both** sides. Never send the consumer's credentials to the
+source or log the pipe. Use the same reader revision on both sides.
+
+```sh
+# Source, read only
+devbox archive export-text "$source_env" "$thread"
+# Enrolled consumer
+devbox archive import-text "$source_env" "$thread"
+```
+
+Only user and assistant text from the messages projection is included. The
+reader excludes tools, attachments, provider data and git pins. A streaming
+message, empty thread, invalid JSON, wrong identity, stale sequence or input
+over 16 MiB fails the relay. Retry with a fresh complete export. Use the
+returned `env` (original ID plus `:text:` and the thread ID's SHA-256) and
+`thread` for `archive show` and `archive page`. Check `pending=0`, the
+capture time and the last message. This checkpoint cannot acknowledge a
+whole environment. Verify code revisions independently before continuing.
+
+### Gateway timer for one approved text relay
+
+Use only for an approved source and destination pair. Both workspaces must already be running, with Node at /usr/local/bin/node and Python at /usr/bin/python3. The destination needs Routine archive access. The timer never resumes a sandbox. Keep the source and consumer IDs separate from the two T3 environment IDs.
+
+On a gateway with the existing devbox-daytona runner, install the following as root from a reviewed checkout.
+
+```sh
+install -d -m755 /opt/devbox-archive-relay
+install -m644 scripts/daytona/archive-relay scripts/daytona/archive-relay.cjs src/assets/archive.py /opt/devbox-archive-relay/
+install -m644 scripts/daytona/devbox-archive-relay.{timer,service} /etc/systemd/system/
+```
+
+Create /etc/devbox-archive-relay.conf as root with mode 0600. Set SOURCE to the source sandbox ID, ENVIRONMENT to its T3 UUID, THREAD to the approved thread ID, CONSUMER to the destination sandbox ID and TARGET to the destination T3 UUID. Each line is NAME=value. Store no credentials in this file.
+
+```sh
+systemctl daemon-reload
+systemctl start devbox-archive-relay.service
+journalctl -u devbox-archive-relay.service -n 5
+systemctl enable --now devbox-archive-relay.timer
+systemctl list-timers devbox-archive-relay.timer
+```
+
+Each successful run reports a dedicated text scope, sequence, message count and chunk count. Read that scope with archive show/page and the original thread ID. An unavailable sandbox, incomplete turn, wrong identity or missing acknowledgment fails the service. The timer retries five minutes after completion. Check the journal for export or import failure. Disable with `systemctl disable --now devbox-archive-relay.timer`. A running checkpoint may still finish.
