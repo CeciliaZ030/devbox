@@ -44,7 +44,7 @@ archive-agent status
 archive-agent checkpoint
 ```
 
-A single-thread scope uses `ENV:thread:SHA256(THREAD)` and a box suffix of `-scoped`. Use the returned `lastAck.env` for show/page/verify. It never advances the source workspace cursor. The agent refuses a conflicting scope. Existing machines lacking a scope must be enrolled before a managed resume can succeed. On legacy images use the updated runner for each resume, since their own entrypoint cannot restart the agent.
+A single-thread scope uses `ENV:thread:SHA256(THREAD)` and a box suffix of `-scoped`. Use the returned `lastAck.env` for show/page/verify. It never advances the source workspace cursor. The agent refuses a conflicting scope. Legacy machines without a scope print an enrollment warning and keep their existing resume, stop and delete behavior. An enrolled machine must acknowledge its checkpoint before stack shutdown or deletion. On legacy images use the updated runner for each resume, since their own entrypoint cannot restart the agent.
 
 The singleton checks every 15 seconds, syncs every five minutes while running and retries failed attempts after a minute. Status returns nonzero if stopped, disabled, stale (ten minutes), missing Routine access or failed. The private `~/.config/devbox/archive-status.json` keeps the last acknowledged environment, sequence and check time across failures. An unchanged sequence is confirmed by reading central state. The managed stop/delete paths require a successful checkpoint for enrolled workspaces. Platform expiry or a direct platform stop can bypass those paths. Use `archive-agent checkpoint` before external handoff. No scheduler can recover unsynced work after permanent machine loss.
 
