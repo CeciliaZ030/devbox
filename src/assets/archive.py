@@ -73,7 +73,7 @@ def clean(text):
     while i < len(lines):
         line = lines[i]
         m_a, m_f = ASSIGN_RE.search(line), FLAG_RE.search(line)
-        if token in line or m_a or m_f:
+        if (token and token in line) or m_a or m_f:
             out.append(OMITTED)
             if (m_a or m_f) and line.rstrip().endswith("\\"):
                 while line.rstrip().endswith("\\") and i + 1 < len(lines):
@@ -386,7 +386,76 @@ def sync(args):
                     mode="reconcile" if full else "incremental", pruned=pruned)
 
 
+def export_text(args):
+    if not args.thread or (userdata / "environment-id").read_text().strip() != args.env:
+        raise SystemExit("Wrong source environment or missing thread")
+    db = sqlite3.connect((userdata / "statev2.sqlite").as_uri() + "?mode=ro", uri=True)
+    db.execute("PRAGMA query_only=ON")
+    db.execute("BEGIN")
+    seq, version = db.execute("""SELECT last_sequence,schema_version FROM orchestration_v2_projection_metadata
+        WHERE projection_name='thread-projections'""").fetchone()
+    if version not in (1, 2):
+        raise SystemExit("Unsupported T3 projection version")
+    thread = db.execute("""SELECT title,updated_at FROM orchestration_v2_projection_threads
+        WHERE thread_id=? AND deleted_at IS NULL""", (args.thread,)).fetchone()
+    if not thread:
+        raise SystemExit("Unknown local thread")
+    # No event log, tool input, attachments, provider data, repository, or sibling threads.
+    messages = []
+    for mid, role, at, text, streaming in db.execute("""
+        SELECT message_id,role,created_at,json_extract(payload_json,'$.text'),
+               json_extract(payload_json,'$.streaming')
+        FROM orchestration_v2_projection_messages
+        WHERE thread_id=? AND role IN ('user','assistant') ORDER BY created_at,message_id
+    """, (args.thread,)):
+        if streaming or not isinstance(text, str):
+            raise SystemExit("Incomplete message. Retry after the turn settles.")
+        messages.append([hashlib.sha256(mid.encode()).hexdigest(), role, at, clean(text)])
+    db.close()
+    if not messages:
+        raise SystemExit("No messages to archive")
+    return dict(env=args.env, thread=args.thread, seq=seq, title=clean(thread[0]), updated=thread[1], messages=messages)
+
+
+def import_text(args):
+    # Only a complete document may advance this source's dedicated cursor.
+    raw = sys.stdin.buffer.read(16 * 1024 * 1024 + 1)
+    if len(raw) > 16 * 1024 * 1024:
+        raise SystemExit("Text relay exceeds 16 MiB")
+    doc = json.loads(raw)
+    if doc["env"] != args.env or doc["thread"] != args.thread or not args.thread:
+        raise SystemExit("Unexpected relay source")
+    seq = doc["seq"]
+    if type(seq) is not int or not 0 <= seq < 2**53 or not doc["messages"]:
+        raise SystemExit("Invalid text checkpoint")
+    env = args.env + ":text:" + hashlib.sha256(args.thread.encode()).hexdigest()
+    box = args.env + "-text"
+    meta = dict(box=box, title=clean(doc["title"])[:512] or "(untitled)", updated=doc["updated"],
+                gitWarning="Text only. Verify the GitHub revision separately.")
+    rows, seen = [], set()
+    for ordinal, (mid, role, at, text) in enumerate(doc["messages"]):
+        if not re.fullmatch("[a-f0-9]{64}", mid) or mid in seen or role not in ("user", "assistant"):
+            raise SystemExit("Invalid relay message")
+        seen.add(mid)
+        datetime.datetime.fromisoformat(at.replace("Z", "+00:00"))
+        rows.extend(chunks(dict(payload_json="{}", type=role + "_message", message=json.dumps(dict(text=text)),
+                                ordinal=ordinal, status="completed", mid=mid, activity_at=at, run_id=None, model=None)))
+    datetime.datetime.fromisoformat(meta["updated"].replace("Z", "+00:00"))
+    state = request("state", env=env)
+    previous = state["seq"] if state else 0
+    if seq < previous:
+        raise SystemExit("Text checkpoint is stale")
+    for offset in range(0, len(rows), 40):
+        request("write", env=env, thread=args.thread, seq=seq, meta=meta, rows=rows[offset:offset+40])
+    ack = request("ack", env=env, box=box, previous=previous, seq=seq, reconciled=False)
+    if ack["seq"] != seq:
+        raise SystemExit("Text checkpoint was not acknowledged")
+    return dict(env=env, thread=args.thread, seq=seq, messages=len(seen), chunks=len(rows), mode="text-only")
+
+
 def main(args):
+    if args.action == "import-text":
+        return import_text(args)
     if args.action == "sync":
         return sync(args)
     if args.action == "find":
@@ -435,7 +504,7 @@ capture.add_argument("--pin", nargs=2, metavar=("THREAD", "REPO"))
 find = commands.add_parser("find", help="search box and title or thread ID")
 find.add_argument("box")
 find.add_argument("query")
-for action in ("show", "verify", "page"):
+for action in ("show", "verify", "page", "export-text", "import-text"):
     sub = commands.add_parser(action)
     sub.add_argument("env")
     sub.add_argument("thread")
@@ -449,6 +518,10 @@ if args.action == "sync" and args.if_enabled and not (Path.home() / ".config/dev
     raise SystemExit("Archive sync skipped: archive-enabled marker missing")
 os.environ["GIT_TERMINAL_PROMPT"] = "0"
 try:
+    if args.action == "export-text":
+        token = None
+        print(json.dumps(export_text(args), ensure_ascii=False))
+        sys.exit(0)
     ref = "op://Routine/devbox thread archive/"
     endpoint = urlsplit(run(devbox, "op", "read", ref + "url"))
     token = run(devbox, "op", "read", ref + "credential")
