@@ -24,6 +24,7 @@ echo pairing-fixture >&2
 echo serve >> "$HOME/log"
 exit "${SERVE_EXIT:-0}"
 STUB
+ln -s devbox "$tmp/bin/archive-agent"
 chmod +x "$tmp/bin/"{devbox,t3}
 printf '%s\n' 'CLAUDE_CODE_OAUTH_TOKEN=fixture' 'exit 9' > "$tmp/.config/devbox/agents.env"
 settings="$tmp/t3 data/userdata/settings.json"
@@ -42,7 +43,7 @@ if run sync-serve FAIL_SYNC=1 2>/dev/null; then exit 1; fi
 echo '[]' > "$settings"
 if run serve 2>/dev/null; then exit 1; fi
 [[ $(cat "$settings") == '[]' ]]
-[[ $(cat "$tmp/log") == $'sync\nserve\narchive sync --if-enabled\nserve\nsync' ]]
+[[ $(cat "$tmp/log") == $'sync\nserve\ncheckpoint\nserve\nsync' ]]
 # Start without credentials. Verify the wait before staging a synthetic token.
 rm "$settings" "$tmp/.config/devbox/agents.env"
 mkdir -p "$tmp/.config/devbox/enrollment"
@@ -51,7 +52,9 @@ pid=$!
 sleep 0.3
 if [[ -f $settings ]]; then wait "$pid" || true; exit 1; fi
 printf '%s\n' 'CLAUDE_CODE_OAUTH_TOKEN=fixture' > "$tmp/.config/devbox/agents.env"
+echo all > "$tmp/.config/devbox/archive-scope"
 touch "$tmp/.config/devbox/enrollment/complete"
 wait "$pid"
+[[ $(tail -2 "$tmp/log") == $'start\nserve' ]]
 [[ -f $settings ]]
 echo "Daytona entrypoint offline tests passed"

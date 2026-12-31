@@ -1,4 +1,8 @@
 // Files bundled into devbox as text.
+declare module "*/archive-agent" {
+  const text: string;
+  export default text;
+}
 declare module "*.py" {
   const text: string;
   export default text;
