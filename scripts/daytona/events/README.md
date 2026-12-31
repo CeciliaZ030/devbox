@@ -13,6 +13,7 @@ cd "$T3_SOURCE"
 pnpm install --frozen-lockfile
 cp "$overlay/"*.test.* apps/server/src/milestones/
 node --test apps/server/src/milestones/{integration.test.mjs,normalize.test.ts,peerStream.test.mjs}
+python3 "$overlay/signed-test.py"
 ```
 
 The installer validates the three upstream source hashes before editing. Follow the upstream Linux CLI build in .github/workflows/release-desktop.yml including release version stamping, frontend, runtime dependencies and resource monitor. Keep the complete existing release for rollback. Do not copy production state to the build host or run two processes against the same live database.
