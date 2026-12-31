@@ -162,6 +162,25 @@ async function drill() {
   // Missing markers fail visibly before any Routine lookup.
   await assert.rejects(exec("./dist/devbox", ["archive", "sync", "--if-enabled"], { env }), /marker missing/);
   assert.equal(fs.existsSync(temp + "/op.calls"), false);
+  // An unregistered source can only emit a single thread's sanitized message projection.
+  const dump = await cli("export-text", "fixture-env", "fed");
+  assert.equal(fs.existsSync(temp + "/op.calls"), false);
+  assert.equal(dump.messages.length, 4);
+  assert(![canary, "plot.png", probe, "report"].some(s => JSON.stringify(dump).includes(s)));
+  await assert.rejects(cli("export-text", "wrong", "fed"), /Wrong source/);
+  const relay = (data, thread = "fed") => {
+    const p = exec("./dist/devbox", ["archive", "import-text", "fixture-env", thread], { env });
+    p.child.stdin.end(data);
+    return p.then(r => JSON.parse(r.stdout));
+  };
+  await assert.rejects(relay(JSON.stringify(dump), "other"), /Unexpected relay source/);
+  await assert.rejects(relay(JSON.stringify(dump).slice(0, -1)), /Archive stopped/);
+  const relayed = await relay(JSON.stringify(dump));
+  assert.equal(relayed.env, "fixture-env:text:" + createHash("sha256").update("fed").digest("hex"));
+  assert.equal(relayed.messages, 4);
+  assert.equal((await cli("show", relayed.env, "fed")).pending, 0);
+  assert.equal((await cli("page", relayed.env, "fed", "--latest")).items[0].text, "last gap");
+  await assert.rejects(relay(JSON.stringify({ ...dump, seq: 0 })), /stale/);
   fs.writeFileSync(temp + "/.config/devbox/archive-enabled", "");
   const t0 = Date.now(), first = await cli("sync", "--if-enabled");
   assert.ok(Date.now() - t0 < 15000, "sync too slow on 20KB token");

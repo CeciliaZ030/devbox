@@ -37,3 +37,26 @@ NODE_PATH="$PWD/node_modules/archive-test/node_modules" node tests/archive.cjs
 - Skips reasoning and T3 control items (`checkpoint`, `notification`, `system_notice`, interrupt/link/handoff requests), and omits raw shell command outputs and patch/diff tool bodies (keeping command input, exit code, and truncation markers).
 - Serializes local syncs with `flock` and enforces atomic D1 stale-sequence guards (`409`). Unacked threads remain searchable with `pending: 1`; failed writes never advance the cursor.
 - Redacts labelled credentials, XML tags, CLI flag continuations, multiline values, private keys, URL query strings, known token formats, and explicit secret-access commands before upload. **Pattern matching cannot guarantee detection of arbitrary unlabeled secrets, natural-language prose (`the password is X`), or unlabeled text inside dynamic tool inputs/outputs (e.g. file edit strings).**
+
+### One approved thread on a source without Routine
+
+Use a trusted transport to pipe the first command's stdout to the second
+command's stdin. Supply the independently verified source environment and
+thread IDs on **both** sides. Never send the consumer's credentials to the
+source or log the pipe. Use the same reader revision on both sides.
+
+```sh
+# Source, read only
+devbox archive export-text "$source_env" "$thread"
+# Enrolled consumer
+devbox archive import-text "$source_env" "$thread"
+```
+
+Only user and assistant text from the messages projection is included. The
+reader excludes tools, attachments, provider data and git pins. A streaming
+message, empty thread, invalid JSON, wrong identity, stale sequence or input
+over 16 MiB fails the relay. Retry with a fresh complete export. Use the
+returned `env` (original ID plus `:text:` and the thread ID's SHA-256) and
+`thread` for `archive show` and `archive page`. Check `pending=0`, the
+capture time and the last message. This checkpoint cannot acknowledge a
+whole environment. Verify code revisions independently before continuing.
