@@ -10,6 +10,7 @@ import { stack } from "./commands/stack";
 import { warm } from "./commands/warm";
 import { auth } from "./commands/auth";
 import { checkActive } from "./commands/active";
+import { notify } from "./commands/notify";
 import { loadConfig, type Config } from "./core/config";
 import { die, Exit, Fail } from "./core/errors";
 import { removeTemps } from "./core/files";
@@ -26,7 +27,8 @@ Inside a workspace:
   devbox doctor | check-active | handoff [-n]
   devbox archive <action> | op <args> | auth
   devbox sync [--status|--dry-run|--check]
-  devbox stack | prime [workspace] | warm [url]`;
+  devbox stack | prime [workspace] | warm [url]
+  devbox notify [--subject <text>] [--body <text> | stdin] [--to <addr>] [--dry-run]`;
 
 type Command = (cfg: Config, args: string[]) => Promise<void> | void;
 
@@ -36,7 +38,7 @@ const COMMANDS: Record<string, Command> = {
     await must(["python3", "-I", "-c", archive, selfPath(), cfg.t3Home, cfg.codeDir, ...args],
       { env: { GH_CONFIG_DIR: cfg.ghConfigDir, PATH: `${cfg.home}/.local/bin:${process.env.PATH}` } });
   },
-  doctor, handoff, op, sync, warm, prime, stack, auth,
+  doctor, handoff, op, sync, warm, prime, stack, auth, notify,
   "check-active": checkActive,
   list: cloud("list"), new: cloud("new"), stop: cloud("stop"),
   resume: cloud("resume"), done: cloud("done"), down: cloud("done"),
