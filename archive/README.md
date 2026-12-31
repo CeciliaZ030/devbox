@@ -79,3 +79,27 @@ returned `env` (original ID plus `:text:` and the thread ID's SHA-256) and
 `thread` for `archive show` and `archive page`. Check `pending=0`, the
 capture time and the last message. This checkpoint cannot acknowledge a
 whole environment. Verify code revisions independently before continuing.
+
+### Gateway timer for one approved text relay
+
+Use only for an approved source and destination pair. Both workspaces must already be running, with Node at /usr/local/bin/node and Python at /usr/bin/python3. The destination needs Routine archive access. The timer never resumes a sandbox. Keep the source and consumer IDs separate from the two T3 environment IDs.
+
+On a gateway with the existing devbox-daytona runner, install the following as root from a reviewed checkout.
+
+```sh
+install -d -m755 /opt/devbox-archive-relay
+install -m644 scripts/daytona/archive-relay scripts/daytona/archive-relay.cjs src/assets/archive.py /opt/devbox-archive-relay/
+install -m644 scripts/daytona/devbox-archive-relay.{timer,service} /etc/systemd/system/
+```
+
+Create /etc/devbox-archive-relay.conf as root with mode 0600. Set SOURCE to the source sandbox ID, ENVIRONMENT to its T3 UUID, THREAD to the approved thread ID, CONSUMER to the destination sandbox ID and TARGET to the destination T3 UUID. Each line is NAME=value. Store no credentials in this file.
+
+```sh
+systemctl daemon-reload
+systemctl start devbox-archive-relay.service
+journalctl -u devbox-archive-relay.service -n 5
+systemctl enable --now devbox-archive-relay.timer
+systemctl list-timers devbox-archive-relay.timer
+```
+
+Each successful run reports a dedicated text scope, sequence, message count and chunk count. Read that scope with archive show/page and the original thread ID. An unavailable sandbox, incomplete turn, wrong identity or missing acknowledgment fails the service. The timer retries five minutes after completion. Check the journal for export or import failure. Disable with `systemctl disable --now devbox-archive-relay.timer`. A running checkpoint may still finish.
