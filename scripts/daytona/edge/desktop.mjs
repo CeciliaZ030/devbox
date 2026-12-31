@@ -43,7 +43,37 @@ async function grant(request) {
   return form.toString();
 }
 
+// T3 Desktop 0.1.13 runs in Electron at t3code://app. No browser cookies.
+const desktopOrigin = "t3code://app";
+const corsHeaders = ["authorization","content-type","dpop"];
 export async function desktop(request,env,previewToken) {
+  const origin = request.headers.get("Origin");
+  const url = new URL(request.url);
+  if (request.method === "OPTIONS") {
+    const method = routes.get(url.pathname);
+    const requested = request.headers.get("Access-Control-Request-Headers") || "";
+    if (origin !== desktopOrigin || url.origin !== "https://" + env.EDGE_HOST ||
+        url.search || url.pathname === "/ws" || !method ||
+        method !== request.headers.get("Access-Control-Request-Method") ||
+        (requested && requested.split(",").some(h=>!corsHeaders.includes(h.trim().toLowerCase()))))
+      return deny(403);
+    return new Response(null,{status:204,headers:{
+      "Access-Control-Allow-Origin":desktopOrigin,
+      "Access-Control-Allow-Methods":method,
+      "Access-Control-Allow-Headers":corsHeaders.join(", "),
+      "Vary":"Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+      "Cache-Control":"no-store"
+    }});
+  }
+  const response = await forward(request,env,previewToken);
+  if (origin === desktopOrigin && response.status !== 101) {
+    response.headers.set("Access-Control-Allow-Origin",desktopOrigin);
+    response.headers.append("Vary","Origin");
+  }
+  return response;
+}
+
+async function forward(request,env,previewToken) {
   try {
     const url = new URL(request.url);
     const path = url.pathname;

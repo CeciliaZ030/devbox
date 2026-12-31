@@ -7,7 +7,7 @@ export default {
   async fetch(request, env, ctx) {
     const path = new URL(request.url).pathname;
     const client = path === "/api/auth/session" &&
-      (/^DPoP /i.test(request.headers.get("authorization") || "") || request.headers.has("dpop"));
+      (request.method === "OPTIONS" || /^DPoP /i.test(request.headers.get("authorization") || "") || request.headers.has("dpop"));
     if (!client && !["/.well-known/t3/environment","/oauth/token","/api/auth/websocket-ticket/rpc","/ws"].includes(path))
       return mcp.fetch(request,env,ctx);
     // Only the sibling private port of this Gateway. No user-controlled destinations.

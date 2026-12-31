@@ -30,3 +30,24 @@ assert.match(config,/^main = "candidate.mjs"$/m);
 assert.match(config,/\[observability\]\nenabled = false/);
 assert.match(config,/^compatibility_flags = \["fetch_redirect_error"\]$/m);
 assert.equal(config.match(/^DESKTOP_PREVIEW_ORIGIN = "(.*)"$/m)[1],config.match(/^PREVIEW_ORIGIN = "(.*)"$/m)[1].replace("18081-","18082-"));
+const desktopOrigin="t3code://app";
+const preflight=(path,method,origin=desktopOrigin,fields="authorization, dpop, content-type")=>
+  worker.fetch(new Request(originBase+path,{method:"OPTIONS",headers:{
+    Origin:origin,"Access-Control-Request-Method":method,"Access-Control-Request-Headers":fields
+  }}),env);
+const originBase=origin;
+for(const [path,method] of [["/.well-known/t3/environment","GET"],["/oauth/token","POST"],
+  ["/api/auth/session","GET"],["/api/auth/websocket-ticket/rpc","POST"]]) {
+  const r=await preflight(path,method);
+  assert.equal(r.status,204);
+  assert.equal(r.headers.get("access-control-allow-origin"),desktopOrigin);
+  assert.equal(r.headers.get("access-control-allow-methods"),method);
+  assert.equal((await preflight(path,method,"https://other.invalid")).status,403);
+  assert.equal((await preflight(path,method,desktopOrigin,"cookie")).status,403);
+}
+assert.equal((await preflight("/mcp","POST")).status,404);
+const discovery="/.well-known/t3/environment";
+assert.equal((await get(discovery,{Origin:desktopOrigin})).headers.get("access-control-allow-origin"),desktopOrigin);
+assert.equal((await get(discovery,{Origin:"https://other.invalid"})).headers.get("access-control-allow-origin"),null);
+assert.equal((await get("/api/auth/session",{Origin:desktopOrigin,dpop:"bad"})).status,401);
+console.log("Desktop origin and preflight checks passed");
