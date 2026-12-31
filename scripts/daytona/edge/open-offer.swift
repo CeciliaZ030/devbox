@@ -60,6 +60,11 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate {
                     completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
 
+let app = URL(fileURLWithPath: "/Applications/T3 Code (Beta).app", isDirectory: true)
+guard NSWorkspace.shared.runningApplications.contains(where: { $0.bundleURL?.path == app.path })
+else { stop("Open T3 Code (Beta) first.") }
+if Array(CommandLine.arguments.dropFirst()) == ["--check-running"] { exit(0) }
+
 var metadata = stat()
 guard CommandLine.arguments.count == 1, fstat(STDIN_FILENO, &metadata) == 0,
       (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFIFO) else { stop("Expected a piped offer.") }
@@ -71,9 +76,6 @@ do {
     }
 } catch { stop("Cannot read offer.") }
 let link = pairingLink(bytes)
-let app = URL(fileURLWithPath: "/Applications/T3 Code (Beta).app", isDirectory: true)
-guard NSWorkspace.shared.runningApplications.contains(where: { $0.bundleURL?.path == app.path })
-else { stop("Open T3 Code (Beta) first.") }
 let config = URLSessionConfiguration.ephemeral
 config.urlCache = nil
 config.httpCookieStorage = nil
