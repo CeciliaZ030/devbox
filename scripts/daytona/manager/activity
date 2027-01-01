@@ -32,8 +32,8 @@ with sqlite3.connect((base/"userdata/statev2.sqlite").as_uri()+"?mode=ro", uri=T
           else last or 0)
 """
 
-def cli(*args):
-    return subprocess.run([CLI, "sandbox", *args], check=True, timeout=30,
+def cli(*args, timeout=30):
+    return subprocess.run([CLI, "sandbox", *args], check=True, timeout=timeout,
                           stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout.strip()
 
 def age(ts, now):
@@ -57,6 +57,9 @@ def sample(owner, sid, now):
     if activity != "active" and min(age(box["started_at"], now), now-int(activity)) >= idle:
         # Recheck at the boundary. Never stop/delete a disk on an idle decision.
         cli("exec", sid, "--", "devbox", "check-active")
+        cli("exec", sid, "--", "sh", "-ec",
+            'if [ -f "$HOME/.config/devbox/archive-scope" ]; then archive-agent checkpoint; fi',
+            timeout=260)
         cli("pause", sid)
         return 3
     if near_expiry:

@@ -199,3 +199,99 @@ with tempfile.TemporaryDirectory() as tmp:
     initialize()
     assert not marker.exists() and json.loads(policy.read_text()) == {"max_jobs":2}
 print("Manager build policy and retry passed")
+
+# Exercise activate-routine archive-agent install hook offline.
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    bin_dir = root / "bin"
+    bin_dir.mkdir()
+    script_copy = bin_dir / "activate-routine"
+    script_copy.write_text(Path("activate-routine").read_text())
+    script_copy.chmod(0o700)
+    (bin_dir / "check-routine.py").write_text("import sys; sys.exit(0)\n")
+    (root / ".config/devbox").mkdir(mode=0o700, parents=True)
+    (root / ".devbox-new").mkdir(mode=0o700, parents=True)
+    op_src = root / ".devbox-new/op.env"
+    op_src.write_text("OP_SERVICE_ACCOUNT_TOKEN=fixture_token_12345\n")
+    op_src.chmod(0o600)
+    agent = bin_dir / "archive-agent"
+    agent.write_text("""#!/bin/sh
+echo "$*" >> "$HOME/agent.calls"
+[ ! -f "$HOME/fail-agent" ] || exit 1
+echo all > "$HOME/.config/devbox/archive-scope"
+""")
+    agent.chmod(0o700)
+    env = {"HOME": tmp, "PATH": str(bin_dir) + ":/usr/bin:/bin"}
+    res = subprocess.run(["/usr/bin/python3", "-I", str(script_copy)], env=env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert (root / ".config/devbox/op.env").is_file() and not op_src.exists()
+    assert (root / "agent.calls").read_text().splitlines() == ["install --all"]
+    # Second run skips archive-agent when archive-scope is already configured.
+    res2 = subprocess.run(["/usr/bin/python3", "-I", str(script_copy)], env=env, capture_output=True, text=True)
+    assert res2.returncode == 0, res2.stderr
+    assert (root / "agent.calls").read_text().splitlines() == ["install --all"]
+    # Failing archive-agent blocks activation when archive-scope is absent.
+    (root / ".config/devbox/archive-scope").unlink()
+    (root / "fail-agent").touch()
+    res3 = subprocess.run(["/usr/bin/python3", "-I", str(script_copy)], env=env, capture_output=True, text=True)
+    assert res3.returncode != 0
+print("Mock-only activate-routine archive hook passed")
+
+# Exercise activity pre-pause archive checkpoint hook offline.
+act = runpy.run_path("activity")
+act_calls = []
+fail_checkpoint = False
+def fake_act_cli(*args, timeout=30):
+    act_calls.append((args, timeout))
+    if args[0] == "get":
+        return json.dumps({
+            "id": "sbx_fixture", "persistent": True, "status": "running",
+            "started_at": "2026-01-01T00:00:00Z",
+            "labels": {"managed_by": "devbox", "manager_id": "eval", "request_id": "eval"},
+            "lifecycle_policy": {
+                "timeout_seconds": 86400, "idle_expiry_seconds": 7200,
+                "on_timeout": "pause", "on_idle_timeout": "pause",
+                "timeout_at": "2026-01-02T00:00:00Z",
+            },
+        })
+    if args[:3] == ("exec", "sbx_fixture", "--") and args[3] == "python3":
+        return "0"
+    if args[:3] == ("exec", "sbx_fixture", "--") and args[3] == "sh" and fail_checkpoint:
+        raise subprocess.CalledProcessError(1, ["daytona", "sandbox", *args])
+    return ""
+
+now_ts = 1767240000.0  # 2026-01-01T04:00:00Z (4h > 2h idle)
+with patch.dict(act["sample"].__globals__, {"cli": fake_act_cli}):
+    assert act["sample"]("eval", "sbx_fixture", now_ts) == 3
+    cmds = [c[0] for c in act_calls]
+    sh_idx = next(i for i, c in enumerate(cmds) if c[:4] == ("exec", "sbx_fixture", "--", "sh"))
+    pause_idx = cmds.index(("pause", "sbx_fixture"))
+    assert sh_idx < pause_idx
+    assert act_calls[sh_idx][1] >= 240
+    # Verify the shell command itself guards on archive-scope and fails if checkpoint fails.
+    sh_snippet = cmds[sh_idx][5]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / ".config/devbox").mkdir(parents=True)
+        stub = root / "archive-agent"
+        stub.write_text('#!/bin/sh\necho "$*" >> "$HOME/ckpt"\nexit "${FAIL:-0}"\n')
+        stub.chmod(0o700)
+        senv = {"HOME": tmp, "PATH": tmp + ":/usr/bin:/bin"}
+        # Without archive-scope: succeeds without calling archive-agent.
+        assert subprocess.run(["sh", "-ec", sh_snippet], env=senv).returncode == 0
+        assert not (root / "ckpt").exists()
+        # With archive-scope: runs checkpoint; non-zero fails.
+        (root / ".config/devbox/archive-scope").write_text("all\n")
+        assert subprocess.run(["sh", "-ec", sh_snippet], env=senv).returncode == 0
+        assert (root / "ckpt").read_text().splitlines() == ["checkpoint"]
+        assert subprocess.run(["sh", "-ec", sh_snippet], env={**senv, "FAIL": "1"}).returncode != 0
+    # When checkpoint fails, activity must NOT pause.
+    act_calls.clear()
+    fail_checkpoint = True
+    try:
+        act["sample"]("eval", "sbx_fixture", now_ts)
+        raise AssertionError("Expected checkpoint failure to abort pause")
+    except subprocess.CalledProcessError:
+        pass
+    assert ("pause", "sbx_fixture") not in [c[0] for c in act_calls]
+print("Mock-only activity pre-pause archive checkpoint hook passed")

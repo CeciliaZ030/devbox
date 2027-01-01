@@ -278,11 +278,25 @@ def history(db, thread, since, through, full):
     """, dict(thread=thread, since=since, through=through, full=full))
 
 
+def box_name():
+    path = Path.home() / ".config/devbox/ts-hostname"
+    try:
+        if path.is_file() and not path.is_symlink():
+            lines = path.read_text().splitlines()
+            if len(lines) == 1:
+                host = lines[0].strip()
+                if re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", host):
+                    return host
+    except OSError:
+        pass
+    return socket.gethostname()
+
+
 def sync(args):
     lock_path = Path(tempfile.gettempdir()) / f"devbox-archive-{hashlib.sha256(str(userdata.resolve()).encode()).hexdigest()[:12]}.lock"
     with open(lock_path, "a+") as lk:
         fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
-        env, box = (userdata / "environment-id").read_text().strip(), socket.gethostname()
+        env, box = (userdata / "environment-id").read_text().strip(), box_name()
         if args.only_thread is not None:
             if not args.only_thread or (args.pin and args.pin[0] != args.only_thread):
                 raise SystemExit("Expected a single matching thread")
