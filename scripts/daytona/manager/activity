@@ -76,7 +76,7 @@ def sample(owner, sid, now):
             # Recheck at the boundary. Auto-down idle stack after 4h before checkpoint and pause.
             cli("exec", sid, "--", "devbox", "check-active")
             cli("exec", sid, "--", "sh", "-ec",
-                'aomi-dev down vm && touch "$HOME/.config/devbox/stack-off" && rm -f "$HOME/.config/devbox/portal-port"',
+                'aomi-dev down vm || true; touch "$HOME/.config/devbox/stack-off" && rm -f "$HOME/.config/devbox/portal-port"',
                 timeout=180)
             cli("exec", sid, "--", "sh", "-ec",
                 'if [ -f "$HOME/.config/devbox/archive-scope" ]; then archive-agent checkpoint; fi',

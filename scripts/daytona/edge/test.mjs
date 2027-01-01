@@ -352,5 +352,29 @@ console.log("Worker fixture passed");
     assert.equal(last.body, bodyStr);
   }
   assert.equal(controlMints, 1, "valid control requests reuse preview lease");
+
+  // Zero-downtime key rotation: secrets array + single secret field
+  controlEnv.CONTROL_CALLER_KEYS = JSON.stringify({
+    rotating: { secrets: ["rot-current-secret", "rot-previous-secret"], scopes: ["read"] },
+    single: { secret: "single-secret-fixture", scopes: ["read"] },
+  });
+  for (const [callerName, sec, expectedStatus] of [
+    ["rotating", "rot-current-secret", 202],
+    ["rotating", "rot-previous-secret", 202],
+    ["rotating", "rot-unknown-secret", 401],
+    ["single", "single-secret-fixture", 202],
+    ["single", "wrong-secret", 401],
+  ]) {
+    const sig = await signControl(sec, nowTs, "GET", "/control/managers", "");
+    const res = await worker.fetch(new Request("https://" + controlEnv.EDGE_HOST + "/control/managers", {
+      method: "GET",
+      headers: {
+        "X-Devbox-Caller": callerName,
+        "X-Devbox-Timestamp": nowTs,
+        "X-Devbox-Signature": sig,
+      },
+    }), controlEnv);
+    assert.equal(res.status, expectedStatus, `${callerName}:${sec}`);
+  }
   console.log("Control route fixture passed");
 }

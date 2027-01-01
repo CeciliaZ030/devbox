@@ -117,26 +117,43 @@ async function verifyControlAuth(request, url, rawBody, scope, env) {
   if (Math.abs(nowSec - ts) > 300) return { status: 401 };
   if (!Object.prototype.hasOwnProperty.call(keys, caller)) return { status: 401 };
   const entry = keys[caller];
-  if (!entry || typeof entry !== "object" || typeof entry.key !== "string" || !entry.key ||
-      !Array.isArray(entry.scopes)) {
+  if (!entry || typeof entry !== "object" || !Array.isArray(entry.scopes)) {
+    return { status: 401 };
+  }
+  const candidateSecrets = [];
+  if (Array.isArray(entry.secrets)) {
+    for (const s of entry.secrets) {
+      if (typeof s === "string" && s) candidateSecrets.push(s);
+    }
+  }
+  if (typeof entry.secret === "string" && entry.secret) {
+    candidateSecrets.push(entry.secret);
+  }
+  if (typeof entry.key === "string" && entry.key) {
+    candidateSecrets.push(entry.key);
+  }
+  if (candidateSecrets.length === 0) {
     return { status: 401 };
   }
   const bodyHash = toHex(await crypto.subtle.digest("SHA-256", rawBody));
   const canonical = `${tsRaw}.${request.method}.${url.pathname}.${bodyHash}`;
   const enc = new TextEncoder();
-  const cryptoKey = await crypto.subtle.importKey(
-    "raw",
-    enc.encode(entry.key),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["verify"],
-  );
-  const valid = await crypto.subtle.verify(
-    "HMAC",
-    cryptoKey,
-    fromHex(sigHeader.slice(3)),
-    enc.encode(canonical),
-  );
+  const sigBytes = fromHex(sigHeader.slice(3));
+  const canonicalBytes = enc.encode(canonical);
+  let valid = false;
+  for (const secret of candidateSecrets) {
+    const cryptoKey = await crypto.subtle.importKey(
+      "raw",
+      enc.encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["verify"],
+    );
+    if (await crypto.subtle.verify("HMAC", cryptoKey, sigBytes, canonicalBytes)) {
+      valid = true;
+      break;
+    }
+  }
   if (!valid) return { status: 401 };
   if (!entry.scopes.includes("*") && !entry.scopes.includes(scope)) return { status: 403 };
   return { status: 200, caller };

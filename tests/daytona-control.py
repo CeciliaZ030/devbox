@@ -432,12 +432,13 @@ def test_control_and_gate() -> None:
             assert ["resume", "sbx_resumed_alpha-1"] in devbox_calls, devbox_calls
             assert ["done", "sbx_resumed_alpha-1", "--yes", "--keep"] in devbox_calls, devbox_calls
 
-            # 9. Test gateway/gate SSH dispatcher
-            gate_env = {**env, "DEVBOX_CALLER": "mac-cli"}
-            # desktop passthrough
+            # 9. Test gateway/gate SSH dispatcher (fail-closed)
+            gate_base_env = {k: v for k, v in env.items() if k not in ("DEVBOX_SSH_ROLE", "DEVBOX_CALLER")}
+
+            # (a) Unset DEVBOX_SSH_ROLE defaults to desktop: allows desktop, REJECTS control managers
             r = sp.run(
                 [str(root / "gateway/gate")],
-                env={**gate_env, "SSH_ORIGINAL_COMMAND": "desktop", "DEVBOX_SSH_ROLE": "desktop"},
+                env={**gate_base_env, "SSH_ORIGINAL_COMMAND": "desktop"},
                 capture_output=True,
                 text=True,
                 check=False,
@@ -445,20 +446,59 @@ def test_control_and_gate() -> None:
             assert r.returncode == 0, r.stderr
             assert json.loads(r.stdout)[0]["name"] == "gw-test"
 
-            # desktop role blocks control commands
             r = sp.run(
                 [str(root / "gateway/gate")],
-                env={**gate_env, "SSH_ORIGINAL_COMMAND": "control managers", "DEVBOX_SSH_ROLE": "desktop"},
+                env={**gate_base_env, "SSH_ORIGINAL_COMMAND": "control managers"},
                 capture_output=True,
                 text=True,
                 check=False,
             )
             assert r.returncode == 1
 
-            # control managers via gate
+            # Explicit desktop role allows desktop and blocks control commands
             r = sp.run(
                 [str(root / "gateway/gate")],
-                env={**gate_env, "SSH_ORIGINAL_COMMAND": "control managers"},
+                env={**gate_base_env, "SSH_ORIGINAL_COMMAND": "desktop", "DEVBOX_SSH_ROLE": "desktop"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert r.returncode == 0, r.stderr
+            assert json.loads(r.stdout)[0]["name"] == "gw-test"
+
+            r = sp.run(
+                [str(root / "gateway/gate")],
+                env={**gate_base_env, "SSH_ORIGINAL_COMMAND": "control managers", "DEVBOX_SSH_ROLE": "desktop", "DEVBOX_CALLER": "mac-admin"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert r.returncode == 1
+
+            # (b) DEVBOX_SSH_ROLE=control without DEVBOX_CALLER (or invalid caller) REJECTS control managers
+            r = sp.run(
+                [str(root / "gateway/gate")],
+                env={**gate_base_env, "SSH_ORIGINAL_COMMAND": "control managers", "DEVBOX_SSH_ROLE": "control"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert r.returncode == 1
+
+            r = sp.run(
+                [str(root / "gateway/gate")],
+                env={**gate_base_env, "SSH_ORIGINAL_COMMAND": "control managers", "DEVBOX_SSH_ROLE": "control", "DEVBOX_CALLER": "BAD_CALLER"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert r.returncode == 1
+
+            # (c) DEVBOX_SSH_ROLE=control + valid DEVBOX_CALLER=mac-admin succeeds
+            gate_control_env = {**gate_base_env, "DEVBOX_SSH_ROLE": "control", "DEVBOX_CALLER": "mac-admin"}
+            r = sp.run(
+                [str(root / "gateway/gate")],
+                env={**gate_control_env, "SSH_ORIGINAL_COMMAND": "control managers"},
                 capture_output=True,
                 text=True,
                 check=False,
@@ -469,7 +509,7 @@ def test_control_and_gate() -> None:
             # control job via gate
             r = sp.run(
                 [str(root / "gateway/gate")],
-                env={**gate_env, "SSH_ORIGINAL_COMMAND": f"control job {job_id}"},
+                env={**gate_control_env, "SSH_ORIGINAL_COMMAND": f"control job {job_id}"},
                 capture_output=True,
                 text=True,
                 check=False,
@@ -477,15 +517,19 @@ def test_control_and_gate() -> None:
             assert r.returncode == 0, r.stderr
             assert json.loads(r.stdout)["jobId"] == job_id
 
-            # arbitrary command rejected
+            # arbitrary command rejected even with control role
             r = sp.run(
                 [str(root / "gateway/gate")],
-                env={**gate_env, "SSH_ORIGINAL_COMMAND": "cat /etc/passwd"},
+                env={**gate_control_env, "SSH_ORIGINAL_COMMAND": "cat /etc/passwd"},
                 capture_output=True,
                 text=True,
                 check=False,
             )
             assert r.returncode == 1
+
+            # prepare_sshd() includes strictly-scoped PermitUserEnvironment
+            serve_src = (root / "gateway/serve").read_text(encoding="utf-8")
+            assert '"PermitUserEnvironment DEVBOX_SSH_ROLE,DEVBOX_CALLER"' in serve_src
 
             # 10. Audit log checks (0600, valid JSONL, zero secrets)
             audit_path = state / "gate-audit.jsonl"
@@ -495,7 +539,39 @@ def test_control_and_gate() -> None:
             assert secret not in audit_text, "Secret leaked into audit log!"
             audit_rows = [json.loads(ln) for ln in audit_text.splitlines() if ln.strip()]
             assert len(audit_rows) >= 5
-            assert any(row.get("caller") == "mac-cli" for row in audit_rows)
+            assert any(row.get("caller") == "mac-admin" for row in audit_rows)
+
+            # 11. Unsafe join-inputs (world-readable file 0644 or dir 0755) rejected by control
+            (state / "policy.json").write_text(
+                json.dumps({"allowed_repos": ["aomi", "product-mono"], "max_managers": 10, "max_creates_per_hour": 10}),
+                encoding="utf-8",
+            )
+            prov_before = len((log_dir / "provision.jsonl").read_text().splitlines())
+            unsafe_file = join_dir / "gh-token"
+            unsafe_file.write_text("fixture-gh-token\n", encoding="utf-8")
+            os.chmod(unsafe_file, 0o644)
+            st, err_body = http_req(
+                control_port,
+                "POST",
+                "/control/provision",
+                {"manager": "unsafe-file-1", "repo": "aomi", "branch": "main"},
+                auth,
+            )
+            assert st == 503, (st, err_body)
+            os.chmod(unsafe_file, 0o600)
+
+            os.chmod(join_dir, 0o755)
+            st, err_body = http_req(
+                control_port,
+                "POST",
+                "/control/provision",
+                {"manager": "unsafe-dir-1", "repo": "aomi", "branch": "main"},
+                auth,
+            )
+            assert st == 503, (st, err_body)
+            os.chmod(join_dir, 0o700)
+            prov_after = len((log_dir / "provision.jsonl").read_text().splitlines())
+            assert prov_after == prov_before, "unsafe join-inputs must never invoke provision"
 
         finally:
             proc.terminate()
@@ -597,9 +673,139 @@ def test_serve_lifecycle_done_cleanup() -> None:
             assert conn.execute("SELECT COUNT(*) FROM reservations WHERE manager='keep-1'").fetchone()[0] == 1
         assert not (log_dir / "t3.jsonl").exists(), "t3 unlink must not run on done --keep"
 
+        # Case 3: Missing root/devbox binary fails BEFORE touching suspended or drain
+        free_port3 = pick_free_port()
+        seed_manager("nodrv-1", "sbx_nodrv_1", free_port3)
+        (root / "devbox").unlink()
+        r3 = sp.run(
+            [str(root / "gateway/serve"), "lifecycle", "stop", "sbx_nodrv_1"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r3.returncode != 0
+        assert "Gateway devbox runtime unavailable" in r3.stderr, r3.stderr
+        with sqlite3.connect(db_path) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM suspended WHERE manager='nodrv-1'").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM drain WHERE manager='nodrv-1'").fetchone()[0] == 0
+
+        # Case 4: bun-based root/devbox without bun on PATH fails BEFORE touching suspended or drain
+        write_exec(root / "devbox", "#!/usr/bin/env bun\nconsole.log('hi')\n")
+        env_no_bun = {**env, "PATH": "/nonexistent-empty-path"}
+        r4 = sp.run(
+            [str(root / "gateway/serve"), "lifecycle", "stop", "sbx_nodrv_1"],
+            env=env_no_bun,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r4.returncode != 0
+        assert "Gateway devbox runtime unavailable" in r4.stderr, r4.stderr
+        with sqlite3.connect(db_path) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM suspended WHERE manager='nodrv-1'").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM drain WHERE manager='nodrv-1'").fetchone()[0] == 0
+
     print("Serve lifecycle done cleanup tests passed")
+
+
+def test_orphan_job_recovery_on_startup() -> None:
+    with tempfile.TemporaryDirectory(prefix="devbox-ctrl-orphan-") as td:
+        tmp = Path(td)
+        root, state, _ = setup_fake_root(tmp)
+        control_port = pick_free_port()
+
+        secret = "orphan-test-secret"
+        key_path = state / "control-internal.key"
+        key_path.write_text(secret + "\n", encoding="utf-8")
+        os.chmod(key_path, 0o600)
+        (state / "approved-image").write_text("img_test_approved_01\n", encoding="utf-8")
+        (state / "policy.json").write_text(
+            json.dumps({"allowed_repos": ["aomi"], "max_managers": 1, "max_creates_per_hour": 5}),
+            encoding="utf-8",
+        )
+
+        # Pre-seed an orphaned running job before starting control daemon
+        orphan_id = "11" * 16
+        now = int(time.time()) - 120
+        with sqlite3.connect(state / "assignments.sqlite") as conn:
+            conn.execute(
+                """CREATE TABLE control_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    action TEXT NOT NULL,
+                    manager TEXT NOT NULL,
+                    sandbox_id TEXT,
+                    idempotency_key TEXT UNIQUE,
+                    status TEXT NOT NULL,
+                    phase TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    caller TEXT NOT NULL,
+                    receipt_json TEXT,
+                    error TEXT
+                )"""
+            )
+            conn.execute(
+                """INSERT INTO control_jobs
+                   (job_id, action, manager, sandbox_id, idempotency_key, status, phase, created_at, updated_at, caller, receipt_json, error)
+                   VALUES (?, 'provision', 'orphan-1', NULL, NULL, 'running', 'provisioning', ?, ?, 'dottie', NULL, NULL)""",
+                (orphan_id, now, now),
+            )
+
+        env = {
+            **os.environ,
+            "DEVBOX_GATEWAY_STATE": str(state),
+            "CONTROL_PORT": str(control_port),
+            "CONTROL_LINK_TIMEOUT_SEC": "5",
+            "CONTROL_LINK_POLL_SEC": "0.1",
+            "PATH": f"{root / 'bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        }
+        proc = sp.Popen(
+            [str(root / "gateway/control")],
+            env=env,
+            stdin=sp.DEVNULL,
+            stdout=sp.PIPE,
+            stderr=sp.PIPE,
+        )
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                with socket.socket() as s:
+                    if s.connect_ex(("127.0.0.1", control_port)) == 0:
+                        break
+                time.sleep(0.05)
+            else:
+                raise AssertionError("control daemon did not start")
+
+            auth = {"X-Devbox-Control-Auth": secret, "X-Devbox-Verified-Caller": "dottie"}
+            st, job = http_req(control_port, "GET", f"/control/jobs/{orphan_id}", headers=auth)
+            assert st == 200, (st, job)
+            assert job["status"] == "failed", job
+            assert job["phase"] == "interrupted", job
+            assert job["error"] == "interrupted by gateway restart", job
+
+            audit_rows = [json.loads(ln) for ln in (state / "gate-audit.jsonl").read_text().splitlines() if ln.strip()]
+            assert any(r.get("action") == "recover_orphaned_jobs" and r.get("count") == 1 for r in audit_rows), audit_rows
+
+            # Orphaned job must no longer block dedupe OR max_managers=1
+            st, res = http_req(
+                control_port,
+                "POST",
+                "/control/provision",
+                {"manager": "orphan-1", "repo": "aomi", "branch": "main"},
+                auth,
+            )
+            assert st == 202, (st, res)
+            assert res["jobId"] != orphan_id, res
+            done = wait_job(control_port, res["jobId"], auth)
+            assert done["status"] == "succeeded", done
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+    print("Orphan job recovery on startup test passed")
 
 
 if __name__ == "__main__":
     test_control_and_gate()
     test_serve_lifecycle_done_cleanup()
+    test_orphan_job_recovery_on_startup()

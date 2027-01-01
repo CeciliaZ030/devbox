@@ -424,6 +424,20 @@ with patch.dict(act["sample"].__globals__, {"cli": fake_act_cli}):
     assert down_idx < ckpt_idx < pause_idx
     assert "stack-off" in cmds[down_idx][5] and "portal-port" in cmds[down_idx][5]
 
+    # 2b) Even if aomi-dev down vm exits non-zero, teardown still touches stack-off, removes portal-port, and succeeds!
+    down_snippet = cmds[down_idx][5]
+    with tempfile.TemporaryDirectory() as tmp:
+        droot = Path(tmp)
+        (droot / ".config/devbox").mkdir(parents=True)
+        (droot / ".config/devbox/portal-port").write_text("4000\n")
+        aomi_stub = droot / "aomi-dev"
+        aomi_stub.write_text("#!/bin/sh\nexit 1\n")
+        aomi_stub.chmod(0o700)
+        denv = {"HOME": tmp, "PATH": tmp + ":/usr/bin:/bin"}
+        assert subprocess.run(["sh", "-ec", down_snippet], env=denv).returncode == 0
+        assert (droot / ".config/devbox/stack-off").is_file()
+        assert not (droot / ".config/devbox/portal-port").exists()
+
     # 3) stack_running with idle age >= 4h but checkpoint fails -> abort pause!
     act_calls.clear()
     fail_checkpoint = True

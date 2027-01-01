@@ -191,6 +191,8 @@ def test_enroll_injects_staged_inputs_and_excludes_claude_for_gateway() -> None:
         (controller_stage / "claude-token").write_text("sk-ant-oat-fixture-claude-1\n")
         (controller_stage / "ts-hostname").write_text("worker-mgr-1\n")
         (controller_stage / "ts-authkey").write_text("tskey-auth-fixture-ts-1\n")
+        for p in controller_stage.iterdir():
+            p.chmod(0o600)
 
         # Mock daytona CLI: executes the remote command against worker_home
         make_executable(
@@ -319,6 +321,38 @@ exec "$@"
         assert not (gw_home / ".devbox-new/claude-token").exists(), (
             "Gateway must NEVER have claude-token staged"
         )
+
+        # 3. World-readable (0644) file inside DEVBOX_JOIN_INPUTS_DIR must be rejected
+        (controller_stage / "gh-token").chmod(0o644)
+        res_bad_file = subprocess.run(
+            [str(enroll_copy), "sbx_worker2", "aomi", "main"],
+            env={
+                "PATH": f"{mock_bin}:/usr/bin:/bin",
+                "DAYTONA_BIN": str(mock_bin / "daytona"),
+                "DEVBOX_JOIN_INPUTS_DIR": str(controller_stage),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_bad_file.returncode != 0, "enroll must reject world-readable staged file (0644)"
+        (controller_stage / "gh-token").chmod(0o600)
+
+        # 4. World-readable (0755) DEVBOX_JOIN_INPUTS_DIR must be rejected
+        controller_stage.chmod(0o755)
+        res_bad_dir = subprocess.run(
+            [str(enroll_copy), "sbx_worker3", "aomi", "main"],
+            env={
+                "PATH": f"{mock_bin}:/usr/bin:/bin",
+                "DAYTONA_BIN": str(mock_bin / "daytona"),
+                "DEVBOX_JOIN_INPUTS_DIR": str(controller_stage),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_bad_dir.returncode != 0, "enroll must reject world-readable join-inputs dir (0755)"
+        controller_stage.chmod(0o700)
 
 
 def main() -> int:

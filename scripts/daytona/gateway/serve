@@ -116,6 +116,15 @@ def route_action(args):
             fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if lifecycle:
                 # A failed preflight must not disturb an active manager's route.
+                devbox_bin = root / "devbox"
+                if not (devbox_bin.is_file() and os.access(devbox_bin, os.X_OK)):
+                    sys.exit("Gateway devbox runtime unavailable")
+                try:
+                    devbox_head = devbox_bin.read_bytes()[:64]
+                except OSError:
+                    sys.exit("Gateway devbox runtime unavailable")
+                if b"bun" in devbox_head and not shutil.which("bun", path=env["PATH"]):
+                    sys.exit("Gateway devbox runtime unavailable")
                 cli = [root / "bin/daytona", "sandbox"]
                 box = json.loads(sp.check_output([*cli, "get", sid, "-o", "json"], timeout=30))
                 labels = box.get("labels") or {}
@@ -249,6 +258,7 @@ def prepare_sshd(ssh_dir):
         "AllowAgentForwarding no",
         "X11Forwarding no",
         "PermitTTY no",
+        "PermitUserEnvironment DEVBOX_SSH_ROLE,DEVBOX_CALLER",
         f"ForceCommand {root / 'gateway/gate'}",
         f"SetEnv DEVBOX_GATEWAY_STATE={state} TS_DOMAIN={ts_domain} CONTROL_PORT={control_port}",
         "",
