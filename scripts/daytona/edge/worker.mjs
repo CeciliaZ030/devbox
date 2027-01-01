@@ -12,6 +12,19 @@ const methods = new Map([
     .map(name => [name, ["GET"]])
 ]);
 
+// T3 signs attachment uploads into the path itself (/api/attachments/upload/<claims>.<signature>),
+// so no query or Authorization header is needed. Allow only POST to one strict token segment.
+const uploadPrefix = "/api/attachments/upload/";
+function signedUpload(request, url) {
+  if (request.method !== "POST" || !url.pathname.startsWith(uploadPrefix)) return false;
+  const token = url.pathname.slice(uploadPrefix.length);
+  if (!/^[A-Za-z0-9._~-]+$/.test(token) || token === "." || token.includes("..")) return false;
+  // Reject encoded separators, dots and backslashes before the URL parser can normalize them.
+  const raw = request.url.slice(url.origin.length).split(/[?#]/, 1)[0];
+  return !/%(?:2f|5c|2e)/i.test(raw) && !raw.includes("..") && !raw.includes("\\") &&
+    raw === url.pathname;
+}
+
 let lease;
 export async function mint(env, port) {
   const response = await fetch("https://api.daytona.com/sandboxes/" + env.SANDBOX_ID + "/access-token", {
@@ -61,7 +74,8 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const allowed = methods.get(url.pathname)?.includes(request.method) ||
-      (request.method === "GET" && /^\/assets\/[a-zA-Z0-9._/-]+$/.test(url.pathname));
+      (request.method === "GET" && /^\/assets\/[a-zA-Z0-9._/-]+$/.test(url.pathname)) ||
+      signedUpload(request, url);
     if (!allowed || url.origin !== "https://" + env.EDGE_HOST ||
         [...url.searchParams.keys()].some(k => k.toLowerCase().startsWith("daytona_")))
       return new Response(null, {status: 404});

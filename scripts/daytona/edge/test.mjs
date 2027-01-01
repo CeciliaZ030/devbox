@@ -142,3 +142,52 @@ try {
 assert.deepEqual(warnings.flat().sort(), ["MCP 400: method 0000", "MCP 400: non-json 0111",
   "MCP 400: other 0000", "MCP 400: session 0000"]);
 console.log("Worker fixture passed");
+
+// Signed attachment upload: POST only, one claims.signature segment, no traversal.
+{
+  const seen = [];
+  globalThis.fetch = async (target, init) => {
+    if (target === "https://api.daytona.com/sandboxes/sbx_fixture/access-token") {
+      return Response.json({access_token:"test-only", operations:[], ports:[18081],
+        expires_at:new Date(Date.now()+600000).toISOString()});
+    }
+    seen.push({target, method: init.method, type: init.headers.get("content-type"),
+      auth: init.headers.get("X-T3-Edge-Authorization"), body: await new Response(init.body).text()});
+    return new Response("Not Found", {status:404, headers:{"content-type":"text/plain"}});
+  };
+  const token = "eyJ2ZXJzaW9uIjoxfQ.t8r5Nv4Kt2GuZUFh9QfBjHOL6vP5yTG6UZqkvgJFYtY";
+  const up = (path, method="POST") => worker.fetch(new Request("https://"+env.EDGE_HOST+path,
+    {method, headers:{"content-type":"image/jpeg", authorization:"Bearer nope"}, ...(method==="POST"?{body:"jpegbytes"}:{})}), env);
+  const ok = await up("/api/attachments/upload/" + token);
+  assert.equal(ok.status, 404);
+  assert.equal(await ok.text(), "Not Found");
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].target, env.PREVIEW_ORIGIN + "/api/attachments/upload/" + token);
+  assert.equal(seen[0].method, "POST");
+  assert.equal(seen[0].type, "image/jpeg");
+  assert.equal(seen[0].auth, null);
+  assert.equal(seen[0].body, "jpegbytes");
+  for (const method of ["GET", "PUT", "DELETE", "HEAD"]) {
+    assert.equal((await up("/api/attachments/upload/" + token, method)).status, 404, method);
+  }
+  for (const path of [
+    "/api/attachments/upload/", "/api/attachments/upload",
+    "/api/attachments/upload/../mcp",
+    "/api/attachments/upload/%2e%2e/mcp", "/api/attachments/upload/a%2Fb.sig",
+    "/api/attachments/upload/a%2fb.sig", "/api/attachments/upload/a.b%2f..%2fmcp",
+    "/api/attachments/upload/a.b/extra", "/api/attachments/upload//a.b",
+    "/api/attachments/upload/a%5Cb.sig", "/api/attachments/upload/%61.%62",
+    "/api/attachments/uploads/a.b", "/api/attachments/upload/a.b?daytona_token=x", "/api/foo",
+  ]) {
+    assert.equal((await up(path)).status, 404, path);
+  }
+  // An unsigned or malformed single segment is forwarded so T3 itself rejects it.
+  for (const path of ["/api/attachments/upload/x", "/api/attachments/upload/a.b.c"]) {
+    const before = seen.length;
+    assert.equal((await up(path)).status, 404, path);
+    assert.equal(seen.length, before + 1, path);
+    assert.equal(seen.at(-1).target, env.PREVIEW_ORIGIN + path);
+  }
+  assert.equal(seen.length, 3, "blocked upload requests must not reach the preview");
+  console.log("Upload route fixture passed");
+}
