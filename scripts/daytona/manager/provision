@@ -19,11 +19,34 @@ ENROLL = ROOT / "manager/enroll"
 SERVE = ROOT / "gateway/serve"
 PROTECTED = {"sbx_2oijUEiUivQFsfo19Xt8Dv-us-east-ash-1",
              "sbx_ChaRhuHJij6N7DAHiuUHPg-us-east-ric-1"}
+PRIVATE_PREVIEW_URL_RE = re.compile(
+    r"^https://3773-[a-f0-9-]+\.[a-z0-9-]+\.daytonaproxy[0-9]*\.net/?$"
+)
 
 
 def require(ok, message):
     if not ok:
         raise SystemExit(message)
+
+
+def parse_private_preview_url(exposed):
+    require(isinstance(exposed, dict), "Unexpected port expose receipt")
+    require(exposed.get("public") is False, "Refusing public preview URL")
+    exposed_port = exposed.get("port")
+    require(type(exposed_port) is int and exposed_port == 3773, "Unexpected exposed preview port")
+    raw_url = exposed.get("url")
+    require(isinstance(raw_url, str) and PRIVATE_PREVIEW_URL_RE.fullmatch(raw_url),
+            "Unexpected or signed preview URL")
+    return raw_url.rstrip("/")
+
+
+def ensure_assignments_schema(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS assignments (
+        manager TEXT PRIMARY KEY, sandbox TEXT UNIQUE NOT NULL, port INTEGER UNIQUE NOT NULL,
+        browser_url TEXT)""")
+    cols = {row[1] for row in db.execute("PRAGMA table_info(assignments)").fetchall()}
+    if "browser_url" not in cols:
+        db.execute("ALTER TABLE assignments ADD COLUMN browser_url TEXT")
 
 
 def call(*args, timeout=360, env=None):
@@ -39,8 +62,7 @@ def api(*args):
 def reserve(db, manager, name, port, image, repo, branch):
     with db:
         db.execute("BEGIN IMMEDIATE")
-        db.execute("""CREATE TABLE IF NOT EXISTS assignments (
-            manager TEXT PRIMARY KEY, sandbox TEXT UNIQUE NOT NULL, port INTEGER UNIQUE NOT NULL)""")
+        ensure_assignments_schema(db)
         db.execute("""CREATE TABLE IF NOT EXISTS reservations (
             manager TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, port INTEGER UNIQUE NOT NULL,
             sandbox TEXT UNIQUE, phase TEXT NOT NULL)""")
@@ -240,6 +262,7 @@ def provision(manager, repo=None, branch=None):
     archive_info = json.loads(archive_raw.decode().strip()) if archive_raw and archive_raw.strip() else {}
     t3_env_id = archive_info.get("t3EnvironmentId") or ""
     archive_status = archive_info.get("archiveStatus") or "skipped"
+    browser_url = parse_private_preview_url(api("port", "expose", sid, "3773"))
     try:
         project = call(CLI, "sandbox", "exec", sid, "--", "python3", "-I", "-c",
                        PROJECT, repo, manager).decode().strip()
@@ -248,7 +271,7 @@ def provision(manager, repo=None, branch=None):
     require(re.fullmatch(r"[a-zA-Z0-9._:-]{1,160}", project), "Unexpected T3 project receipt")
     with db:
         db.execute("UPDATE reservations SET phase='ready' WHERE manager=? AND sandbox=?", (manager, sid))
-    call(SERVE, "add", manager, sid, str(port))
+    call(SERVE, "add", manager, sid, str(port), browser_url)
     if os.environ.get("DEVBOX_PROVISION_JSON") == "1":
         print(json.dumps({
             "manager": manager,
@@ -259,6 +282,7 @@ def provision(manager, repo=None, branch=None):
             "tsHostname": ts_hostname,
             "routineActive": routine == b"routine-verified",
             "archiveStatus": archive_status,
+            "browserUrl": browser_url,
         }, separators=(",", ":")))
     else:
         if routine == b"routine-pending":

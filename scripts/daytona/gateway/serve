@@ -44,6 +44,20 @@ base = state / "t3"
 env = dict(HOME=str(Path.home()), PATH=str(root / "bin") + ":" + os.environ["PATH"],
            DEVBOX_GATEWAY_STATE=str(state), T3CODE_HOME=str(base))
 db = state / "assignments.sqlite"
+PRIVATE_PREVIEW_URL_RE = re.compile(
+    r"^https://3773-[a-f0-9-]+\.[a-z0-9-]+\.daytonaproxy[0-9]*\.net/?$"
+)
+
+
+def ensure_assignments_schema(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS assignments (
+        manager TEXT PRIMARY KEY, sandbox TEXT UNIQUE NOT NULL, port INTEGER UNIQUE NOT NULL,
+        browser_url TEXT)""")
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(assignments)").fetchall()}
+    if "browser_url" not in cols:
+        conn.execute("ALTER TABLE assignments ADD COLUMN browser_url TEXT")
+
+
 def pause_table(conn):
     conn.execute("CREATE TABLE IF NOT EXISTS suspended (manager TEXT PRIMARY KEY)")
 
@@ -154,6 +168,13 @@ def route_action(args):
                 if conn.execute("SELECT 1 FROM drain JOIN suspended USING(manager) WHERE manager=? AND ticket=? AND closed=1",
                                 (manager, ticket)).fetchone() and listener_closed(number):
                     if lifecycle:
+                        if verb in ("stop", "done"):
+                            try:
+                                sp.run([*cli, "port", "unexpose", sid, "3773"],
+                                       stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
+                                       timeout=30, check=False)
+                            except (OSError, sp.SubprocessError):
+                                pass
                         # Keep the lock across the second active check and handoff.
                         sp.run([root / "devbox", *args], check=True)
                         if verb == "done" and "--keep" not in flags:
@@ -171,9 +192,14 @@ if sys.argv[1:2] in (["suspend"], ["resume"], ["lifecycle"]):
     sys.exit(0)
 
 if sys.argv[1:]:
-    if len(sys.argv) != 5 or sys.argv[1] != "add":
-        sys.exit("usage: serve [add MANAGER_ID SANDBOX_ID LOCAL_PORT]")
-    manager, box, local = sys.argv[2:]
+    if len(sys.argv) not in (5, 6) or sys.argv[1] != "add":
+        sys.exit("usage: serve [add MANAGER_ID SANDBOX_ID LOCAL_PORT [BROWSER_URL]]")
+    manager, box, local = sys.argv[2:5]
+    browser_url = sys.argv[5] if len(sys.argv) == 6 else None
+    if browser_url is not None:
+        if not PRIVATE_PREVIEW_URL_RE.fullmatch(browser_url):
+            sys.exit("Invalid browser URL")
+        browser_url = browser_url.rstrip("/")
     if not (re.fullmatch(r"[a-zA-Z0-9._:-]{1,200}", manager)
             and re.fullmatch(r"sbx_[a-zA-Z0-9_-]+", box)
             and re.fullmatch(r"[1-9][0-9]{3,4}", local)
@@ -186,9 +212,16 @@ if sys.argv[1:]:
                 WHERE manager=? OR sandbox=? OR port=?""", (manager, box, int(local))).fetchall()
             if reservations != [(manager, box, int(local), "ready")]:
                 sys.exit("Missing, conflicting or incomplete reservation")
-        conn.execute("""CREATE TABLE IF NOT EXISTS assignments (
-            manager TEXT PRIMARY KEY, sandbox TEXT UNIQUE NOT NULL, port INTEGER UNIQUE NOT NULL)""")
-        conn.execute("INSERT OR IGNORE INTO assignments VALUES (?, ?, ?)", (manager, box, int(local)))
+        ensure_assignments_schema(conn)
+        conn.execute(
+            "INSERT OR IGNORE INTO assignments (manager, sandbox, port, browser_url) VALUES (?, ?, ?, ?)",
+            (manager, box, int(local), browser_url),
+        )
+        if browser_url is not None:
+            conn.execute(
+                "UPDATE assignments SET browser_url=? WHERE manager=? AND sandbox=? AND port=?",
+                (browser_url, manager, box, int(local)),
+            )
         if not conn.execute("SELECT 1 FROM assignments WHERE manager=? AND sandbox=? AND port=?",
                             (manager, box, int(local))).fetchone():
             sys.exit("Assignment conflict")
@@ -196,8 +229,7 @@ if sys.argv[1:]:
 
 with sqlite3.connect(db) as conn:
     pause_table(conn)
-    conn.execute("""CREATE TABLE IF NOT EXISTS assignments (
-        manager TEXT PRIMARY KEY, sandbox TEXT UNIQUE NOT NULL, port INTEGER UNIQUE NOT NULL)""")
+    ensure_assignments_schema(conn)
 lock = (state / "supervisor.lock").open("a")
 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 settings = base / "userdata/settings.json"
