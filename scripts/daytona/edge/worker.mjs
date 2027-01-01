@@ -38,7 +38,9 @@ const controlRoutes = [
 
 function matchControlRoute(request, url) {
   if (!url.pathname.startsWith("/control/")) return null;
-  if (url.search) return null;
+  if (url.search && !(request.method === "GET" && url.pathname === "/control/managers" && url.search === "?format=html")) {
+    return null;
+  }
   const raw = request.url.slice(url.origin.length).split(/[?#]/, 1)[0];
   if (/%(?:2f|5c|2e)/i.test(raw) || raw.includes("..") || raw.includes("\\") || raw !== url.pathname) {
     return null;

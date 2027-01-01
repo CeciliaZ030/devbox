@@ -302,6 +302,10 @@ console.log("Worker fixture passed");
     ["insufficient scope", "/control/provision", "POST", { "X-Devbox-Caller": "reader", "X-Devbox-Timestamp": nowTs, "X-Devbox-Signature": readerSig }, provBody, 403],
     ["bad job id", "/control/jobs/not-hex", "GET", {}, undefined, 404],
     ["query string", "/control/managers?foo=bar", "GET", {}, undefined, 404],
+    ["bad format query", "/control/managers?format=xml", "GET", {}, undefined, 404],
+    ["daytona query on html", "/control/managers?format=html&daytona_token=x", "GET", {}, undefined, 404],
+    ["format query on provision", "/control/provision?format=html", "POST", {}, "{}", 404],
+    ["unauth html picker", "/control/managers?format=html", "GET", {}, undefined, 401],
     ["encoded slash", "/control/managers/alpha%2Fstop", "POST", {}, "{}", 404],
     ["wrong method", "/control/managers", "POST", {}, "{}", 404],
   ]) {
@@ -318,12 +322,14 @@ console.log("Worker fixture passed");
     ["POST", "/control/provision/resume", JSON.stringify({ manager: "alpha-1" })],
     ["GET", "/control/jobs/" + jobId, ""],
     ["GET", "/control/managers", ""],
+    ["GET", "/control/managers?format=html", ""],
     ["POST", "/control/managers/alpha-1/stop", "{}"],
     ["POST", "/control/managers/sbx_abc123/resume", "{}"],
     ["POST", "/control/managers/alpha-1/done", JSON.stringify({ keep: true })],
   ];
   for (const [method, path, bodyStr] of validCases) {
-    const sig = await signControl("dottie-secret-fixture", nowTs, method, path, bodyStr);
+    const pathname = path.split("?", 1)[0];
+    const sig = await signControl("dottie-secret-fixture", nowTs, method, pathname, bodyStr);
     const res = await worker.fetch(new Request("https://" + controlEnv.EDGE_HOST + path, {
       method,
       headers: {

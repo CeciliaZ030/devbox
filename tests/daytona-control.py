@@ -32,7 +32,7 @@ def write_exec(path: Path, content: str) -> None:
     os.chmod(path, 0o755)
 
 
-def http_req(port: int, method: str, path: str, body: dict | None = None, headers: dict | None = None):
+def http_req_raw(port: int, method: str, path: str, body: dict | None = None, headers: dict | None = None):
     hdrs = dict(headers or {})
     raw = None
     if body is not None:
@@ -44,9 +44,14 @@ def http_req(port: int, method: str, path: str, body: dict | None = None, header
         conn.request(method, path, body=raw, headers=hdrs)
         res = conn.getresponse()
         data = res.read().decode("utf-8")
-        return res.status, json.loads(data) if data.strip() else None
+        return res.status, dict(res.getheaders()), data
     finally:
         conn.close()
+
+
+def http_req(port: int, method: str, path: str, body: dict | None = None, headers: dict | None = None):
+    status, _, data = http_req_raw(port, method, path, body=body, headers=headers)
+    return status, json.loads(data) if data.strip() else None
 
 
 def wait_job(port: int, job_id: str, auth_headers: dict, timeout: float = 10.0) -> dict:
@@ -117,13 +122,17 @@ else:
     sid = f"sbx_{{manager.replace('-', '_')}}"
     port = 21000 + (abs(hash(manager)) % 1000)
 
+browser_url = f"https://3773-{{port:04x}}-abcd.ric-1.daytonaproxy03.net"
 with sqlite3.connect(state / "assignments.sqlite") as conn:
-    conn.execute("CREATE TABLE IF NOT EXISTS assignments (manager TEXT PRIMARY KEY, sandbox TEXT UNIQUE NOT NULL, port INTEGER UNIQUE NOT NULL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS assignments (manager TEXT PRIMARY KEY, sandbox TEXT UNIQUE NOT NULL, port INTEGER UNIQUE NOT NULL, browser_url TEXT)")
+    cols = {{row[1] for row in conn.execute("PRAGMA table_info(assignments)").fetchall()}}
+    if "browser_url" not in cols:
+        conn.execute("ALTER TABLE assignments ADD COLUMN browser_url TEXT")
     conn.execute("CREATE TABLE IF NOT EXISTS reservations (manager TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, port INTEGER UNIQUE NOT NULL, sandbox TEXT UNIQUE, phase TEXT NOT NULL)")
-    conn.execute("INSERT OR REPLACE INTO assignments VALUES (?, ?, ?)", (manager, sid, port))
+    conn.execute("INSERT OR REPLACE INTO assignments (manager, sandbox, port, browser_url) VALUES (?, ?, ?, ?)", (manager, sid, port, browser_url))
     conn.execute("INSERT OR REPLACE INTO reservations VALUES (?, ?, ?, ?, 'ready')", (manager, "mgr-" + manager, port, sid))
 
-print(json.dumps({{"manager": manager, "sandboxId": sid, "port": port, "projectId": "proj-" + manager}}))
+print(json.dumps({{"manager": manager, "sandboxId": sid, "port": port, "projectId": "proj-" + manager, "browserUrl": browser_url}}))
 """,
     )
 
@@ -175,6 +184,12 @@ import json, sys
 from pathlib import Path
 
 args = sys.argv[1:]
+with Path({str(log_dir / "daytona.jsonl")!r}).open("a") as fh:
+    fh.write(json.dumps(args) + "\\n")
+if len(args) >= 4 and args[:3] == ["sandbox", "port", "unexpose"]:
+    if Path({str(log_dir / "fail-unexpose.flag")!r}).is_file():
+        sys.exit(1)
+    sys.exit(0)
 if len(args) >= 4 and args[:2] == ["sandbox", "get"]:
     sid = args[2]
     manager = Path({str(log_dir / "daytona-manager.txt")!r}).read_text().strip() if Path({str(log_dir / "daytona-manager.txt")!r}).is_file() else "alpha-1"
@@ -309,6 +324,7 @@ def test_control_and_gate() -> None:
             assert receipt["sandboxId"] == "sbx_alpha_1"
             assert receipt["t3EnvironmentId"] == "env-alpha-1"
             assert receipt["tsHostname"] == "devbox-alpha-1"
+            assert receipt["browserUrl"].startswith("https://3773-") and receipt["browserUrl"].endswith(".ric-1.daytonaproxy03.net"), receipt
             assert receipt["archive"]["healthy"] is True
             assert receipt["providers"]["t3Ready"] is True
 
@@ -383,12 +399,42 @@ def test_control_and_gate() -> None:
             done_r = wait_job(control_port, res_r["jobId"], auth)
             assert done_r["status"] == "succeeded", done_r
 
-            # 7. GET /control/managers
+            # 7. GET /control/managers (JSON + HTML fleet picker)
             st, mgrs = http_req(control_port, "GET", "/control/managers", headers=auth)
             assert st == 200, (st, mgrs)
             names = [m["manager"] for m in mgrs["managers"]]
             assert names == ["alpha-1", "beta-2"], mgrs
             assert mgrs["managers"][0]["t3EnvironmentId"] == "env-alpha-1"
+            assert mgrs["managers"][0]["browserUrl"] == "https://3773-5277-abcd.ric-1.daytonaproxy03.net", mgrs
+
+            st_html, hdrs_html, body_html = http_req_raw(control_port, "GET", "/control/managers?format=html", headers=auth)
+            assert st_html == 200, (st_html, body_html)
+            hdrs_lower = {k.lower(): v for k, v in hdrs_html.items()}
+            assert "text/html" in hdrs_lower.get("content-type", ""), hdrs_lower
+            assert hdrs_lower.get("cache-control") == "no-store", hdrs_lower
+            assert "default-src 'none'" in hdrs_lower.get("content-security-policy", ""), hdrs_lower
+            assert 'href="https://3773-5277-abcd.ric-1.daytonaproxy03.net"' in body_html, body_html
+            assert secret not in body_html, "Secret leaked into HTML fleet picker!"
+
+            # Arbitrary query params remain 404
+            st_bad_q, _ = http_req(control_port, "GET", "/control/managers?format=xml", headers=auth)
+            assert st_bad_q == 404, st_bad_q
+
+            # XSS escape & unsafe browser_url rejection in HTML fleet picker
+            with sqlite3.connect(state / "assignments.sqlite") as conn:
+                conn.execute(
+                    "INSERT INTO assignments (manager, sandbox, port, browser_url) VALUES (?, ?, ?, ?)",
+                    ('xss<script>"1', "sbx_xss<b>1</b>", 29999, "javascript:alert(1)"),
+                )
+            try:
+                st_xss, _, body_xss = http_req_raw(control_port, "GET", "/control/managers?format=html", headers=auth)
+                assert st_xss == 200, st_xss
+                assert "<script>" not in body_xss and "<b>1</b>" not in body_xss, body_xss
+                assert "&lt;script&gt;&quot;1" in body_xss, body_xss
+                assert "javascript:alert" not in body_xss, body_xss
+            finally:
+                with sqlite3.connect(state / "assignments.sqlite") as conn:
+                    conn.execute("DELETE FROM assignments WHERE port=29999")
 
             # 8. Unknown job -> 404; unknown manager lifecycle -> 404
             st, _ = http_req(control_port, "GET", "/control/jobs/" + "a" * 32, headers=auth)
@@ -596,7 +642,7 @@ def test_serve_lifecycle_done_cleanup() -> None:
                 conn.execute("CREATE TABLE IF NOT EXISTS enrollment_plans (manager TEXT PRIMARY KEY, image TEXT NOT NULL, repo TEXT NOT NULL, branch TEXT NOT NULL)")
                 conn.execute("CREATE TABLE IF NOT EXISTS suspended (manager TEXT PRIMARY KEY)")
                 conn.execute("CREATE TABLE IF NOT EXISTS drain (manager TEXT PRIMARY KEY, ticket TEXT, closed INTEGER)")
-                conn.execute("INSERT OR REPLACE INTO assignments VALUES (?, ?, ?)", (manager, sid, port))
+                conn.execute("INSERT OR REPLACE INTO assignments (manager, sandbox, port) VALUES (?, ?, ?)", (manager, sid, port))
                 conn.execute("INSERT OR REPLACE INTO reservations VALUES (?, ?, ?, ?, 'ready')", (manager, "mgr-" + manager, port, sid))
                 conn.execute("INSERT OR REPLACE INTO enrollment_plans VALUES (?, 'img_1', 'aomi', 'main')", (manager,))
 
@@ -615,7 +661,27 @@ def test_serve_lifecycle_done_cleanup() -> None:
             "PATH": f"{root / 'bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}",
         }
 
-        # Case 1: lifecycle done --yes (NOT --keep) -> cleans up SQLite + unlinks T3
+        # Case 0: serve add migrates legacy 3-column assignments table, persists browser_url, rejects invalid URLs
+        legacy_port = pick_free_port()
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("CREATE TABLE assignments (manager TEXT PRIMARY KEY, sandbox TEXT UNIQUE NOT NULL, port INTEGER UNIQUE NOT NULL)")
+            conn.execute("CREATE TABLE reservations (manager TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, port INTEGER UNIQUE NOT NULL, sandbox TEXT UNIQUE, phase TEXT NOT NULL)")
+            conn.execute("INSERT INTO reservations VALUES ('mig-1', 'mgr-mig-1', ?, 'sbx_mig_1', 'ready')", (legacy_port,))
+        r_bad_url = sp.run(
+            [str(root / "gateway/serve"), "add", "mig-1", "sbx_mig_1", str(legacy_port), "https://3773-abc.ric-1.daytonaproxy03.net?daytona_token=x"],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        assert r_bad_url.returncode != 0, "Signed browser URL must be rejected by serve add"
+        r_mig = sp.run(
+            [str(root / "gateway/serve"), "add", "mig-1", "sbx_mig_1", str(legacy_port), "https://3773-abc123.ric-1.daytonaproxy03.net/"],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        assert r_mig.returncode == 0, (r_mig.stdout, r_mig.stderr)
+        with sqlite3.connect(db_path) as conn:
+            row = conn.execute("SELECT browser_url FROM assignments WHERE manager='mig-1'").fetchone()
+            assert row == ("https://3773-abc123.ric-1.daytonaproxy03.net",), row
+
+        # Case 1: lifecycle done --yes (NOT --keep) -> best-effort unexpose 3773 + cleans up SQLite + unlinks T3
         free_port = pick_free_port()
         seed_manager("clean-1", "sbx_clean_1", free_port)
         (state / "fake-t3-envs.json").write_text(
@@ -648,8 +714,35 @@ def test_serve_lifecycle_done_cleanup() -> None:
                 cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl} WHERE manager='clean-1'").fetchone()[0]
                 assert cnt == 0, f"Row left in {tbl}"
 
+        daytona_calls = [json.loads(ln) for ln in (log_dir / "daytona.jsonl").read_text().splitlines()]
+        assert ["sandbox", "port", "unexpose", "sbx_clean_1", "3773"] in daytona_calls, daytona_calls
+
         t3_calls = [json.loads(ln) for ln in (log_dir / "t3.jsonl").read_text().splitlines()]
         assert ["environment", "unlink", "env-clean-1"] in t3_calls, t3_calls
+
+        # Case 1b: lifecycle stop calls best-effort port unexpose 3773 even when unexpose exits non-zero
+        (log_dir / "daytona.jsonl").unlink()
+        (log_dir / "fail-unexpose.flag").write_text("1", encoding="utf-8")
+        stop_port = pick_free_port()
+        seed_manager("stop-1", "sbx_stop_1", stop_port)
+        stop_ev_s = threading.Event()
+        ts = threading.Thread(target=ack_drain_bg, args=("stop-1", stop_ev_s), daemon=True)
+        ts.start()
+        try:
+            rs = sp.run(
+                [str(root / "gateway/serve"), "lifecycle", "stop", "sbx_stop_1"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        finally:
+            stop_ev_s.set()
+            ts.join(timeout=2)
+            (log_dir / "fail-unexpose.flag").unlink()
+        assert rs.returncode == 0, (rs.stdout, rs.stderr)
+        daytona_calls_stop = [json.loads(ln) for ln in (log_dir / "daytona.jsonl").read_text().splitlines()]
+        assert ["sandbox", "port", "unexpose", "sbx_stop_1", "3773"] in daytona_calls_stop, daytona_calls_stop
 
         # Case 2: lifecycle done --yes --keep -> preserves SQLite rows & does NOT unlink T3
         (log_dir / "t3.jsonl").unlink()

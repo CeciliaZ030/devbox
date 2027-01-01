@@ -12,12 +12,20 @@ mod = runpy.run_path("provision")
 provision = mod["provision"]
 calls = []
 statuses = []
+port_expose_reply = {
+    "port": 3773,
+    "url": "https://3773-abcdef01-2345.ric-1.daytonaproxy03.net/",
+    "public": False,
+}
 def fixture(*args):
     calls.append(args)
     if args[0] == "list":
         return {"incomplete": False, "items":[]}
     if args[0] == "create":
         return {"id": target}
+    if args[0] == "port":
+        assert args == ("port", "expose", target, "3773"), args
+        return port_expose_reply
     create = next(a for a in calls if a[0] == "create")
     return dict(id=target, region_id=region, name=create[create.index("--name")+1], image={"id":"img_fixture"},
                 labels=dict(managed_by="devbox", request_id=owner, manager_id=owner),
@@ -101,12 +109,32 @@ with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
     project_ready = True
     provision(owner)
     assert sum(c[1:] == (target,"aomi","work/eval") for c in calls)==3
-    assert mod["PROJECT"] in calls[-2] and mod["ARCHIVE_INSTALL"] in calls[-3] and "ready &&" in calls[-4][-1]
+    assert mod["PROJECT"] in calls[-2] and calls[-3] == ("port", "expose", target, "3773")
+    assert mod["ARCHIVE_INSTALL"] in calls[-4] and "ready &&" in calls[-5][-1]
     assert calls[-1][1:4] == ("add",owner,target)
+    assert calls[-1][5] == "https://3773-abcdef01-2345.ric-1.daytonaproxy03.net"
     assert enroll_envs and enroll_envs[-1].get("DEVBOX_TS_HOSTNAME") == "devbox-eval"
     rejected(owner)
     rejected("swig-archive","aomi","main")
     assert sum(c[0]=="create" for c in calls)==1
+    # Reject public, wrong-port, signed, or non-daytonaproxy preview URLs (fail-closed).
+    parse_url = mod["parse_private_preview_url"]
+    assert parse_url({"port": 3773, "url": "https://3773-0123abcd.ric-1.daytonaproxy03.net/", "public": False}) == "https://3773-0123abcd.ric-1.daytonaproxy03.net"
+    for bad_expose in [
+        {"port": 3773, "url": "https://3773-0123abcd.ric-1.daytonaproxy03.net", "public": True},
+        {"port": 3773, "url": "https://3773-0123abcd.ric-1.daytonaproxy03.net"},
+        {"port": 3774, "url": "https://3773-0123abcd.ric-1.daytonaproxy03.net", "public": False},
+        {"port": True, "url": "https://3773-0123abcd.ric-1.daytonaproxy03.net", "public": False},
+        {"port": 3773, "url": "https://3773-0123abcd.ric-1.daytonaproxy03.net?daytona_token=signed", "public": False},
+        {"port": 3773, "url": "https://3773-0123abcd.ric-1.daytonaproxy03.net/?token=signed", "public": False},
+        {"port": 3773, "url": "https://18081-0123abcd.ric-1.daytonaproxy03.net", "public": False},
+        {"port": 3773, "url": "https://evil.example.com", "public": False},
+    ]:
+        try:
+            parse_url(bad_expose)
+            raise AssertionError(f"Expected rejection for {bad_expose}")
+        except SystemExit:
+            pass
     print("Mock-only manager fixture passed")
 
 # Exercise approved-image fallback, DEVBOX_JOIN_INPUTS_DIR preservation, DEVBOX_PROVISION_JSON=1,
@@ -148,6 +176,7 @@ with tempfile.TemporaryDirectory() as tmp:
             "tsHostname": "devbox-eval",
             "routineActive": False,
             "archiveStatus": "healthy",
+            "browserUrl": "https://3773-abcdef01-2345.ric-1.daytonaproxy03.net",
         }
         assert enroll_envs[-1].get("DEVBOX_JOIN_INPUTS_DIR") == "/tmp/fake-inputs"
         assert enroll_envs[-1].get("DEVBOX_TS_HOSTNAME") == "devbox-eval"

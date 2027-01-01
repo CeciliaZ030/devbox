@@ -8,6 +8,7 @@ $DEVBOX_GATEWAY_STATE/control-internal.key.
 from datetime import datetime, timezone
 import fcntl
 import hmac
+import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -36,6 +37,9 @@ BRANCH_RE = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,239}$")
 JOB_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 IDEMPOTENCY_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,128}$")
 CALLER_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,64}$")
+PRIVATE_PREVIEW_URL_RE = re.compile(
+    r"^https://3773-[a-f0-9-]+\.[a-z0-9-]+\.daytonaproxy[0-9]*\.net/?$"
+)
 RESERVED_MANAGERS = frozenset({"swig-archive", "gateway", "swig"})
 
 DEFAULT_POLICY = {
@@ -148,9 +152,13 @@ def ensure_tables(conn: sqlite3.Connection) -> None:
         """CREATE TABLE IF NOT EXISTS assignments (
             manager TEXT PRIMARY KEY,
             sandbox TEXT UNIQUE NOT NULL,
-            port INTEGER UNIQUE NOT NULL
+            port INTEGER UNIQUE NOT NULL,
+            browser_url TEXT
         )"""
     )
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(assignments)").fetchall()}
+    if "browser_url" not in cols:
+        conn.execute("ALTER TABLE assignments ADD COLUMN browser_url TEXT")
     conn.execute(
         """CREATE TABLE IF NOT EXISTS control_jobs (
             job_id TEXT PRIMARY KEY,
@@ -465,6 +473,42 @@ def wait_for_t3_link(manager: str, port: int | None) -> dict | None:
         time.sleep(min(LINK_POLL_SEC, max(0.05, deadline - time.monotonic())))
 
 
+def normalize_browser_url(value: object) -> str | None:
+    if isinstance(value, str) and PRIVATE_PREVIEW_URL_RE.fullmatch(value):
+        return value.rstrip("/")
+    return None
+
+
+def render_managers_html(managers: list[dict]) -> str:
+    rows = []
+    for rec in managers:
+        mgr = html.escape(str(rec.get("manager") or ""), quote=True)
+        sid = html.escape(str(rec.get("sandboxId") or ""), quote=True)
+        status = "suspended" if rec.get("suspended") else str(rec.get("phase") or "unknown")
+        status_esc = html.escape(status, quote=True)
+        url = normalize_browser_url(rec.get("browserUrl"))
+        if url:
+            url_esc = html.escape(url, quote=True)
+            link = f'<a href="{url_esc}" target="_blank" rel="noopener noreferrer">{url_esc}</a>'
+        else:
+            link = "&mdash;"
+        rows.append(
+            f"<tr><td>{mgr}</td><td>{status_esc}</td><td><code>{sid}</code></td><td>{link}</td></tr>"
+        )
+    body_rows = "\n".join(rows) if rows else '<tr><td colspan="4">No active managers</td></tr>'
+    return (
+        "<!doctype html>\n"
+        '<html lang="en"><head><meta charset="utf-8">'
+        "<title>Devbox Fleet</title>"
+        "<style>body{font-family:system-ui,sans-serif;margin:2rem;color:#111}"
+        "table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.5rem .75rem;border-bottom:1px solid #ddd}"
+        "code{font-size:.9em}</style></head>"
+        "<body><h1>Devbox Fleet</h1>"
+        "<table><thead><tr><th>Manager</th><th>Status</th><th>Sandbox</th><th>Browser</th></tr></thead>"
+        f"<tbody>\n{body_rows}\n</tbody></table></body></html>\n"
+    )
+
+
 def run_provision_job(
     job_id: str,
     caller: str,
@@ -503,7 +547,19 @@ def run_provision_job(
         audit_log({"caller": caller, "action": action, "manager": manager, "jobId": job_id, "outcome": "failed"})
         return
 
-    sid, port, project_id, _ = parse_provision_output(res.stdout, manager)
+    sid, port, project_id, extra = parse_provision_output(res.stdout, manager)
+    browser_url = normalize_browser_url(extra.get("browserUrl"))
+    if browser_url is None:
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                ensure_tables(conn)
+                row = conn.execute(
+                    "SELECT browser_url FROM assignments WHERE manager=?", (manager,)
+                ).fetchone()
+                if row:
+                    browser_url = normalize_browser_url(row[0])
+        except sqlite3.Error:
+            pass
     update_job(job_id, phase="linking", sandbox_id=sid)
 
     linked = wait_for_t3_link(manager, port)
@@ -515,6 +571,7 @@ def run_provision_job(
             "projectId": project_id,
             "tsHostname": f"devbox-{manager}",
             "t3EnvironmentId": None,
+            "browserUrl": browser_url,
         }
         update_job(
             job_id,
@@ -539,6 +596,7 @@ def run_provision_job(
         "t3EnvironmentId": linked.get("environmentId"),
         "t3Label": linked.get("label") or linked.get("name"),
         "t3ExpiresAt": linked.get("expiresAt"),
+        "browserUrl": browser_url,
         "archive": archive_status,
         "providers": provider_status,
     }
@@ -608,6 +666,18 @@ class ControlHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def send_html(self, status: int, doc: str) -> None:
+        raw = doc.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
     def authenticate(self) -> str | None:
         expected = read_internal_key()
         if not expected:
@@ -653,11 +723,14 @@ class ControlHandler(BaseHTTPRequestHandler):
         caller = self.authenticate()
         if caller is None:
             return
+        if self.path == "/control/managers":
+            self.handle_list_managers(caller, html_mode=False)
+            return
+        if self.path == "/control/managers?format=html":
+            self.handle_list_managers(caller, html_mode=True)
+            return
         if "?" in self.path:
             self.send_json(404, {"error": "Not found"})
-            return
-        if self.path == "/control/managers":
-            self.handle_list_managers(caller)
             return
         m = JOB_PATH_RE.fullmatch(self.path)
         if m:
@@ -716,15 +789,15 @@ class ControlHandler(BaseHTTPRequestHandler):
         audit_log({"caller": caller, "method": "GET", "path": self.path, "status": 200, "jobId": job_id, "outcome": "ok"})
         self.send_json(200, body)
 
-    def handle_list_managers(self, caller: str) -> None:
+    def handle_list_managers(self, caller: str, html_mode: bool = False) -> None:
         records: dict[str, dict] = {}
         with sqlite3.connect(DB_PATH) as conn:
             ensure_tables(conn)
             suspended = set()
             if table_exists(conn, "suspended"):
                 suspended = {r[0] for r in conn.execute("SELECT manager FROM suspended").fetchall()}
-            for manager, sandbox, port in conn.execute(
-                "SELECT manager, sandbox, port FROM assignments ORDER BY manager"
+            for manager, sandbox, port, browser_url in conn.execute(
+                "SELECT manager, sandbox, port, browser_url FROM assignments ORDER BY manager"
             ).fetchall():
                 records[manager] = {
                     "manager": manager,
@@ -732,6 +805,7 @@ class ControlHandler(BaseHTTPRequestHandler):
                     "port": int(port),
                     "phase": "assigned",
                     "suspended": manager in suspended,
+                    "browserUrl": normalize_browser_url(browser_url),
                 }
             if table_exists(conn, "reservations"):
                 for manager, sandbox, port, phase in conn.execute(
@@ -745,6 +819,7 @@ class ControlHandler(BaseHTTPRequestHandler):
                             "port": int(port),
                             "phase": phase,
                             "suspended": manager in suspended,
+                            "browserUrl": None,
                         },
                     )
                     rec["phase"] = phase
@@ -761,8 +836,11 @@ class ControlHandler(BaseHTTPRequestHandler):
             rec["t3ExpiresAt"] = matched.get("expiresAt") if matched else None
             managers.append(rec)
 
-        audit_log({"caller": caller, "method": "GET", "path": self.path, "status": 200, "outcome": "ok"})
-        self.send_json(200, {"managers": managers})
+        audit_log({"caller": caller, "method": "GET", "path": self.path.split("?", 1)[0], "status": 200, "outcome": "ok"})
+        if html_mode:
+            self.send_html(200, render_managers_html(managers))
+        else:
+            self.send_json(200, {"managers": managers})
 
     def handle_provision(self, caller: str) -> None:
         body, err_status, err_msg = self.read_json_body(allow_empty=False)
