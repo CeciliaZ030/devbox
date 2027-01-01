@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -43,6 +44,20 @@ def activate():
         # Atomic no-overwrite publication on the same persistent filesystem.
         os.link(source, target, follow_symlinks=False)
         source.unlink()
+    agent = shutil.which("archive-agent") or (
+        "/usr/local/bin/archive-agent"
+        if Path("/usr/local/bin/archive-agent").is_file()
+        and os.access("/usr/local/bin/archive-agent", os.X_OK)
+        else None
+    )
+    if agent and not os.path.lexists(state / "archive-scope"):
+        archive_env = dict(HOME=str(home),
+                           PATH=os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin")
+        for key in ("T3CODE_HOME", "DEVBOX_CODE_DIR"):
+            if key in os.environ:
+                archive_env[key] = os.environ[key]
+        subprocess.run([agent, "install", "--all"], env=archive_env,
+                       stdin=subprocess.DEVNULL, check=True, timeout=260)
     print("Routine enrollment verified")
 
 if __name__ == "__main__":

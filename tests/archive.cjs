@@ -256,6 +256,22 @@ async function drill() {
   t.exec("UPDATE orchestration_v2_projection_turn_items SET updated_at='2026-12-05' WHERE ordinal=245");
   const reconciled = await cli("sync");
   assert.equal(reconciled.pruned, true);
+  // Prefer valid single-line ~/.config/devbox/ts-hostname over socket.gethostname().
+  const tsHostFile = temp + "/.config/devbox/ts-hostname";
+  const osHost = require("node:os").hostname();
+  fs.writeFileSync(tsHostFile, "daytona-worker-42\n");
+  await cli("sync", "--reconcile");
+  assert.equal((await cli("show", ...key)).box, "daytona-worker-42");
+  assert.equal((await cli("find", "daytona-worker-42", "benchmark retry")).resolution, "unique");
+  fs.writeFileSync(tsHostFile, "line1\nline2\n");
+  await cli("sync", "--reconcile");
+  assert.equal((await cli("show", ...key)).box, osHost);
+  fs.unlinkSync(tsHostFile);
+  fs.writeFileSync(temp + "/symlink-target", "symlink-host\n");
+  fs.symlinkSync(temp + "/symlink-target", tsHostFile);
+  await cli("sync", "--reconcile");
+  assert.equal((await cli("show", ...key)).box, osHost);
+  fs.unlinkSync(tsHostFile);
   t.exec("UPDATE orchestration_v2_projection_metadata SET schema_version=99");
   await assert.rejects(cli("sync"), /Unsupported T3 projection version/);
   t.close();
