@@ -16,6 +16,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* /tmp/op.asc \
     && useradd --create-home --shell /bin/bash user
 RUN npm install -g @openai/codex @anthropic-ai/claude-code pnpm@10 && npm cache clean --force
+RUN arch=$(dpkg --print-architecture) \
+    && case "$arch" in \
+        amd64) agy_path="linux-x64/cli_linux_x64.tar.gz" agy_sha512="2de21550d8eebf98b21e7c5bbb430dadece3dc66a1ae021cab3feeab2fe42b76fc5729f446f4d7158f645225034b78465dcbdbcda4b7cab20500744de58fba6b" ;; \
+        arm64) agy_path="linux-arm/cli_linux_arm64.tar.gz" agy_sha512="07912ba513449f8804faf28dccf258482a104121f1c661f517f61dba1518533abcccef3451ef7b0463648a7260745ef2f088964a1c2de82d9727aacbab57eddd" ;; \
+        *) echo "unsupported arch: $arch" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSL --retry 3 "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.7-6098544143237120/${agy_path}" -o /tmp/agy.tar.gz \
+    && echo "${agy_sha512}  /tmp/agy.tar.gz" | sha512sum -c - \
+    && tar -xzf /tmp/agy.tar.gz -C /tmp antigravity \
+    && install -m 0755 /tmp/antigravity /usr/local/bin/agy \
+    && rm -f /tmp/agy.tar.gz /tmp/antigravity
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 COPY --chmod=0755 entrypoint ready checkout devbox-login activate-routine check-routine.py tailscale-up archive-agent devbox /usr/local/bin/
 USER user
@@ -26,7 +37,7 @@ RUN curl -fsSL --retry 3 https://sh.rustup.rs -o /tmp/install-rust.sh \
     && sh /tmp/install-rust.sh -y --profile minimal --no-modify-path \
     && rm /tmp/install-rust.sh \
     && devbox --help >/dev/null && gh --version && op --version \
-    && rustc --version && postgres --version && codex --version && claude --version
+    && rustc --version && postgres --version && codex --version && claude --version && agy --version
 # The official installer verifies the release archive against SHA256SUMS.
 RUN curl -fsSL --retry 3 https://t3.codes/install.sh -o /tmp/install-t3.sh \
     && echo 'c2f9ff5bd69fef7e7b8f426e1d2f3b2b33c1ffc3d2e23b45961797132391e8c7  /tmp/install-t3.sh' | sha256sum -c - \

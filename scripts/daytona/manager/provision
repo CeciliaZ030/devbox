@@ -133,6 +133,71 @@ if status.get("healthy") is not True:
 print(json.dumps({"t3EnvironmentId": env_id, "archiveStatus": "healthy"}))
 '''
 
+# Verify T3's live provider caches after startup. Catches stale/revoked Codex
+# refresh tokens (where `codex login status` still exits 0 locally) and missing
+# Antigravity/Claude runtimes before routing traffic to the worker.
+PROVIDER_CHECK = r'''
+import hashlib, json, os, sys, time
+from pathlib import Path
+
+home = Path.home()
+t3_home = Path(os.environ.get("T3CODE_HOME") or (home / ".t3"))
+caches = t3_home / "caches"
+codex_home = Path(os.environ.get("CODEX_HOME") or (home / ".codex"))
+settings_path = t3_home / "userdata/settings.json"
+settings = {}
+if settings_path.is_file():
+    try:
+        settings = json.loads(settings_path.read_text())
+    except Exception:
+        settings = {}
+agy_hash = hashlib.sha256(b"antigravity").hexdigest()
+agy_token = t3_home / "userdata/providers/antigravity" / agy_hash / "antigravity-acp/antigravity-oauth-token"
+agy_enabled = bool((settings.get("providerInstances") or {}).get("antigravity", {}).get("enabled"))
+
+expected = {}
+if (codex_home / "auth.json").is_file():
+    expected["codex"] = caches / "codex.json"
+if (home / ".config/devbox/agents.env").is_file() or (home / ".claude/.credentials.json").is_file():
+    expected["claudeAgent"] = caches / "claudeAgent.json"
+if agy_enabled and agy_token.is_file():
+    expected["antigravity"] = caches / "antigravity.json"
+
+timeout_s = float(os.environ.get("DEVBOX_PROVIDER_CHECK_TIMEOUT", "30"))
+deadline = time.monotonic() + timeout_s
+summary = {k: "skipped" for k in ("codex", "claudeAgent", "antigravity")}
+failures = {}
+
+while True:
+    failures.clear()
+    missing = False
+    for name, path in expected.items():
+        if not path.is_file():
+            missing = True
+            failures[name] = "missing-cache"
+            continue
+        try:
+            data = json.loads(path.read_text())
+        except Exception:
+            missing = True
+            failures[name] = "invalid-cache"
+            continue
+        installed = data.get("installed") is True
+        status = str(data.get("status") or "unknown")
+        auth_status = str((data.get("auth") or {}).get("status") or "unknown")
+        if installed and status == "ready" and auth_status == "authenticated":
+            summary[name] = "ready"
+        else:
+            failures[name] = f"{status}({auth_status})" if installed else f"not-installed({status})"
+    if not failures:
+        print(json.dumps(summary, separators=(",", ":")))
+        raise SystemExit(0)
+    if time.monotonic() >= deadline or not missing:
+        detail = ", ".join(f"{k}={v}" for k, v in sorted(failures.items()))
+        sys.exit(f"Provider readiness failed: {detail}")
+    time.sleep(1)
+'''
+
 # Only installed on the verified 16 GiB manager shape. Keep operator overrides.
 INIT = r"""
 import json
@@ -257,6 +322,14 @@ def provision(manager, repo=None, branch=None):
     call(CLI, "sandbox", "exec", sid, "--", "sh", "-ec", 'touch "$HOME/.config/devbox/enrollment/complete"')
     call(CLI, "sandbox", "exec", sid, "--", "sh", "-ec",
          'for n in 1 2 3 4 5 6 7 8 9 10; do ready && exit 0; sleep 2; done; exit 1')
+    try:
+        providers_raw = call(CLI, "sandbox", "exec", sid, "--", "python3", "-I", "-c",
+                             PROVIDER_CHECK, timeout=90)
+        providers_info = json.loads(providers_raw.decode().strip()) if providers_raw and providers_raw.strip() else {}
+    except subprocess.CalledProcessError as exc:
+        err_line = (exc.stderr or b"").decode(errors="ignore").strip().splitlines()
+        detail = err_line[-1] if err_line else "Provider readiness check failed"
+        sys.exit(f"{detail} on {sid}. Refresh provider credentials or image and retry provision --resume {manager}")
     archive_raw = call(CLI, "sandbox", "exec", sid, "--", "python3", "-I", "-c",
                        ARCHIVE_INSTALL, timeout=360)
     archive_info = json.loads(archive_raw.decode().strip()) if archive_raw and archive_raw.strip() else {}
@@ -283,6 +356,7 @@ def provision(manager, repo=None, branch=None):
             "routineActive": routine == b"routine-verified",
             "archiveStatus": archive_status,
             "browserUrl": browser_url,
+            "providers": providers_info,
         }, separators=(",", ":")))
     else:
         if routine == b"routine-pending":
