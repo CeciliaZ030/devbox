@@ -31,7 +31,8 @@ assert [s for s in workspace.splitlines() if s.startswith(("COPY ", "ADD "))] ==
 ]
 assert "USER user" in workspace and "devbox --help" in workspace
 assert "1password-cli" in workspace and "gh --version" in workspace
-for tool in ("postgresql-17", "rustc", "@openai/codex", "@anthropic-ai/claude-code", "chromium", "tailscale"):
-    assert tool in workspace
+for tool in ("postgresql-17", "rustc", "@openai/codex", "@anthropic-ai/claude-code", "chromium", "tailscale", "antigravity-public/antigravity-cli", "/usr/local/bin/agy", "agy --version"):
+    assert tool in workspace, f"missing {tool} in Dockerfile.workspace"
+assert "sha512sum -c -" in workspace, "missing SHA512 verification for agy in Dockerfile.workspace"
 PY
 echo 'Daytona image contract passed (offline)'

@@ -38,6 +38,10 @@ def run_call(*args, timeout=360, env=None):
     calls.append(args)
     if env is not None:
         enroll_envs.append(env)
+    if mod["PROVIDER_CHECK"] in args:
+        if not providers_ready:
+            raise subprocess.CalledProcessError(1, ["fake-provider-check"], stderr=b"Provider readiness failed: codex=error(unauthenticated)\n")
+        return json.dumps({"codex": "ready", "claudeAgent": "ready", "antigravity": "ready"}).encode() + b"\n"
     if mod["ARCHIVE_INSTALL"] in args:
         return json.dumps({"t3EnvironmentId": "env_fixture", "archiveStatus": "healthy"}).encode() + b"\n"
     if mod["PROJECT"] in args:
@@ -102,15 +106,21 @@ with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
     owner = "different"
     rejected("eval")
     owner = "eval"
+    providers_ready = True
     project_ready = False
     rejected(owner)
     assert mod["PROJECT"] in calls[-1]
     assert not any("add" in c for c in calls)
+    providers_ready = False
     project_ready = True
+    rejected(owner)
+    assert mod["PROVIDER_CHECK"] in calls[-1]
+    assert not any("add" in c for c in calls)
+    providers_ready = True
     provision(owner)
-    assert sum(c[1:] == (target,"aomi","work/eval") for c in calls)==3
+    assert sum(c[1:] == (target,"aomi","work/eval") for c in calls)==4
     assert mod["PROJECT"] in calls[-2] and calls[-3] == ("port", "expose", target, "3773")
-    assert mod["ARCHIVE_INSTALL"] in calls[-4] and "ready &&" in calls[-5][-1]
+    assert mod["ARCHIVE_INSTALL"] in calls[-4] and mod["PROVIDER_CHECK"] in calls[-5] and "ready &&" in calls[-6][-1]
     assert calls[-1][1:4] == ("add",owner,target)
     assert calls[-1][5] == "https://3773-abcdef01-2345.ric-1.daytonaproxy03.net"
     assert enroll_envs and enroll_envs[-1].get("DEVBOX_TS_HOSTNAME") == "devbox-eval"
@@ -149,6 +159,7 @@ with tempfile.TemporaryDirectory() as tmp:
     region = "us-east-ric-1"
     memory = 16384
     authenticated = True
+    providers_ready = True
     project_ready = True
     with patch.dict(os.environ, {
             "DEVBOX_GATEWAY_STATE": tmp,
@@ -177,6 +188,7 @@ with tempfile.TemporaryDirectory() as tmp:
             "routineActive": False,
             "archiveStatus": "healthy",
             "browserUrl": "https://3773-abcdef01-2345.ric-1.daytonaproxy03.net",
+            "providers": {"codex": "ready", "claudeAgent": "ready", "antigravity": "ready"},
         }
         assert enroll_envs[-1].get("DEVBOX_JOIN_INPUTS_DIR") == "/tmp/fake-inputs"
         assert enroll_envs[-1].get("DEVBOX_TS_HOSTNAME") == "devbox-eval"
@@ -216,7 +228,46 @@ fi
     r_bad = subprocess.run(["/usr/bin/python3", "-I", "-c", snippet],
                            env={"HOME": tmp}, capture_output=True, text=True)
     assert r_bad.returncode != 0
-print("Mock-only provision approved-image, JSON output and post-ready archive install passed")
+
+# Exercise PROVIDER_CHECK snippet directly against mock T3 provider caches.
+with tempfile.TemporaryDirectory() as tmp:
+    import hashlib
+    root = Path(tmp)
+    caches = root / ".t3/caches"
+    caches.mkdir(parents=True)
+    (root / ".codex").mkdir(parents=True)
+    (root / ".codex/auth.json").write_text("{}\n")
+    (root / ".config/devbox").mkdir(parents=True)
+    (root / ".config/devbox/agents.env").write_text("CLAUDE_CODE_OAUTH_TOKEN=tok\n")
+    (root / ".t3/userdata").mkdir(parents=True)
+    (root / ".t3/userdata/settings.json").write_text(json.dumps({
+        "providerInstances": {"antigravity": {"driver": "antigravity", "enabled": True}}
+    }))
+    agy_hash = hashlib.sha256(b"antigravity").hexdigest()
+    agy_tok = root / ".t3/userdata/providers/antigravity" / agy_hash / "antigravity-acp/antigravity-oauth-token"
+    agy_tok.parent.mkdir(parents=True)
+    agy_tok.write_text("tok\n")
+    ready_payload = json.dumps({"installed": True, "status": "ready", "auth": {"status": "authenticated"}})
+    for name in ("codex.json", "claudeAgent.json", "antigravity.json"):
+        (caches / name).write_text(ready_payload)
+    p_ok = subprocess.run(["/usr/bin/python3", "-I", "-c", mod["PROVIDER_CHECK"]],
+                          env={"HOME": tmp, "DEVBOX_PROVIDER_CHECK_TIMEOUT": "1"},
+                          capture_output=True, text=True, check=True)
+    assert json.loads(p_ok.stdout) == {"codex": "ready", "claudeAgent": "ready", "antigravity": "ready"}
+    # Revoked Codex token (installed=True, status=error, auth=unauthenticated) must fail.
+    (caches / "codex.json").write_text(json.dumps({"installed": True, "status": "error", "auth": {"status": "unauthenticated"}}))
+    p_codex_bad = subprocess.run(["/usr/bin/python3", "-I", "-c", mod["PROVIDER_CHECK"]],
+                                 env={"HOME": tmp, "DEVBOX_PROVIDER_CHECK_TIMEOUT": "1"},
+                                 capture_output=True, text=True)
+    assert p_codex_bad.returncode != 0 and "codex=error(unauthenticated)" in p_codex_bad.stderr
+    (caches / "codex.json").write_text(ready_payload)
+    # Missing Antigravity runtime (installed=False) must fail.
+    (caches / "antigravity.json").write_text(json.dumps({"installed": False, "status": "error", "auth": {"status": "unknown"}}))
+    p_agy_bad = subprocess.run(["/usr/bin/python3", "-I", "-c", mod["PROVIDER_CHECK"]],
+                               env={"HOME": tmp, "DEVBOX_PROVIDER_CHECK_TIMEOUT": "1"},
+                               capture_output=True, text=True)
+    assert p_agy_bad.returncode != 0 and "antigravity=not-installed(error)" in p_agy_bad.stderr
+print("Mock-only provision approved-image, JSON output, provider readiness and post-ready archive install passed")
 
 # Exercise the exact worker checks via local inert programs, never real logins.
 with tempfile.TemporaryDirectory() as tmp:
