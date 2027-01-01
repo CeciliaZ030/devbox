@@ -1,0 +1,605 @@
+#!/usr/bin/env python3
+"""Unit and integration tests for gateway/control, gateway/gate, and serve lifecycle done cleanup."""
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import sqlite3
+import subprocess as sp
+import sys
+import tempfile
+import threading
+import time
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DAYTONA_DIR = REPO_ROOT / "scripts/daytona"
+
+
+def pick_free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def write_exec(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    os.chmod(path, 0o755)
+
+
+def http_req(port: int, method: str, path: str, body: dict | None = None, headers: dict | None = None):
+    hdrs = dict(headers or {})
+    raw = None
+    if body is not None:
+        raw = json.dumps(body).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+        hdrs["Content-Length"] = str(len(raw))
+    conn = HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        conn.request(method, path, body=raw, headers=hdrs)
+        res = conn.getresponse()
+        data = res.read().decode("utf-8")
+        return res.status, json.loads(data) if data.strip() else None
+    finally:
+        conn.close()
+
+
+def wait_job(port: int, job_id: str, auth_headers: dict, timeout: float = 10.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        status, body = http_req(port, "GET", f"/control/jobs/{job_id}", headers=auth_headers)
+        assert status == 200, (status, body)
+        if body["status"] != "running":
+            return body
+        time.sleep(0.1)
+    raise AssertionError(f"Job {job_id} did not finish in time")
+
+
+def setup_fake_root(tmp: Path) -> tuple[Path, Path, Path]:
+    root = tmp / "gateway-root"
+    state = tmp / "state"
+    log_dir = tmp / "logs"
+    (root / "gateway").mkdir(parents=True)
+    (root / "manager").mkdir(parents=True)
+    (root / "bin").mkdir(parents=True)
+    state.mkdir(mode=0o700)
+    os.chmod(state, 0o700)
+    log_dir.mkdir(parents=True)
+
+    for rel in ("gateway/control", "gateway/gate", "gateway/serve"):
+        shutil.copy2(DAYTONA_DIR / rel, root / rel)
+        os.chmod(root / rel, 0o755)
+
+    # Fake desktop-offer
+    write_exec(
+        root / "gateway/desktop-offer",
+        """#!/usr/bin/python3
+import json, os
+print(json.dumps([{"name": "gw-test", "cmd": os.environ.get("SSH_ORIGINAL_COMMAND")}]))
+""",
+    )
+
+    # Fake manager/provision
+    write_exec(
+        root / "manager/provision",
+        f"""#!/usr/bin/python3
+import json, os, sqlite3, sys, time
+from pathlib import Path
+
+log_file = Path({str(log_dir / "provision.jsonl")!r})
+state = Path(os.environ["DEVBOX_GATEWAY_STATE"])
+args = sys.argv[1:]
+entry = {{
+    "args": args,
+    "image": os.environ.get("DEVBOX_DAYTONA_IMAGE"),
+    "ts_hostname": os.environ.get("DEVBOX_TS_HOSTNAME"),
+    "provision_json": os.environ.get("DEVBOX_PROVISION_JSON"),
+    "join_inputs_dir": os.environ.get("DEVBOX_JOIN_INPUTS_DIR"),
+    "has_api_key": "DAYTONA_API_KEY" in os.environ,
+}}
+with log_file.open("a") as fh:
+    fh.write(json.dumps(entry) + "\\n")
+
+if os.environ.get("FAKE_SLOW_PROVISION"):
+    time.sleep(0.5)
+
+if args[0] == "--resume":
+    manager = args[1]
+    sid = f"sbx_resumed_{{manager}}"
+    port = 21111
+else:
+    manager = args[0]
+    sid = f"sbx_{{manager.replace('-', '_')}}"
+    port = 21000 + (abs(hash(manager)) % 1000)
+
+with sqlite3.connect(state / "assignments.sqlite") as conn:
+    conn.execute("CREATE TABLE IF NOT EXISTS assignments (manager TEXT PRIMARY KEY, sandbox TEXT UNIQUE NOT NULL, port INTEGER UNIQUE NOT NULL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS reservations (manager TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, port INTEGER UNIQUE NOT NULL, sandbox TEXT UNIQUE, phase TEXT NOT NULL)")
+    conn.execute("INSERT OR REPLACE INTO assignments VALUES (?, ?, ?)", (manager, sid, port))
+    conn.execute("INSERT OR REPLACE INTO reservations VALUES (?, ?, ?, ?, 'ready')", (manager, "mgr-" + manager, port, sid))
+
+print(json.dumps({{"manager": manager, "sandboxId": sid, "port": port, "projectId": "proj-" + manager}}))
+""",
+    )
+
+    # Fake bin/t3
+    write_exec(
+        root / "bin/t3",
+        f"""#!/usr/bin/python3
+import json, os, sqlite3, sys
+from pathlib import Path
+
+state = Path(os.environ["DEVBOX_GATEWAY_STATE"])
+log_file = Path({str(log_dir / "t3.jsonl")!r})
+args = sys.argv[1:]
+with log_file.open("a") as fh:
+    fh.write(json.dumps(args) + "\\n")
+
+if args == ["environment", "list", "--json"]:
+    envs = []
+    static_envs = state / "fake-t3-envs.json"
+    if static_envs.is_file():
+        envs = json.loads(static_envs.read_text(encoding="utf-8"))
+    else:
+        db = state / "assignments.sqlite"
+        if db.is_file():
+            with sqlite3.connect(db) as conn:
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assignments'").fetchone():
+                    for manager, sandbox, port in conn.execute("SELECT manager, sandbox, port FROM assignments").fetchall():
+                        envs.append({{
+                            "environmentId": f"env-{{manager}}",
+                            "label": f"devbox-{{manager}}",
+                            "urls": [f"http://127.0.0.1:{{port}}"],
+                            "expiresAt": "2030-01-01T00:00:00Z",
+                        }})
+    print(json.dumps(envs))
+    sys.exit(0)
+
+if len(args) == 3 and args[:2] == ["environment", "unlink"]:
+    sys.exit(0)
+
+sys.exit(1)
+""",
+    )
+
+    # Fake bin/daytona
+    write_exec(
+        root / "bin/daytona",
+        f"""#!/usr/bin/python3
+import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if len(args) >= 4 and args[:2] == ["sandbox", "get"]:
+    sid = args[2]
+    manager = Path({str(log_dir / "daytona-manager.txt")!r}).read_text().strip() if Path({str(log_dir / "daytona-manager.txt")!r}).is_file() else "alpha-1"
+    print(json.dumps({{
+        "id": sid,
+        "status": "running",
+        "labels": {{"managed_by": "devbox", "manager_id": manager, "request_id": manager}},
+    }}))
+    sys.exit(0)
+
+if len(args) >= 5 and args[:2] == ["sandbox", "exec"]:
+    cmd = args[4:]
+    if cmd == ["archive-agent", "status"]:
+        print(json.dumps({{"healthy": True, "state": "ok"}}))
+        sys.exit(0)
+    if cmd[:2] == ["sh", "-c"]:
+        print("t3Ready=1\\nclaude=1\\ncodex=1\\ngh=1\\nop=1")
+        sys.exit(0)
+    if cmd == ["devbox", "check-active"]:
+        sys.exit(0)
+
+sys.exit(0)
+""",
+    )
+
+    # Fake devbox CLI (invoked by serve lifecycle)
+    write_exec(
+        root / "devbox",
+        f"""#!/usr/bin/python3
+import json, sys
+from pathlib import Path
+
+log_file = Path({str(log_dir / "devbox.jsonl")!r})
+with log_file.open("a") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + "\\n")
+sys.exit(0)
+""",
+    )
+
+    return root, state, log_dir
+
+
+def test_control_and_gate() -> None:
+    with tempfile.TemporaryDirectory(prefix="devbox-ctrl-test-") as td:
+        tmp = Path(td)
+        root, state, log_dir = setup_fake_root(tmp)
+        control_port = pick_free_port()
+
+        secret = "super-secret-internal-control-key-do-not-leak"
+        key_path = state / "control-internal.key"
+        key_path.write_text(secret + "\n", encoding="utf-8")
+        os.chmod(key_path, 0o600)
+
+        (state / "approved-image").write_text("img_test_approved_01\n", encoding="utf-8")
+        (state / "policy.json").write_text(
+            json.dumps({"allowed_repos": ["aomi", "product-mono"], "max_managers": 2, "max_creates_per_hour": 2}),
+            encoding="utf-8",
+        )
+        join_dir = state / "join-inputs"
+        join_dir.mkdir(mode=0o700)
+
+        env = {
+            **os.environ,
+            "DEVBOX_GATEWAY_STATE": str(state),
+            "CONTROL_PORT": str(control_port),
+            "CONTROL_LINK_TIMEOUT_SEC": "5",
+            "CONTROL_LINK_POLL_SEC": "0.1",
+            "PATH": f"{root / 'bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        }
+        proc = sp.Popen(
+            [str(root / "gateway/control")],
+            env=env,
+            stdin=sp.DEVNULL,
+            stdout=sp.PIPE,
+            stderr=sp.PIPE,
+        )
+        try:
+            # Wait for listener
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                with socket.socket() as s:
+                    if s.connect_ex(("127.0.0.1", control_port)) == 0:
+                        break
+                time.sleep(0.05)
+            else:
+                raise AssertionError("control daemon did not start")
+
+            auth = {"X-Devbox-Control-Auth": secret, "X-Devbox-Verified-Caller": "dottie"}
+
+            # 1. Auth rejection
+            st, _ = http_req(control_port, "GET", "/control/managers")
+            assert st == 401, st
+            st, _ = http_req(control_port, "GET", "/control/managers", headers={"X-Devbox-Control-Auth": "wrong"})
+            assert st == 401, st
+
+            # Empty key -> 503
+            key_path.write_text("", encoding="utf-8")
+            st, _ = http_req(control_port, "GET", "/control/managers", headers=auth)
+            assert st == 503, st
+            key_path.write_text(secret + "\n", encoding="utf-8")
+
+            # 2. Validation rejections
+            for bad_payload in [
+                {"manager": "gateway", "repo": "aomi", "branch": "main"},
+                {"manager": "BAD_NAME", "repo": "aomi", "branch": "main"},
+                {"manager": "alpha-1", "repo": "evil-repo", "branch": "main"},
+                {"manager": "alpha-1", "repo": "aomi", "branch": "HEAD"},
+                {"manager": "alpha-1", "repo": "aomi", "branch": "bad..ref"},
+            ]:
+                st, _ = http_req(control_port, "POST", "/control/provision", bad_payload, auth)
+                assert st == 400, (bad_payload, st)
+
+            # 3. Valid provision + receipt + post-link verification
+            st, res = http_req(
+                control_port,
+                "POST",
+                "/control/provision",
+                {"manager": "alpha-1", "repo": "aomi", "branch": "main", "idempotencyKey": "idem-alpha-1"},
+                auth,
+            )
+            assert st == 202, (st, res)
+            assert res["manager"] == "alpha-1"
+            assert res["status"] == "running"
+            assert res["pollAfterMs"] == 3000
+            job_id = res["jobId"]
+
+            done_job = wait_job(control_port, job_id, auth)
+            assert done_job["status"] == "succeeded", done_job
+            assert done_job["phase"] == "ready", done_job
+            receipt = done_job["receipt"]
+            assert receipt["manager"] == "alpha-1"
+            assert receipt["sandboxId"] == "sbx_alpha_1"
+            assert receipt["t3EnvironmentId"] == "env-alpha-1"
+            assert receipt["tsHostname"] == "devbox-alpha-1"
+            assert receipt["archive"]["healthy"] is True
+            assert receipt["providers"]["t3Ready"] is True
+
+            prov_logs = [json.loads(line) for line in (log_dir / "provision.jsonl").read_text().splitlines()]
+            assert len(prov_logs) == 1
+            assert prov_logs[0]["args"] == ["alpha-1", "aomi", "main"]
+            assert prov_logs[0]["image"] == "img_test_approved_01"
+            assert prov_logs[0]["ts_hostname"] == "devbox-alpha-1"
+            assert prov_logs[0]["provision_json"] == "1"
+            assert prov_logs[0]["join_inputs_dir"] == str(join_dir)
+            assert prov_logs[0]["has_api_key"] is False
+
+            # 4. Idempotency hit returns same jobId without re-running provision
+            st, res2 = http_req(
+                control_port,
+                "POST",
+                "/control/provision",
+                {"manager": "alpha-1", "repo": "aomi", "branch": "main", "idempotencyKey": "idem-alpha-1"},
+                auth,
+            )
+            assert st == 202 and res2["jobId"] == job_id, (st, res2)
+            assert len((log_dir / "provision.jsonl").read_text().splitlines()) == 1
+
+            # Idempotency conflict (different manager)
+            st, _ = http_req(
+                control_port,
+                "POST",
+                "/control/provision",
+                {"manager": "beta-2", "repo": "aomi", "branch": "main", "idempotencyKey": "idem-alpha-1"},
+                auth,
+            )
+            assert st == 409, st
+
+            # 5. Second manager succeeds, third hits max_managers=2 quota
+            st, res_b = http_req(
+                control_port,
+                "POST",
+                "/control/provision",
+                {"manager": "beta-2", "repo": "product-mono", "branch": "feat/test"},
+                auth,
+            )
+            assert st == 202, (st, res_b)
+            done_b = wait_job(control_port, res_b["jobId"], auth)
+            assert done_b["status"] == "succeeded", done_b
+
+            st, err_q = http_req(
+                control_port,
+                "POST",
+                "/control/provision",
+                {"manager": "gamma-3", "repo": "aomi", "branch": "main"},
+                auth,
+            )
+            assert st == 429, (st, err_q)
+
+            # Raise max_managers to 10 -> now hits max_creates_per_hour=2
+            (state / "policy.json").write_text(
+                json.dumps({"allowed_repos": ["aomi", "product-mono"], "max_managers": 10, "max_creates_per_hour": 2}),
+                encoding="utf-8",
+            )
+            st, err_hr = http_req(
+                control_port,
+                "POST",
+                "/control/provision",
+                {"manager": "gamma-3", "repo": "aomi", "branch": "main"},
+                auth,
+            )
+            assert st == 429, (st, err_hr)
+
+            # 6. Provision resume
+            st, res_r = http_req(control_port, "POST", "/control/provision/resume", {"manager": "alpha-1"}, auth)
+            assert st == 202, (st, res_r)
+            done_r = wait_job(control_port, res_r["jobId"], auth)
+            assert done_r["status"] == "succeeded", done_r
+
+            # 7. GET /control/managers
+            st, mgrs = http_req(control_port, "GET", "/control/managers", headers=auth)
+            assert st == 200, (st, mgrs)
+            names = [m["manager"] for m in mgrs["managers"]]
+            assert names == ["alpha-1", "beta-2"], mgrs
+            assert mgrs["managers"][0]["t3EnvironmentId"] == "env-alpha-1"
+
+            # 8. Unknown job -> 404; unknown manager lifecycle -> 404
+            st, _ = http_req(control_port, "GET", "/control/jobs/" + "a" * 32, headers=auth)
+            assert st == 404, st
+            st, _ = http_req(control_port, "POST", "/control/managers/nope-1/stop", {}, auth)
+            assert st == 404, st
+
+            # 8b. Lifecycle via control daemon (stop & done --keep, resolved by slug and sbx_*)
+            def ack_all_drains(stop_ev: threading.Event) -> None:
+                while not stop_ev.is_set():
+                    try:
+                        with sqlite3.connect(state / "assignments.sqlite") as conn:
+                            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='drain'").fetchone():
+                                conn.execute("UPDATE drain SET closed=1 WHERE closed=0")
+                    except sqlite3.Error:
+                        pass
+                    time.sleep(0.05)
+
+            (log_dir / "daytona-manager.txt").write_text("alpha-1", encoding="utf-8")
+            drain_ev = threading.Event()
+            drain_t = threading.Thread(target=ack_all_drains, args=(drain_ev,), daemon=True)
+            drain_t.start()
+            try:
+                st, stop_res = http_req(control_port, "POST", "/control/managers/alpha-1/stop", {}, auth)
+                assert st == 202 and stop_res["sandboxId"] == "sbx_resumed_alpha-1" and stop_res["pollAfterMs"] == 2000, (st, stop_res)
+                stop_job = wait_job(control_port, stop_res["jobId"], auth)
+                assert stop_job["status"] == "succeeded", stop_job
+
+                st, resume_res = http_req(control_port, "POST", "/control/managers/sbx_resumed_alpha-1/resume", {}, auth)
+                assert st == 202 and resume_res["manager"] == "alpha-1", (st, resume_res)
+                resume_job = wait_job(control_port, resume_res["jobId"], auth)
+                assert resume_job["status"] == "succeeded", resume_job
+
+                st, done_keep_res = http_req(control_port, "POST", "/control/managers/alpha-1/done", {"keep": True}, auth)
+                assert st == 202, (st, done_keep_res)
+                done_keep_job = wait_job(control_port, done_keep_res["jobId"], auth)
+                assert done_keep_job["status"] == "succeeded", done_keep_job
+            finally:
+                drain_ev.set()
+                drain_t.join(timeout=2)
+
+            devbox_calls = [json.loads(ln) for ln in (log_dir / "devbox.jsonl").read_text().splitlines()]
+            assert ["stop", "sbx_resumed_alpha-1"] in devbox_calls, devbox_calls
+            assert ["resume", "sbx_resumed_alpha-1"] in devbox_calls, devbox_calls
+            assert ["done", "sbx_resumed_alpha-1", "--yes", "--keep"] in devbox_calls, devbox_calls
+
+            # 9. Test gateway/gate SSH dispatcher
+            gate_env = {**env, "DEVBOX_CALLER": "mac-cli"}
+            # desktop passthrough
+            r = sp.run(
+                [str(root / "gateway/gate")],
+                env={**gate_env, "SSH_ORIGINAL_COMMAND": "desktop", "DEVBOX_SSH_ROLE": "desktop"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert r.returncode == 0, r.stderr
+            assert json.loads(r.stdout)[0]["name"] == "gw-test"
+
+            # desktop role blocks control commands
+            r = sp.run(
+                [str(root / "gateway/gate")],
+                env={**gate_env, "SSH_ORIGINAL_COMMAND": "control managers", "DEVBOX_SSH_ROLE": "desktop"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert r.returncode == 1
+
+            # control managers via gate
+            r = sp.run(
+                [str(root / "gateway/gate")],
+                env={**gate_env, "SSH_ORIGINAL_COMMAND": "control managers"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert r.returncode == 0, r.stderr
+            assert len(json.loads(r.stdout)["managers"]) == 2
+
+            # control job via gate
+            r = sp.run(
+                [str(root / "gateway/gate")],
+                env={**gate_env, "SSH_ORIGINAL_COMMAND": f"control job {job_id}"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert r.returncode == 0, r.stderr
+            assert json.loads(r.stdout)["jobId"] == job_id
+
+            # arbitrary command rejected
+            r = sp.run(
+                [str(root / "gateway/gate")],
+                env={**gate_env, "SSH_ORIGINAL_COMMAND": "cat /etc/passwd"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert r.returncode == 1
+
+            # 10. Audit log checks (0600, valid JSONL, zero secrets)
+            audit_path = state / "gate-audit.jsonl"
+            assert audit_path.is_file()
+            assert (audit_path.stat().st_mode & 0o777) == 0o600
+            audit_text = audit_path.read_text(encoding="utf-8")
+            assert secret not in audit_text, "Secret leaked into audit log!"
+            audit_rows = [json.loads(ln) for ln in audit_text.splitlines() if ln.strip()]
+            assert len(audit_rows) >= 5
+            assert any(row.get("caller") == "mac-cli" for row in audit_rows)
+
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+    print("Control daemon and gate tests passed")
+
+
+def test_serve_lifecycle_done_cleanup() -> None:
+    with tempfile.TemporaryDirectory(prefix="devbox-serve-done-") as td:
+        tmp = Path(td)
+        root, state, log_dir = setup_fake_root(tmp)
+        db_path = state / "assignments.sqlite"
+
+        def seed_manager(manager: str, sid: str, port: int) -> None:
+            (log_dir / "daytona-manager.txt").write_text(manager, encoding="utf-8")
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("CREATE TABLE IF NOT EXISTS assignments (manager TEXT PRIMARY KEY, sandbox TEXT UNIQUE NOT NULL, port INTEGER UNIQUE NOT NULL)")
+                conn.execute("CREATE TABLE IF NOT EXISTS reservations (manager TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, port INTEGER UNIQUE NOT NULL, sandbox TEXT UNIQUE, phase TEXT NOT NULL)")
+                conn.execute("CREATE TABLE IF NOT EXISTS enrollment_plans (manager TEXT PRIMARY KEY, image TEXT NOT NULL, repo TEXT NOT NULL, branch TEXT NOT NULL)")
+                conn.execute("CREATE TABLE IF NOT EXISTS suspended (manager TEXT PRIMARY KEY)")
+                conn.execute("CREATE TABLE IF NOT EXISTS drain (manager TEXT PRIMARY KEY, ticket TEXT, closed INTEGER)")
+                conn.execute("INSERT OR REPLACE INTO assignments VALUES (?, ?, ?)", (manager, sid, port))
+                conn.execute("INSERT OR REPLACE INTO reservations VALUES (?, ?, ?, ?, 'ready')", (manager, "mgr-" + manager, port, sid))
+                conn.execute("INSERT OR REPLACE INTO enrollment_plans VALUES (?, 'img_1', 'aomi', 'main')", (manager,))
+
+        def ack_drain_bg(manager: str, stop_ev: threading.Event) -> None:
+            while not stop_ev.is_set():
+                try:
+                    with sqlite3.connect(db_path) as conn:
+                        conn.execute("UPDATE drain SET closed=1 WHERE manager=? AND closed=0", (manager,))
+                except sqlite3.Error:
+                    pass
+                time.sleep(0.05)
+
+        env = {
+            **os.environ,
+            "DEVBOX_GATEWAY_STATE": str(state),
+            "PATH": f"{root / 'bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        }
+
+        # Case 1: lifecycle done --yes (NOT --keep) -> cleans up SQLite + unlinks T3
+        free_port = pick_free_port()
+        seed_manager("clean-1", "sbx_clean_1", free_port)
+        (state / "fake-t3-envs.json").write_text(
+            json.dumps([{
+                "environmentId": "env-clean-1",
+                "label": "devbox-clean-1",
+                "urls": [f"http://127.0.0.1:{free_port}"],
+                "expiresAt": "2030-01-01T00:00:00Z",
+            }]),
+            encoding="utf-8",
+        )
+        stop_ev = threading.Event()
+        t = threading.Thread(target=ack_drain_bg, args=("clean-1", stop_ev), daemon=True)
+        t.start()
+        try:
+            r = sp.run(
+                [str(root / "gateway/serve"), "lifecycle", "done", "sbx_clean_1", "--yes"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        finally:
+            stop_ev.set()
+            t.join(timeout=2)
+        assert r.returncode == 0, (r.stdout, r.stderr)
+
+        with sqlite3.connect(db_path) as conn:
+            for tbl in ("assignments", "reservations", "enrollment_plans", "suspended", "drain"):
+                cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl} WHERE manager='clean-1'").fetchone()[0]
+                assert cnt == 0, f"Row left in {tbl}"
+
+        t3_calls = [json.loads(ln) for ln in (log_dir / "t3.jsonl").read_text().splitlines()]
+        assert ["environment", "unlink", "env-clean-1"] in t3_calls, t3_calls
+
+        # Case 2: lifecycle done --yes --keep -> preserves SQLite rows & does NOT unlink T3
+        (log_dir / "t3.jsonl").unlink()
+        free_port2 = pick_free_port()
+        seed_manager("keep-1", "sbx_keep_1", free_port2)
+        stop_ev2 = threading.Event()
+        t2 = threading.Thread(target=ack_drain_bg, args=("keep-1", stop_ev2), daemon=True)
+        t2.start()
+        try:
+            r2 = sp.run(
+                [str(root / "gateway/serve"), "lifecycle", "done", "sbx_keep_1", "--yes", "--keep"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        finally:
+            stop_ev2.set()
+            t2.join(timeout=2)
+        assert r2.returncode == 0, (r2.stdout, r2.stderr)
+
+        with sqlite3.connect(db_path) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM assignments WHERE manager='keep-1'").fetchone()[0] == 1
+            assert conn.execute("SELECT COUNT(*) FROM reservations WHERE manager='keep-1'").fetchone()[0] == 1
+        assert not (log_dir / "t3.jsonl").exists(), "t3 unlink must not run on done --keep"
+
+    print("Serve lifecycle done cleanup tests passed")
+
+
+if __name__ == "__main__":
+    test_control_and_gate()
+    test_serve_lifecycle_done_cleanup()

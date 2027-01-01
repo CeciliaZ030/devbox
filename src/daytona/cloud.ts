@@ -50,6 +50,7 @@ ARCHIVE_AGENT
   exec "$HOME/.local/bin/archive-agent" install`;
 const finalArchive = `${archiveScope}
 exec "$HOME/.local/bin/archive-agent" checkpoint`;
+const tailscaleLogout = "tailscale --socket=/home/user/.local/state/devbox/tailscale/tailscaled.sock logout || true";
 const stackOff = '[ -f "$HOME/.config/devbox/stack-off" ]';
 
 // Record both steps before running either. A failed step remains pending even
@@ -156,6 +157,7 @@ export async function executeCloud(api: DaytonaLifecycle, exec: Exec, verb: Verb
   await exec(id, "devbox", "handoff");
   await exec(id, "devbox", "check-active");
   await exec(id, "sh", "-ec", finalArchive);
+  await exec(id, "sh", "-ec", tailscaleLogout).catch(() => {});
   await api.done(id);
   await api.wait(id, "deleted");
   return id + "\tdeleted";

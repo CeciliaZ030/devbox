@@ -26,8 +26,12 @@ def fixture(*args):
                     timeout_seconds=86400, idle_expiry_seconds=7200, on_timeout="pause",
                     on_idle_timeout="pause", wake_on_request=True))
 
-def run_call(*args, timeout=360):
+def run_call(*args, timeout=360, env=None):
     calls.append(args)
+    if env is not None:
+        enroll_envs.append(env)
+    if mod["ARCHIVE_INSTALL"] in args:
+        return json.dumps({"t3EnvironmentId": "env_fixture", "archiveStatus": "healthy"}).encode() + b"\n"
     if mod["PROJECT"] in args:
         assert args[-2:] == ("aomi", "eval")
         if not project_ready:
@@ -35,8 +39,10 @@ def run_call(*args, timeout=360):
         return b"fixture-id\n"
     if len(args) == 4 and args[1] == "sbx_fixture":
         if not authenticated:
-            raise subprocess.CalledProcessError(1, ["fake-login-check"])
+            raise subprocess.CalledProcessError(1, ["fake-login-check"], stderr=b"needs_auth:gh\n")
         return b"routine-pending\n"
+
+enroll_envs = []
 
 with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
         "DEVBOX_GATEWAY_STATE":tmp,"DEVBOX_DAYTONA_IMAGE":"img_fixture"},clear=True), \
@@ -95,12 +101,93 @@ with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
     project_ready = True
     provision(owner)
     assert sum(c[1:] == (target,"aomi","work/eval") for c in calls)==3
-    assert mod["PROJECT"] in calls[-2] and "ready &&" in calls[-3][-1]
+    assert mod["PROJECT"] in calls[-2] and mod["ARCHIVE_INSTALL"] in calls[-3] and "ready &&" in calls[-4][-1]
     assert calls[-1][1:4] == ("add",owner,target)
+    assert enroll_envs and enroll_envs[-1].get("DEVBOX_TS_HOSTNAME") == "devbox-eval"
     rejected(owner)
     rejected("swig-archive","aomi","main")
     assert sum(c[0]=="create" for c in calls)==1
     print("Mock-only manager fixture passed")
+
+# Exercise approved-image fallback, DEVBOX_JOIN_INPUTS_DIR preservation, DEVBOX_PROVISION_JSON=1,
+# and ARCHIVE_INSTALL post-ready behavior offline.
+with tempfile.TemporaryDirectory() as tmp:
+    state = Path(tmp)
+    (state / "approved-image").write_text("img_fixture\n")
+    calls.clear()
+    enroll_envs.clear()
+    owner = "eval"
+    target = "sbx_fixture"
+    region = "us-east-ric-1"
+    memory = 16384
+    authenticated = True
+    project_ready = True
+    with patch.dict(os.environ, {
+            "DEVBOX_GATEWAY_STATE": tmp,
+            "DEVBOX_JOIN_INPUTS_DIR": "/tmp/fake-inputs",
+            "DEVBOX_PROVISION_JSON": "1",
+        }, clear=True), \
+        patch.dict(provision.__globals__, {
+            "api": fixture, "call": run_call, "sleep": lambda _: None,
+            "CLI": Path("/usr/bin/python3").resolve(),
+            "ENROLL": Path("/usr/bin/python3").resolve(),
+            "SERVE": Path("/usr/bin/python3").resolve(),
+        }):
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            provision("eval", "aomi", "work/eval")
+        summary = json.loads(buf.getvalue().strip().splitlines()[-1])
+        assert summary == {
+            "manager": "eval",
+            "sandboxId": "sbx_fixture",
+            "port": summary["port"],
+            "t3EnvironmentId": "env_fixture",
+            "projectId": "fixture-id",
+            "tsHostname": "devbox-eval",
+            "routineActive": False,
+            "archiveStatus": "healthy",
+        }
+        assert enroll_envs[-1].get("DEVBOX_JOIN_INPUTS_DIR") == "/tmp/fake-inputs"
+        assert enroll_envs[-1].get("DEVBOX_TS_HOSTNAME") == "devbox-eval"
+
+# Exercise ARCHIVE_INSTALL snippet directly against a mock archive-agent.
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    (root / ".t3/userdata").mkdir(parents=True)
+    (root / ".t3/userdata/environment-id").write_text("env-live-1\n")
+    (root / ".config/devbox").mkdir(parents=True)
+    agent = root / "archive-agent"
+    agent.write_text("""#!/bin/sh
+echo "$*" >> "$HOME/arch.calls"
+if [ "$1" = "status" ]; then
+  if [ -f "$HOME/unhealthy" ]; then
+    echo '{"healthy": false}'
+    exit 0
+  fi
+  echo '{"healthy": true}'
+fi
+""")
+    agent.chmod(0o700)
+    snippet = mod["ARCHIVE_INSTALL"].replace("/usr/local/bin/archive-agent", str(agent))
+    # Without op.env: skips install and returns archiveStatus=skipped.
+    r_skip = subprocess.run(["/usr/bin/python3", "-I", "-c", snippet],
+                            env={"HOME": tmp}, capture_output=True, text=True, check=True)
+    assert json.loads(r_skip.stdout) == {"t3EnvironmentId": "env-live-1", "archiveStatus": "skipped"}
+    assert not (root / "arch.calls").exists()
+    # With op.env: runs install --all and status, returns archiveStatus=healthy.
+    (root / ".config/devbox/op.env").write_text("OP_SERVICE_ACCOUNT_TOKEN=tok\n")
+    r_ok = subprocess.run(["/usr/bin/python3", "-I", "-c", snippet],
+                          env={"HOME": tmp}, capture_output=True, text=True, check=True)
+    assert json.loads(r_ok.stdout) == {"t3EnvironmentId": "env-live-1", "archiveStatus": "healthy"}
+    assert (root / "arch.calls").read_text().splitlines() == ["install --all", "status"]
+    # When status reports healthy=false: exits non-zero.
+    (root / "unhealthy").touch()
+    r_bad = subprocess.run(["/usr/bin/python3", "-I", "-c", snippet],
+                           env={"HOME": tmp}, capture_output=True, text=True)
+    assert r_bad.returncode != 0
+print("Mock-only provision approved-image, JSON output and post-ready archive install passed")
 
 # Exercise the exact worker checks via local inert programs, never real logins.
 with tempfile.TemporaryDirectory() as tmp:
@@ -120,6 +207,11 @@ echo "${0##*/} $*" >>"$HOME/calls"
     text = Path("enroll").read_text().replace("/opt/daytona-gateway/bin/daytona", str(root / "runner"))
     text = text.replace("/usr/local/bin/checkout", str(root / "checkout"))
     text = text.replace("/usr/local/bin/activate-routine", str(root / "activate-routine"))
+    expected_phase = {
+        "gh auth status --hostname github.com": b"needs_auth:gh\n",
+        "codex login status": b"needs_auth:codex\n",
+        "devbox auth": b"needs_auth:claude\n",
+    }
     for fail in ["gh auth status --hostname github.com","codex login status","devbox auth",
                  "checkout aomi work/test","checkout product-mono main",""]:
         (root / "calls").write_text("")
@@ -129,6 +221,8 @@ echo "${0##*/} $*" >>"$HOME/calls"
             assert result.stdout == b"routine-pending\n"
         assert (result.returncode == 0) == (not fail)
         assert (root / "calls").read_text().splitlines()[-1] == (fail or "checkout product-mono main")
+        if fail in expected_phase:
+            assert result.stderr == expected_phase[fail], result.stderr
     assert (root / "calls").read_text().splitlines()[-2:] == ["checkout aomi work/test", "checkout product-mono main"]
     (root / "calls").write_text("")
     subprocess.run(["bash","-c",text,"enroll","sbx_fixture","product-mono","work/backend"],
@@ -139,10 +233,16 @@ echo "${0##*/} $*" >>"$HOME/calls"
         staged.parent.mkdir(exist_ok=True)
         staged.touch()
         for fail in ("activate-routine ", ""):
+            (root / "calls").write_text("")
             result = subprocess.run(["bash","-c",text,"enroll","sbx_fixture","product-mono","main"],
                                     env={"HOME":tmp,"PATH":tmp+":/usr/bin:/bin","FAIL":fail}, capture_output=True)
             assert (result.returncode == 0) == (not fail)
             assert result.stdout == (b"" if fail else b"routine-verified\n")
+            if fail:
+                assert result.stderr == b"needs_auth:routine\n", result.stderr
+            else:
+                # devbox auth MUST run after activate-routine so installGemini() sees op.env.
+                assert (root / "calls").read_text().splitlines()[-2:] == ["activate-routine ", "devbox auth"]
         staged.unlink()
 print("Mock-only enrollment checks passed")
 
@@ -222,9 +322,17 @@ echo all > "$HOME/.config/devbox/archive-scope"
 """)
     agent.chmod(0o700)
     env = {"HOME": tmp, "PATH": str(bin_dir) + ":/usr/bin:/bin"}
+    # Cold boot (no userdata/environment-id yet): installs op.env and skips archive-agent install.
+    res0 = subprocess.run(["/usr/bin/python3", "-I", str(script_copy)], env=env, capture_output=True, text=True)
+    assert res0.returncode == 0, res0.stderr
+    assert (root / ".config/devbox/op.env").is_file() and not op_src.exists()
+    assert not (root / "agent.calls").exists()
+    assert not (root / ".config/devbox/archive-scope").exists()
+    # Live box (userdata/environment-id exists): runs archive-agent install --all.
+    (root / ".t3/userdata").mkdir(parents=True)
+    (root / ".t3/userdata/environment-id").write_text("env-fixture\n")
     res = subprocess.run(["/usr/bin/python3", "-I", str(script_copy)], env=env, capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
-    assert (root / ".config/devbox/op.env").is_file() and not op_src.exists()
     assert (root / "agent.calls").read_text().splitlines() == ["install --all"]
     # Second run skips archive-agent when archive-scope is already configured.
     res2 = subprocess.run(["/usr/bin/python3", "-I", str(script_copy)], env=env, capture_output=True, text=True)
@@ -237,10 +345,11 @@ echo all > "$HOME/.config/devbox/archive-scope"
     assert res3.returncode != 0
 print("Mock-only activate-routine archive hook passed")
 
-# Exercise activity pre-pause archive checkpoint hook offline.
+# Exercise activity pre-pause archive checkpoint hook & 4h stack-idle guard offline.
 act = runpy.run_path("activity")
 act_calls = []
 fail_checkpoint = False
+probe_reply = "0"
 def fake_act_cli(*args, timeout=30):
     act_calls.append((args, timeout))
     if args[0] == "get":
@@ -255,12 +364,12 @@ def fake_act_cli(*args, timeout=30):
             },
         })
     if args[:3] == ("exec", "sbx_fixture", "--") and args[3] == "python3":
-        return "0"
-    if args[:3] == ("exec", "sbx_fixture", "--") and args[3] == "sh" and fail_checkpoint:
+        return probe_reply
+    if args[:3] == ("exec", "sbx_fixture", "--") and args[3] == "sh" and "archive-agent checkpoint" in args[5] and fail_checkpoint:
         raise subprocess.CalledProcessError(1, ["daytona", "sandbox", *args])
     return ""
 
-now_ts = 1767240000.0  # 2026-01-01T04:00:00Z (4h > 2h idle)
+now_ts = 1767240000.0  # 2026-01-01T04:00:00Z (4h >= 4h stack-idle and >= 2h idle)
 with patch.dict(act["sample"].__globals__, {"cli": fake_act_cli}):
     assert act["sample"]("eval", "sbx_fixture", now_ts) == 3
     cmds = [c[0] for c in act_calls]
@@ -294,4 +403,41 @@ with patch.dict(act["sample"].__globals__, {"cli": fake_act_cli}):
     except subprocess.CalledProcessError:
         pass
     assert ("pause", "sbx_fixture") not in [c[0] for c in act_calls]
-print("Mock-only activity pre-pause archive checkpoint hook passed")
+
+    # 4-hour stack-idle guard:
+    # 1) stack_running with idle age < 4h (3h = 10800s) -> stay awake (return 0), no down, no pause.
+    fail_checkpoint = False
+    probe_reply = "stack:0"
+    act_calls.clear()
+    three_h_ts = 1767236400.0  # 2026-01-01T03:00:00Z (3h < 4h)
+    assert act["sample"]("eval", "sbx_fixture", three_h_ts) == 0
+    assert ("pause", "sbx_fixture") not in [c[0] for c in act_calls]
+    assert not any("aomi-dev down vm" in str(c[0]) for c in act_calls)
+
+    # 2) stack_running with idle age >= 4h (14400s) -> check-active -> aomi-dev down vm + stack-off + rm portal-port -> checkpoint -> pause.
+    act_calls.clear()
+    assert act["sample"]("eval", "sbx_fixture", now_ts) == 3
+    cmds = [c[0] for c in act_calls]
+    down_idx = next(i for i, c in enumerate(cmds) if c[:4] == ("exec", "sbx_fixture", "--", "sh") and "aomi-dev down vm" in c[5])
+    ckpt_idx = next(i for i, c in enumerate(cmds) if c[:4] == ("exec", "sbx_fixture", "--", "sh") and "archive-agent checkpoint" in c[5])
+    pause_idx = cmds.index(("pause", "sbx_fixture"))
+    assert down_idx < ckpt_idx < pause_idx
+    assert "stack-off" in cmds[down_idx][5] and "portal-port" in cmds[down_idx][5]
+
+    # 3) stack_running with idle age >= 4h but checkpoint fails -> abort pause!
+    act_calls.clear()
+    fail_checkpoint = True
+    try:
+        act["sample"]("eval", "sbx_fixture", now_ts)
+        raise AssertionError("Expected checkpoint failure to abort stack-idle pause")
+    except subprocess.CalledProcessError:
+        pass
+    assert ("pause", "sbx_fixture") not in [c[0] for c in act_calls]
+
+    # 4) active_run / keep-awake ("active") -> stay awake even >= 4h!
+    fail_checkpoint = False
+    probe_reply = "active"
+    act_calls.clear()
+    assert act["sample"]("eval", "sbx_fixture", now_ts) == 0
+    assert ("pause", "sbx_fixture") not in [c[0] for c in act_calls]
+print("Mock-only activity pre-pause archive checkpoint and 4h stack-idle guard passed")

@@ -59,13 +59,22 @@ test("active checks and handoff must succeed before destructive operations", asy
   expect(calls.at(-1)).toBe("devbox handoff");
 });
 
-test("done checks again after handoff and waits for deletion", async () => {
+test("done checks again after handoff, logs out of tailscale best-effort, and waits for deletion", async () => {
   const { run, calls } = scenario([listed, box, { ...box, status: "deleting" }, { ...box, status: "deleted" }]);
   expect(await run("done", "abc", "--yes")).toBe("abc\tdeleted");
   expect(calls.slice(2, 5)).toEqual(["devbox check-active", "devbox handoff", "devbox check-active"]);
   expect(calls[5]).toContain('archive-agent" checkpoint');
-  expect(calls[6]).toBe("DELETE /abc");
+  expect(calls[6]).toContain("tailscale --socket=/home/user/.local/state/devbox/tailscale/tailscaled.sock logout || true");
+  expect(calls[7]).toBe("DELETE /abc");
   expect(calls.at(-1)).toContain("wait_exact=deleted");
+
+  // Tailscale logout is best-effort: even if exec throws, done still deletes the sandbox.
+  const bestEffort = scenario(
+    [listed, box, { ...box, status: "deleting" }, { ...box, status: "deleted" }],
+    "sh -ec tailscale --socket=/home/user/.local/state/devbox/tailscale/tailscaled.sock logout || true",
+  );
+  expect(await bestEffort.run("done", "abc", "--yes")).toBe("abc\tdeleted");
+  expect(bestEffort.calls).toContain("DELETE /abc");
 });
 
 test("stop and cold start respect stack-off", async () => {

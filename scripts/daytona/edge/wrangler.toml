@@ -22,3 +22,8 @@ simple = { limit = 120, period = 60 }
 name = "REGISTRATION_LIMIT"
 namespace_id = "31808102"
 simple = { limit = 10, period = 60 }
+
+[[ratelimits]]
+name = "CONTROL_LIMIT"
+namespace_id = "31808103"
+simple = { limit = 30, period = 60 }

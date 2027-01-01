@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /opt/daytona-gateway
 COPY --chmod=0644 edge/Caddyfile ./edge/Caddyfile
 COPY --chmod=0755 tunnel register register-manager check-link ready tailscale-up ./
-COPY --chmod=0755 gateway/serve gateway/desktop-offer ./gateway/
+COPY --chmod=0755 gateway/serve gateway/desktop-offer gateway/control gateway/gate ./gateway/
 COPY --chmod=0755 manager/provision manager/activity manager/enroll ./manager/
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 COPY --chmod=0755 devbox ./devbox
@@ -30,7 +30,7 @@ COPY --chmod=0755 gateway/daytona ./bin/daytona
 USER user
 ENV HOME=/home/user PATH="/home/user/.local/bin:${PATH}" \
     DEVBOX_GATEWAY_STATE=/home/user/gateway-state T3CODE_HOME=/home/user/gateway-state/t3 \
-    GATEWAY_PORT=13783 EDGE_PORT=18081
+    GATEWAY_PORT=13783 EDGE_PORT=18081 CONTROL_PORT=18083
 WORKDIR /home/user
 RUN mkdir -p "$DEVBOX_GATEWAY_STATE" && chmod 0700 "$DEVBOX_GATEWAY_STATE" && test -d "$DEVBOX_GATEWAY_STATE"
 RUN curl -fsSL --retry 3 https://t3.codes/install.sh -o /tmp/install-t3.sh \

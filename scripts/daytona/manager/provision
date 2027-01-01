@@ -26,10 +26,10 @@ def require(ok, message):
         raise SystemExit(message)
 
 
-def call(*args, timeout=360):
+def call(*args, timeout=360, env=None):
     # Never echo create responses, CLI diagnostics or enrollment output.
     return subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
-                          timeout=timeout, check=True).stdout
+                          timeout=timeout, check=True, env=env).stdout
 
 
 def api(*args):
@@ -88,6 +88,29 @@ if (name != title or workspace != str(root) or archived is not None
 print(project_id)
 '''
 
+ARCHIVE_INSTALL = r'''
+import json, os, subprocess, sys
+from pathlib import Path
+
+home = Path.home()
+op_env = home / ".config/devbox/op.env"
+agent = Path("/usr/local/bin/archive-agent")
+t3_home = Path(os.environ.get("T3CODE_HOME") or (home / ".t3"))
+env_id_file = t3_home / "userdata/environment-id"
+env_id = env_id_file.read_text().strip() if env_id_file.is_file() else ""
+if not (op_env.is_file() and agent.is_file() and os.access(agent, os.X_OK)):
+    print(json.dumps({"t3EnvironmentId": env_id, "archiveStatus": "skipped"}))
+    raise SystemExit(0)
+subprocess.run([str(agent), "install", "--all"], stdin=subprocess.DEVNULL,
+               stdout=subprocess.DEVNULL, check=True, timeout=260)
+res = subprocess.run([str(agent), "status"], stdin=subprocess.DEVNULL,
+                     capture_output=True, text=True, check=True, timeout=60)
+status = json.loads(res.stdout)
+if status.get("healthy") is not True:
+    sys.exit("Archive agent unhealthy")
+print(json.dumps({"t3EnvironmentId": env_id, "archiveStatus": "healthy"}))
+'''
+
 # Only installed on the verified 16 GiB manager shape. Keep operator overrides.
 INIT = r"""
 import json
@@ -121,8 +144,17 @@ def provision(manager, repo=None, branch=None):
                 "Missing or untrusted " + str(path))
     require(not any(os.environ.get(k) for k in ("DAYTONA_V2_API_URL", "DAYTONA_PROFILE", "DAYTONA_PROJECT", "DAYTONA_ORG", "DAYTONA_API_KEY")),
             "Use only the dedicated runner profile")
-    image = os.environ.get("DEVBOX_DAYTONA_IMAGE", "")
+    image = os.environ.get("DEVBOX_DAYTONA_IMAGE", "").strip()
+    if not image:
+        approved = state / "approved-image"
+        if approved.is_file() and not approved.is_symlink():
+            image = approved.read_text().strip()
     require(re.fullmatch(r"img_[A-Za-z0-9_-]+", image), "Set approved workspace image ID")
+    ts_hostname = os.environ.get("DEVBOX_TS_HOSTNAME", "").strip()
+    if not ts_hostname:
+        candidate = "devbox-" + manager
+        if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", candidate):
+            ts_hostname = candidate
     digest = hashlib.sha256(manager.encode()).hexdigest()[:24]
     name = "mgr-" + digest
     port = 20000 + int(digest, 16) % 10000
@@ -184,15 +216,30 @@ def provision(manager, repo=None, branch=None):
         if not resume:
             db.execute("UPDATE reservations SET sandbox=?,phase='enrolling' WHERE manager=?", (sid, manager))
     call(CLI, "sandbox", "exec", sid, "--", "python3", "-I", "-c", INIT)
+    enroll_env = dict(os.environ)
+    if ts_hostname:
+        enroll_env["DEVBOX_TS_HOSTNAME"] = ts_hostname
     try:
-        routine = call(ENROLL, sid, repo, branch, timeout=1200).strip()
+        routine = call(ENROLL, sid, repo, branch, timeout=1200, env=enroll_env).strip()
         require(routine in (b"routine-verified", b"routine-pending"), "Unexpected enrollment receipt")
+    except subprocess.CalledProcessError as exc:
+        err_text = (exc.stderr or b"").decode(errors="ignore")
+        phases = [line.strip() for line in err_text.splitlines()
+                  if re.fullmatch(r"needs_auth:[a-z0-9_-]+", line.strip())]
+        suffix = (" [" + ",".join(phases) + "]") if phases else ""
+        sys.exit(f"Enrollment pending on {sid}{suffix}. Check native GitHub and Codex logins, both checkouts, skills and Routine if staged. "
+                 f"Run provision --resume {manager} after repair. No second sandbox is needed.")
     except subprocess.SubprocessError:
         sys.exit(f"Enrollment pending on {sid}. Check native GitHub and Codex logins, both checkouts, skills and Routine if staged. "
                  f"Run provision --resume {manager} after repair. No second sandbox is needed.")
     call(CLI, "sandbox", "exec", sid, "--", "sh", "-ec", 'touch "$HOME/.config/devbox/enrollment/complete"')
     call(CLI, "sandbox", "exec", sid, "--", "sh", "-ec",
          'for n in 1 2 3 4 5 6 7 8 9 10; do ready && exit 0; sleep 2; done; exit 1')
+    archive_raw = call(CLI, "sandbox", "exec", sid, "--", "python3", "-I", "-c",
+                       ARCHIVE_INSTALL, timeout=360)
+    archive_info = json.loads(archive_raw.decode().strip()) if archive_raw and archive_raw.strip() else {}
+    t3_env_id = archive_info.get("t3EnvironmentId") or ""
+    archive_status = archive_info.get("archiveStatus") or "skipped"
     try:
         project = call(CLI, "sandbox", "exec", sid, "--", "python3", "-I", "-c",
                        PROJECT, repo, manager).decode().strip()
@@ -202,9 +249,21 @@ def provision(manager, repo=None, branch=None):
     with db:
         db.execute("UPDATE reservations SET phase='ready' WHERE manager=? AND sandbox=?", (manager, sid))
     call(SERVE, "add", manager, sid, str(port))
-    if routine == b"routine-pending":
-        print("Routine enrollment pending. Code work only, full stack pending.")
-    print(manager, sid, port, project, "route requested; independent dispatch verification required")
+    if os.environ.get("DEVBOX_PROVISION_JSON") == "1":
+        print(json.dumps({
+            "manager": manager,
+            "sandboxId": sid,
+            "port": port,
+            "t3EnvironmentId": t3_env_id,
+            "projectId": project,
+            "tsHostname": ts_hostname,
+            "routineActive": routine == b"routine-verified",
+            "archiveStatus": archive_status,
+        }, separators=(",", ":")))
+    else:
+        if routine == b"routine-pending":
+            print("Routine enrollment pending. Code work only, full stack pending.")
+        print(manager, sid, port, project, "route requested; independent dispatch verification required")
 
 
 if __name__ == "__main__":

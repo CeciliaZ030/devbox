@@ -50,7 +50,9 @@ def activate():
         and os.access("/usr/local/bin/archive-agent", os.X_OK)
         else None
     )
-    if agent and not os.path.lexists(state / "archive-scope"):
+    t3_home = Path(os.environ.get("T3CODE_HOME") or (home / ".t3"))
+    env_id = t3_home / "userdata/environment-id"
+    if agent and env_id.is_file() and not os.path.lexists(state / "archive-scope"):
         archive_env = dict(HOME=str(home),
                            PATH=os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin")
         for key in ("T3CODE_HOME", "DEVBOX_CODE_DIR"):

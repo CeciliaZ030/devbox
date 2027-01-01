@@ -9,9 +9,13 @@ git check-ref-format --branch "$3" >/dev/null
 
 DAYTONA_BIN="${DAYTONA_BIN:-/opt/daytona-gateway/bin/daytona}"
 stage_tmp=""
+err_tmp=""
 cleanup() {
   if [[ -n "$stage_tmp" ]]; then
     rm -rf "$stage_tmp"
+  fi
+  if [[ -n "$err_tmp" ]]; then
+    rm -f "$err_tmp"
   fi
 }
 trap cleanup EXIT
@@ -71,37 +75,46 @@ if [[ -n "$stage_tmp" ]]; then
   stage_tmp=""
 fi
 
-exec "$DAYTONA_BIN" sandbox exec "$1" -- sh -ec '
+err_tmp=$(mktemp)
+chmod 600 "$err_tmp"
+rc=0
+"$DAYTONA_BIN" sandbox exec "$1" -- sh -ec '
   unset GH_TOKEN GITHUB_TOKEN OPENAI_API_KEY CODEX_API_KEY ANTHROPIC_API_KEY
   export GH_CONFIG_DIR="$HOME/.config/gh-devbox" CODEX_HOME="$HOME/.codex"
   export GH_PROMPT_DISABLED=1 GIT_TERMINAL_PROMPT=0
   test -d "$HOME/.config/devbox/enrollment"
   for staged in op.env gh-token codex-auth.json claude-token; do
     if [ -f "$HOME/.devbox-new/$staged" ] && [ ! -L "$HOME/.devbox-new/$staged" ]; then
-      devbox auth --install >/dev/null 2>&1
+      devbox auth --install >/dev/null 2>&1 || { echo "needs_auth:install" >&2; exit 1; }
       break
     fi
   done
-  gh auth status --hostname github.com >/dev/null 2>&1
-  gh api user --silent >/dev/null
-  codex login status >/dev/null 2>&1
+  gh auth status --hostname github.com >/dev/null 2>&1 || { echo "needs_auth:gh" >&2; exit 1; }
+  gh api user --silent >/dev/null 2>&1 || { echo "needs_auth:gh" >&2; exit 1; }
+  codex login status >/dev/null 2>&1 || { echo "needs_auth:codex" >&2; exit 1; }
   # A successful CLI status alone can also mean an API key.
-  test -s "$CODEX_HOME/auth.json"
-  devbox auth >/dev/null 2>&1
-  gh auth setup-git --hostname github.com >/dev/null
+  test -s "$CODEX_HOME/auth.json" || { echo "needs_auth:codex" >&2; exit 1; }
+  devbox auth >/dev/null 2>&1 || { echo "needs_auth:claude" >&2; exit 1; }
+  gh auth setup-git --hostname github.com >/dev/null 2>&1 || { echo "needs_auth:gh" >&2; exit 1; }
   # The image checkout helper checks origin and branch, syncs skills and runs --check.
   case "$1" in
     aomi) peer=product-mono ;;
     product-mono) peer=aomi ;;
   esac
-  /usr/local/bin/checkout "$1" "$2" >/dev/null
-  /usr/local/bin/checkout "$peer" main >/dev/null
+  /usr/local/bin/checkout "$1" "$2" >/dev/null 2>&1
+  /usr/local/bin/checkout "$peer" main >/dev/null 2>&1
   for file in "$HOME/.config/devbox/op.env" "$HOME/.devbox-new/op.env"; do
     if [ -e "$file" ] || [ -L "$file" ]; then
-      /usr/local/bin/activate-routine >/dev/null
+      /usr/local/bin/activate-routine >/dev/null 2>&1 || { echo "needs_auth:routine" >&2; exit 1; }
+      # Run devbox auth after op.env is active so installGemini() always runs with op.env present.
+      devbox auth >/dev/null 2>&1 || { echo "needs_auth:gemini" >&2; exit 1; }
       echo routine-verified
       exit 0
     fi
   done
   echo routine-pending
-' enroll "$2" "$3" </dev/null 2>/dev/null
+' enroll "$2" "$3" </dev/null 2>"$err_tmp" || rc=$?
+if [[ -s "$err_tmp" ]]; then
+  grep -E '^needs_auth:[a-z0-9_-]+$' "$err_tmp" >&2 || true
+fi
+exit "$rc"

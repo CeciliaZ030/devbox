@@ -2,19 +2,21 @@
 """One sample for a provisioned manager. Exit 0 to route, 3 to leave asleep."""
 import json
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import subprocess
 import sys
 
 CLI = Path(__file__).resolve().parents[1] / "bin/daytona"
-# Read only activity metadata. A running stack or explicit hold protects interactive work.
+DEFAULT_STACK_IDLE_SECONDS = 14400
+# Read only activity metadata. Active runs, stack lock, or explicit hold protect interactive work.
+# A running stack without active runs stays awake up to DEVBOX_STACK_IDLE_SECONDS (4h), then auto-downs.
 PROBE = """
-import os, sqlite3
+import fcntl, os, sqlite3
 from pathlib import Path
 base = Path(os.environ.get("T3CODE_HOME", Path.home()/".t3"))
 config = Path.home()/".config/devbox"
-import fcntl
-lock = Path.home()/".config/devbox/stack.lock"
+lock = config/"stack.lock"
 if lock.exists():
     with lock.open("rb") as handle:
         try:
@@ -28,8 +30,12 @@ with sqlite3.connect((base/"userdata/statev2.sqlite").as_uri()+"?mode=ro", uri=T
         max(unixepoch(completed_at)) FROM orchestration_v2_projection_runs''').fetchone()
     resumed = config/"resumed-at"
     last = max(last or 0, int(resumed.stat().st_mtime) if resumed.exists() else 0)
-    print("active" if busy or (config/"keep-awake").exists() or not (config/"stack-off").exists()
-          else last or 0)
+    if busy or (config/"keep-awake").exists():
+        print("active")
+    elif not (config/"stack-off").exists():
+        print(f"stack:{last or 0}")
+    else:
+        print(last or 0)
 """
 
 def cli(*args, timeout=30):
@@ -50,18 +56,41 @@ def sample(owner, sid, now):
     if policy["on_timeout"] != "pause" or policy["on_idle_timeout"] != "pause":
         return 3
     idle = policy["idle_expiry_seconds"]
+    stack_idle = int(os.environ.get("DEVBOX_STACK_IDLE_SECONDS") or DEFAULT_STACK_IDLE_SECONDS)
     near_expiry = age(policy["timeout_at"], now) >= -1800
-    if not near_expiry and age(box["started_at"], now) < idle:
+    if not near_expiry and age(box["started_at"], now) < min(idle, stack_idle):
         return 0
     activity = cli("exec", sid, "--", "python3", "-I", "-c", PROBE)
-    if activity != "active" and min(age(box["started_at"], now), now-int(activity)) >= idle:
-        # Recheck at the boundary. Never stop/delete a disk on an idle decision.
-        cli("exec", sid, "--", "devbox", "check-active")
-        cli("exec", sid, "--", "sh", "-ec",
-            'if [ -f "$HOME/.config/devbox/archive-scope" ]; then archive-agent checkpoint; fi',
-            timeout=260)
-        cli("pause", sid)
-        return 3
+    stack_running = False
+    last_ts = None
+    if activity == "active":
+        last_ts = None
+    elif activity.startswith("stack:"):
+        stack_running = True
+        last_ts = int(activity.split(":", 1)[1])
+    else:
+        last_ts = int(activity)
+    if last_ts is not None:
+        idle_age = min(age(box["started_at"], now), now - last_ts)
+        if stack_running and idle_age >= stack_idle:
+            # Recheck at the boundary. Auto-down idle stack after 4h before checkpoint and pause.
+            cli("exec", sid, "--", "devbox", "check-active")
+            cli("exec", sid, "--", "sh", "-ec",
+                'aomi-dev down vm && touch "$HOME/.config/devbox/stack-off" && rm -f "$HOME/.config/devbox/portal-port"',
+                timeout=180)
+            cli("exec", sid, "--", "sh", "-ec",
+                'if [ -f "$HOME/.config/devbox/archive-scope" ]; then archive-agent checkpoint; fi',
+                timeout=260)
+            cli("pause", sid)
+            return 3
+        if not stack_running and idle_age >= idle:
+            # Recheck at the boundary. Never stop/delete a disk on an idle decision.
+            cli("exec", sid, "--", "devbox", "check-active")
+            cli("exec", sid, "--", "sh", "-ec",
+                'if [ -f "$HOME/.config/devbox/archive-scope" ]; then archive-agent checkpoint; fi',
+                timeout=260)
+            cli("pause", sid)
+            return 3
     if near_expiry:
         cli("update", sid, "--lifecycle-timeout", str(policy["timeout_seconds"])+"s")
     return 0

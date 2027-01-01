@@ -1,0 +1,144 @@
+#!/usr/bin/python3 -I
+"""Unified SSH ForceCommand dispatcher for the Daytona Gateway.
+
+Routes:
+  - SSH_ORIGINAL_COMMAND == "desktop" -> exec gateway/desktop-offer
+  - SSH_ORIGINAL_COMMAND starting with "control " -> forward to local control daemon
+  - Everything else -> exit 1
+
+If DEVBOX_SSH_ROLE == "desktop", any non-"desktop" command is rejected.
+"""
+from http.client import HTTPConnection, HTTPException
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import sys
+
+os.umask(0o077)
+
+ROOT = Path(__file__).resolve().parents[1]
+STATE = Path(os.environ.get("DEVBOX_GATEWAY_STATE", str(ROOT / "state")))
+CONTROL_PORT = int(os.environ.get("CONTROL_PORT", "18083"))
+KEY_PATH = STATE / "control-internal.key"
+JOB_ID_RE = re.compile(r"^[a-f0-9]{32}$")
+TARGET_RE = re.compile(r"^(?:[a-z0-9][a-z0-9-]{0,38}[a-z0-9]|sbx_[a-zA-Z0-9_-]+)$")
+
+
+def read_internal_key() -> str:
+    try:
+        st = KEY_PATH.lstat()
+    except OSError:
+        sys.exit("Control plane key unavailable")
+    if KEY_PATH.is_symlink() or not KEY_PATH.is_file() or st.st_uid != os.getuid() or (st.st_mode & 0o077):
+        sys.exit("Unsafe control plane key")
+    key = KEY_PATH.read_text(encoding="utf-8").strip()
+    if not key:
+        sys.exit("Empty control plane key")
+    return key
+
+
+def parse_control_command(tokens: list[str]) -> tuple[str, str, dict | None]:
+    if not tokens:
+        sys.exit("Missing control subcommand")
+    sub = tokens[0]
+    rest = tokens[1:]
+    if sub == "provision":
+        if len(rest) == 3:
+            manager, repo, branch = rest
+            return "POST", "/control/provision", {"manager": manager, "repo": repo, "branch": branch}
+        if len(rest) == 5 and rest[3] == "--idempotency-key":
+            manager, repo, branch, _, idem = rest
+            return "POST", "/control/provision", {
+                "manager": manager,
+                "repo": repo,
+                "branch": branch,
+                "idempotencyKey": idem,
+            }
+        sys.exit("usage: control provision MANAGER REPO BRANCH [--idempotency-key KEY]")
+    if sub == "resume-provision":
+        if len(rest) != 1:
+            sys.exit("usage: control resume-provision MANAGER")
+        return "POST", "/control/provision/resume", {"manager": rest[0]}
+    if sub == "job":
+        if len(rest) != 1 or not JOB_ID_RE.fullmatch(rest[0]):
+            sys.exit("usage: control job JOB_ID")
+        return "GET", f"/control/jobs/{rest[0]}", None
+    if sub == "managers":
+        if rest:
+            sys.exit("usage: control managers")
+        return "GET", "/control/managers", None
+    if sub in ("stop", "resume"):
+        if len(rest) != 1 or not TARGET_RE.fullmatch(rest[0]):
+            sys.exit(f"usage: control {sub} MANAGER_OR_SANDBOX")
+        return "POST", f"/control/managers/{rest[0]}/{sub}", {}
+    if sub == "done":
+        if len(rest) == 1 and TARGET_RE.fullmatch(rest[0]):
+            return "POST", f"/control/managers/{rest[0]}/done", {}
+        if len(rest) == 2 and TARGET_RE.fullmatch(rest[0]) and rest[1] == "--keep":
+            return "POST", f"/control/managers/{rest[0]}/done", {"keep": True}
+        sys.exit("usage: control done MANAGER_OR_SANDBOX [--keep]")
+    sys.exit("Unsupported control subcommand")
+
+
+def main() -> int:
+    original = os.environ.get("SSH_ORIGINAL_COMMAND", "").strip()
+    role = os.environ.get("DEVBOX_SSH_ROLE", "").strip()
+
+    if role == "desktop" and original != "desktop":
+        print("Command not permitted for desktop role", file=sys.stderr)
+        return 1
+
+    if original == "desktop":
+        target = str(ROOT / "gateway/desktop-offer")
+        os.execv(target, [target])
+
+    if not original.startswith("control "):
+        print("Unsupported command", file=sys.stderr)
+        return 1
+
+    try:
+        tokens = shlex.split(original)
+    except ValueError:
+        print("Malformed control command", file=sys.stderr)
+        return 1
+
+    if not tokens or tokens[0] != "control":
+        print("Unsupported command", file=sys.stderr)
+        return 1
+
+    method, path, payload = parse_control_command(tokens[1:])
+    key = read_internal_key()
+    caller = os.environ.get("DEVBOX_CALLER", "").strip() or "local"
+
+    body = b""
+    headers = {
+        "X-Devbox-Control-Auth": key,
+        "X-Devbox-Verified-Caller": caller,
+    }
+    if payload is not None:
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+        headers["Content-Length"] = str(len(body))
+
+    conn = HTTPConnection("127.0.0.1", CONTROL_PORT, timeout=30)
+    try:
+        conn.request(method, path, body=body if payload is not None else None, headers=headers)
+        res = conn.getresponse()
+        resp_body = res.read(1024 * 1024).decode("utf-8", errors="replace")
+    except (OSError, HTTPException):
+        print("Control daemon unreachable", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+
+    if resp_body:
+        sys.stdout.write(resp_body)
+        if not resp_body.endswith("\n"):
+            sys.stdout.write("\n")
+    return 0 if 200 <= res.status < 300 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

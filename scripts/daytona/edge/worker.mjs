@@ -25,6 +25,123 @@ function signedUpload(request, url) {
     raw === url.pathname;
 }
 
+const MAX_CONTROL_BODY = 8192;
+const controlRoutes = [
+  { method: "POST", pattern: /^\/control\/provision$/, scope: "provision" },
+  { method: "POST", pattern: /^\/control\/provision\/resume$/, scope: "provision" },
+  { method: "GET", pattern: /^\/control\/jobs\/[a-f0-9]{32}$/, scope: "read" },
+  { method: "GET", pattern: /^\/control\/managers$/, scope: "read" },
+  { method: "POST", pattern: /^\/control\/managers\/(?:[a-z0-9][a-z0-9-]{0,38}[a-z0-9]|sbx_[a-zA-Z0-9_-]+)\/stop$/, scope: "stop" },
+  { method: "POST", pattern: /^\/control\/managers\/(?:[a-z0-9][a-z0-9-]{0,38}[a-z0-9]|sbx_[a-zA-Z0-9_-]+)\/resume$/, scope: "resume" },
+  { method: "POST", pattern: /^\/control\/managers\/(?:[a-z0-9][a-z0-9-]{0,38}[a-z0-9]|sbx_[a-zA-Z0-9_-]+)\/done$/, scope: "done" },
+];
+
+function matchControlRoute(request, url) {
+  if (!url.pathname.startsWith("/control/")) return null;
+  if (url.search) return null;
+  const raw = request.url.slice(url.origin.length).split(/[?#]/, 1)[0];
+  if (/%(?:2f|5c|2e)/i.test(raw) || raw.includes("..") || raw.includes("\\") || raw !== url.pathname) {
+    return null;
+  }
+  for (const route of controlRoutes) {
+    if (request.method === route.method && route.pattern.test(url.pathname)) return route;
+  }
+  return null;
+}
+
+async function readBoundedBody(request, maxBytes) {
+  const cl = request.headers.get("content-length");
+  if (cl !== null) {
+    const n = Number(cl);
+    if (!Number.isFinite(n) || n < 0 || n > maxBytes) return null;
+  }
+  if (!request.body) return new Uint8Array(0);
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        void reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
+}
+
+function toHex(buf) {
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+
+function fromHex(hex) {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+async function verifyControlAuth(request, url, rawBody, scope, env) {
+  if (!env.CONTROL_INTERNAL_TOKEN || !env.CONTROL_CALLER_KEYS) return { status: 503 };
+  let keys;
+  try {
+    keys = typeof env.CONTROL_CALLER_KEYS === "string"
+      ? JSON.parse(env.CONTROL_CALLER_KEYS)
+      : env.CONTROL_CALLER_KEYS;
+  } catch {
+    return { status: 503 };
+  }
+  if (!keys || typeof keys !== "object" || Array.isArray(keys)) return { status: 503 };
+  const caller = request.headers.get("X-Devbox-Caller") || "";
+  const tsRaw = request.headers.get("X-Devbox-Timestamp") || "";
+  const sigHeader = request.headers.get("X-Devbox-Signature") || "";
+  if (!/^[A-Za-z0-9._:@-]{1,64}$/.test(caller) || !/^\d{10,12}$/.test(tsRaw) ||
+      !/^v1=[0-9a-f]{64}$/.test(sigHeader)) {
+    return { status: 401 };
+  }
+  const ts = Number(tsRaw);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (Math.abs(nowSec - ts) > 300) return { status: 401 };
+  if (!Object.prototype.hasOwnProperty.call(keys, caller)) return { status: 401 };
+  const entry = keys[caller];
+  if (!entry || typeof entry !== "object" || typeof entry.key !== "string" || !entry.key ||
+      !Array.isArray(entry.scopes)) {
+    return { status: 401 };
+  }
+  const bodyHash = toHex(await crypto.subtle.digest("SHA-256", rawBody));
+  const canonical = `${tsRaw}.${request.method}.${url.pathname}.${bodyHash}`;
+  const enc = new TextEncoder();
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(entry.key),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["verify"],
+  );
+  const valid = await crypto.subtle.verify(
+    "HMAC",
+    cryptoKey,
+    fromHex(sigHeader.slice(3)),
+    enc.encode(canonical),
+  );
+  if (!valid) return { status: 401 };
+  if (!entry.scopes.includes("*") && !entry.scopes.includes(scope)) return { status: 403 };
+  return { status: 200, caller };
+}
+
 let lease;
 export async function mint(env, port) {
   const response = await fetch("https://api.daytona.com/sandboxes/" + env.SANDBOX_ID + "/access-token", {
@@ -73,7 +190,9 @@ async function rejection(response, shape) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
-    const allowed = methods.get(url.pathname)?.includes(request.method) ||
+    const controlRoute = matchControlRoute(request, url);
+    const allowed = Boolean(controlRoute) ||
+      methods.get(url.pathname)?.includes(request.method) ||
       (request.method === "GET" && /^\/assets\/[a-zA-Z0-9._/-]+$/.test(url.pathname)) ||
       signedUpload(request, url);
     if (!allowed || url.origin !== "https://" + env.EDGE_HOST ||
@@ -82,8 +201,9 @@ export default {
     const origin = request.headers.get("Origin");
     if (origin && origin !== url.origin) return new Response(null, {status: 403});
     try {
-      // These routes precede OAuth. Do not spend a Preview lease on a denied request.
-      const binding = url.pathname.startsWith("/.well-known/") ? "DISCOVERY_LIMIT" :
+      // These routes precede OAuth or control-plane auth. Do not spend a Preview lease on a denied request.
+      const binding = controlRoute ? "CONTROL_LIMIT" :
+        url.pathname.startsWith("/.well-known/") ? "DISCOVERY_LIMIT" :
         url.pathname === "/oauth/mcp/register" ? "REGISTRATION_LIMIT" : null;
       if (binding) {
         const key = request.headers.get("CF-Connecting-IP") || "unknown";
@@ -91,6 +211,19 @@ export default {
         if (!success) return new Response(null, { status: 429, headers: {
           "Retry-After": "60", "Cache-Control": "no-store",
         }});
+      }
+      let controlBody = null;
+      let verifiedCaller = null;
+      if (controlRoute) {
+        controlBody = await readBoundedBody(request, MAX_CONTROL_BODY);
+        if (controlBody === null) {
+          return new Response(null, { status: 413, headers: { "Cache-Control": "no-store" } });
+        }
+        const authResult = await verifyControlAuth(request, url, controlBody, controlRoute.scope, env);
+        if (authResult.status !== 200) {
+          return new Response(null, { status: authResult.status, headers: { "Cache-Control": "no-store" } });
+        }
+        verifiedCaller = authResult.caller;
       }
       const target = new URL(env.PREVIEW_ORIGIN);
       const port = Number(env.EDGE_PORT || "18081");
@@ -100,26 +233,37 @@ export default {
       const key = env.SANDBOX_ID + ":" + target.origin;
       if (lease?.key !== key || lease.until <= Date.now()) lease = {key, ...await mint(env, port)};
       const headers = new Headers();
-      for (const name of ["accept", "content-type", "origin", "cookie",
-                          "mcp-session-id", "mcp-protocol-version", "last-event-id"]) {
-        if (request.headers.has(name)) headers.set(name, request.headers.get(name));
-      }
-      // Stateless MCP binds these headers to the JSON-RPC body. Preserve the
-      // original encoded values and let T3 validate them, never synthesize them.
-      if (url.pathname === "/mcp") {
-        for (const name of ["mcp-method", "mcp-name"]) {
+      if (controlRoute) {
+        for (const name of ["accept", "content-type"]) {
           if (request.headers.has(name)) headers.set(name, request.headers.get(name));
         }
-      }
-      // Private Preview consumes Authorization. Only the original client bearer
-      // may populate the internal header, and only on the fixed MCP route.
-      const auth = request.headers.get("authorization");
-      if (url.pathname === "/mcp" && auth && /^Bearer +[^\s,]+$/i.test(auth)) {
-        headers.set("X-T3-Edge-Authorization", auth);
+        headers.set("X-Devbox-Control-Auth", env.CONTROL_INTERNAL_TOKEN);
+        headers.set("X-Devbox-Verified-Caller", verifiedCaller);
+      } else {
+        for (const name of ["accept", "content-type", "origin", "cookie",
+                            "mcp-session-id", "mcp-protocol-version", "last-event-id"]) {
+          if (request.headers.has(name)) headers.set(name, request.headers.get(name));
+        }
+        // Stateless MCP binds these headers to the JSON-RPC body. Preserve the
+        // original encoded values and let T3 validate them, never synthesize them.
+        if (url.pathname === "/mcp") {
+          for (const name of ["mcp-method", "mcp-name"]) {
+            if (request.headers.has(name)) headers.set(name, request.headers.get(name));
+          }
+        }
+        // Private Preview consumes Authorization. Only the original client bearer
+        // may populate the internal header, and only on the fixed MCP route.
+        const auth = request.headers.get("authorization");
+        if (url.pathname === "/mcp" && auth && /^Bearer +[^\s,]+$/i.test(auth)) {
+          headers.set("X-T3-Edge-Authorization", auth);
+        }
       }
       headers.set("X-Daytona-Preview-Token", lease.token);
+      const upstreamBody = controlRoute
+        ? (request.method === "GET" ? undefined : controlBody)
+        : request.body;
       const upstream = await fetch(target.origin + url.pathname + url.search, {
-        method: request.method, headers, body: request.body, redirect: "manual"
+        method: request.method, headers, body: upstreamBody, redirect: "manual"
       });
       if (ctx && url.pathname === "/mcp" && upstream.status === 400) {
         const shape = ["mcp-session-id", "mcp-protocol-version", "mcp-method", "mcp-name"]
@@ -133,6 +277,8 @@ export default {
       const response = new Response(upstream.body, upstream);
       response.headers.delete("X-Daytona-Preview-Token");
       response.headers.delete("X-T3-Edge-Authorization");
+      response.headers.delete("X-Devbox-Control-Auth");
+      response.headers.delete("X-Devbox-Verified-Caller");
       response.headers.set("Cache-Control", "no-store");
       return response;
     } catch { return new Response(null, {status: 503}); }

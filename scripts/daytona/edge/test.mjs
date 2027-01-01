@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 const config = readFileSync(new URL("./wrangler.toml", import.meta.url), "utf8");
 assert.match(config, /^compatibility_flags\s*=.*"fetch_redirect_error"/m);
 const hits = [];
-for (const name of ["DISCOVERY_LIMIT", "REGISTRATION_LIMIT"]) {
+for (const name of ["DISCOVERY_LIMIT", "REGISTRATION_LIMIT", "CONTROL_LIMIT"]) {
   assert.ok(config.includes('name = "' + name + '"'));
 }
 const env = {SANDBOX_ID:"sbx_fixture", DAYTONA_API_KEY:"fixture",
@@ -190,4 +190,167 @@ console.log("Worker fixture passed");
   }
   assert.equal(seen.length, 3, "blocked upload requests must not reach the preview");
   console.log("Upload route fixture passed");
+}
+
+// Control plane HMAC auth, rate limiting, body limit, scopes, and header hygiene.
+{
+  const caddyfile = readFileSync(new URL("./Caddyfile", import.meta.url), "utf8");
+  assert.ok(caddyfile.includes("@control"), "Caddyfile must define @control matcher");
+  assert.ok(caddyfile.includes("header X-Devbox-Control-Auth *"), "Caddyfile must require X-Devbox-Control-Auth");
+  assert.ok(caddyfile.includes("header_down -X-Devbox-Control-Auth"), "Caddyfile must strip X-Devbox-Control-Auth downstream");
+
+  const enc = new TextEncoder();
+  const toHex = buf => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, "0")).join("");
+  async function signControl(secret, ts, method, pathname, bodyStr = "") {
+    const raw = enc.encode(bodyStr);
+    const bodyHash = toHex(await crypto.subtle.digest("SHA-256", raw));
+    const canonical = `${ts}.${method}.${pathname}.${bodyHash}`;
+    const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const sig = toHex(await crypto.subtle.sign("HMAC", key, enc.encode(canonical)));
+    return "v1=" + sig;
+  }
+
+  let controlMints = 0;
+  let controlSeen = [];
+  const controlEnv = {
+    SANDBOX_ID: "sbx_control_fixture",
+    DAYTONA_API_KEY: "fixture",
+    EDGE_HOST: "gateway.example.invalid",
+    PREVIEW_ORIGIN: "https://18081-ctrl.ash-1.daytonaproxy03.net",
+    CONTROL_INTERNAL_TOKEN: "internal-secret-fixture",
+    CONTROL_CALLER_KEYS: JSON.stringify({
+      dottie: { key: "dottie-secret-fixture", scopes: ["provision", "read", "stop", "resume", "done"] },
+      reader: { key: "reader-secret-fixture", scopes: ["read"] },
+    }),
+    CONTROL_LIMIT: { limit: async () => ({ success: true }) },
+  };
+
+  globalThis.fetch = async (target, init) => {
+    if (target === "https://api.daytona.com/sandboxes/sbx_control_fixture/access-token") {
+      ++controlMints;
+      return Response.json({
+        access_token: "ctrl-preview-token",
+        operations: [],
+        ports: [18081],
+        expires_at: new Date(Date.now() + 600000).toISOString(),
+      });
+    }
+    controlSeen.push({
+      target,
+      method: init.method,
+      auth: init.headers.get("X-Devbox-Control-Auth"),
+      caller: init.headers.get("X-Devbox-Verified-Caller"),
+      preview: init.headers.get("X-Daytona-Preview-Token"),
+      authorization: init.headers.get("Authorization"),
+      body: init.body ? new TextDecoder().decode(init.body) : "",
+    });
+    return Response.json({ ok: true }, {
+      status: 202,
+      headers: {
+        "X-Devbox-Control-Auth": "must-strip",
+        "X-Devbox-Verified-Caller": "must-strip",
+        "X-Daytona-Preview-Token": "must-strip",
+      },
+    });
+  };
+
+  const nowTs = String(Math.floor(Date.now() / 1000));
+
+  // Rate limit blocks before minting.
+  controlEnv.CONTROL_LIMIT = { limit: async ({ key }) => { assert.equal(key, "198.51.100.7"); return { success: false }; } };
+  const rlRes = await worker.fetch(new Request("https://" + controlEnv.EDGE_HOST + "/control/managers", {
+    method: "GET",
+    headers: { "CF-Connecting-IP": "198.51.100.7" },
+  }), controlEnv);
+  assert.equal(rlRes.status, 429);
+  assert.equal(rlRes.headers.get("Retry-After"), "60");
+  assert.equal(controlMints, 0);
+  assert.equal(controlSeen.length, 0);
+  controlEnv.CONTROL_LIMIT = { limit: async () => ({ success: true }) };
+
+  // Oversized body (>8KiB) rejected with 413 before minting.
+  const bigBody = "a".repeat(8193);
+  const bigSig = await signControl("dottie-secret-fixture", nowTs, "POST", "/control/provision", bigBody);
+  const bigRes = await worker.fetch(new Request("https://" + controlEnv.EDGE_HOST + "/control/provision", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Devbox-Caller": "dottie",
+      "X-Devbox-Timestamp": nowTs,
+      "X-Devbox-Signature": bigSig,
+    },
+    body: bigBody,
+  }), controlEnv);
+  assert.equal(bigRes.status, 413);
+  assert.equal(controlMints, 0);
+
+  // Invalid / expired / spoofed / wrong-scope requests must all fail before minting.
+  const provBody = JSON.stringify({ manager: "alpha-1", repo: "aomi", branch: "main" });
+  const goodSig = await signControl("dottie-secret-fixture", nowTs, "POST", "/control/provision", provBody);
+  const staleTs = String(Math.floor(Date.now() / 1000) - 301);
+  const staleSig = await signControl("dottie-secret-fixture", staleTs, "POST", "/control/provision", provBody);
+  const futureTs = String(Math.floor(Date.now() / 1000) + 301);
+  const futureSig = await signControl("dottie-secret-fixture", futureTs, "POST", "/control/provision", provBody);
+  const readerSig = await signControl("reader-secret-fixture", nowTs, "POST", "/control/provision", provBody);
+
+  for (const [label, path, method, headers, body, expectedStatus] of [
+    ["missing auth", "/control/managers", "GET", {}, undefined, 401],
+    ["unknown caller", "/control/provision", "POST", { "X-Devbox-Caller": "ghost", "X-Devbox-Timestamp": nowTs, "X-Devbox-Signature": goodSig }, provBody, 401],
+    ["stale timestamp", "/control/provision", "POST", { "X-Devbox-Caller": "dottie", "X-Devbox-Timestamp": staleTs, "X-Devbox-Signature": staleSig }, provBody, 401],
+    ["future timestamp", "/control/provision", "POST", { "X-Devbox-Caller": "dottie", "X-Devbox-Timestamp": futureTs, "X-Devbox-Signature": futureSig }, provBody, 401],
+    ["tampered body", "/control/provision", "POST", { "X-Devbox-Caller": "dottie", "X-Devbox-Timestamp": nowTs, "X-Devbox-Signature": goodSig }, provBody + " ", 401],
+    ["insufficient scope", "/control/provision", "POST", { "X-Devbox-Caller": "reader", "X-Devbox-Timestamp": nowTs, "X-Devbox-Signature": readerSig }, provBody, 403],
+    ["bad job id", "/control/jobs/not-hex", "GET", {}, undefined, 404],
+    ["query string", "/control/managers?foo=bar", "GET", {}, undefined, 404],
+    ["encoded slash", "/control/managers/alpha%2Fstop", "POST", {}, "{}", 404],
+    ["wrong method", "/control/managers", "POST", {}, "{}", 404],
+  ]) {
+    const res = await worker.fetch(new Request("https://" + controlEnv.EDGE_HOST + path, { method, headers, body }), controlEnv);
+    assert.equal(res.status, expectedStatus, label);
+  }
+  assert.equal(controlMints, 0, "rejected control requests must never mint a preview token");
+  assert.equal(controlSeen.length, 0, "rejected control requests must never reach upstream");
+
+  // Valid requests across all 5 narrow control routes.
+  const jobId = "0123456789abcdef0123456789abcdef";
+  const validCases = [
+    ["POST", "/control/provision", provBody],
+    ["POST", "/control/provision/resume", JSON.stringify({ manager: "alpha-1" })],
+    ["GET", "/control/jobs/" + jobId, ""],
+    ["GET", "/control/managers", ""],
+    ["POST", "/control/managers/alpha-1/stop", "{}"],
+    ["POST", "/control/managers/sbx_abc123/resume", "{}"],
+    ["POST", "/control/managers/alpha-1/done", JSON.stringify({ keep: true })],
+  ];
+  for (const [method, path, bodyStr] of validCases) {
+    const sig = await signControl("dottie-secret-fixture", nowTs, method, path, bodyStr);
+    const res = await worker.fetch(new Request("https://" + controlEnv.EDGE_HOST + path, {
+      method,
+      headers: {
+        ...(method === "POST" ? { "Content-Type": "application/json" } : {}),
+        "Authorization": "Bearer should-strip",
+        "X-Devbox-Control-Auth": "spoofed-token",
+        "X-Devbox-Verified-Caller": "spoofed-caller",
+        "X-Devbox-Caller": "dottie",
+        "X-Devbox-Timestamp": nowTs,
+        "X-Devbox-Signature": sig,
+      },
+      ...(method === "POST" ? { body: bodyStr } : {}),
+    }), controlEnv);
+    assert.equal(res.status, 202, `${method} ${path}`);
+    assert.equal(res.headers.get("Cache-Control"), "no-store");
+    assert.equal(res.headers.get("X-Devbox-Control-Auth"), null);
+    assert.equal(res.headers.get("X-Devbox-Verified-Caller"), null);
+    assert.equal(res.headers.get("X-Daytona-Preview-Token"), null);
+    const last = controlSeen.at(-1);
+    assert.equal(last.target, controlEnv.PREVIEW_ORIGIN + path);
+    assert.equal(last.method, method);
+    assert.equal(last.auth, "internal-secret-fixture");
+    assert.equal(last.caller, "dottie");
+    assert.equal(last.preview, "ctrl-preview-token");
+    assert.equal(last.authorization, null);
+    assert.equal(last.body, bodyStr);
+  }
+  assert.equal(controlMints, 1, "valid control requests reuse preview lease");
+  console.log("Control route fixture passed");
 }

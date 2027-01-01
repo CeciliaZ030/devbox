@@ -24,6 +24,7 @@ if not state.is_absolute() or state.is_symlink() or state.stat().st_mode & 0o077
     sys.exit("Unsafe Gateway state directory")
 port = int(os.environ.get("GATEWAY_PORT", "13783"))
 edge_port = int(os.environ.get("EDGE_PORT", "18081"))
+control_port = int(os.environ.get("CONTROL_PORT", "18083"))
 host_file = state / "edge-host"
 edge_host = host_file.read_text().strip() if host_file.is_file() else os.environ.get("EDGE_HOST", "")
 if edge_host and not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", edge_host):
@@ -33,9 +34,10 @@ ts_hostname = ts_host_file.read_text().strip() if ts_host_file.is_file() else os
 if ts_hostname and not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?", ts_hostname):
     sys.exit("Invalid GATEWAY_TS_HOSTNAME")
 ssh_port = int(os.environ.get("GATEWAY_SSH_PORT", "2222"))
-if not (1024 <= port <= 65535 and 1024 <= edge_port <= 65535 and port != edge_port):
+if not (1024 <= port <= 65535 and 1024 <= edge_port <= 65535 and 1024 <= control_port <= 65535
+        and len({port, edge_port, control_port}) == 3):
     sys.exit("Invalid or conflicting gateway ports")
-if ts_hostname and not (1024 <= ssh_port <= 65535 and ssh_port not in (port, edge_port)):
+if ts_hostname and not (1024 <= ssh_port <= 65535 and ssh_port not in (port, edge_port, control_port)):
     sys.exit("Invalid or conflicting gateway SSH port")
 base = state / "t3"
 env = dict(HOME=str(Path.home()), PATH=str(root / "bin") + ":" + os.environ["PATH"],
@@ -51,6 +53,40 @@ def listener_closed(number):
     with socket.socket() as sock:
         sock.settimeout(1)
         return sock.connect_ex(("127.0.0.1", number)) == errno.ECONNREFUSED
+
+
+def cleanup_done_manager(conn, manager, number):
+    conn.execute("BEGIN IMMEDIATE")
+    conn.execute("DELETE FROM assignments WHERE manager=?", (manager,))
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='reservations'").fetchone():
+        conn.execute("DELETE FROM reservations WHERE manager=?", (manager,))
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='enrollment_plans'").fetchone():
+        conn.execute("DELETE FROM enrollment_plans WHERE manager=?", (manager,))
+    conn.execute("DELETE FROM suspended WHERE manager=?", (manager,))
+    conn.execute("DELETE FROM drain WHERE manager=?", (manager,))
+    conn.commit()
+    t3_bin = shutil.which("t3", path=env["PATH"]) or str(Path.home() / ".local/bin/t3")
+    target_url = f"http://127.0.0.1:{number}"
+    try:
+        res = sp.run([t3_bin, "environment", "list", "--json"], env=env,
+                     stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL,
+                     text=True, timeout=15, check=False)
+        if res.returncode == 0 and res.stdout:
+            envs = json.loads(res.stdout)
+            if isinstance(envs, list):
+                for item in envs:
+                    if not isinstance(item, dict):
+                        continue
+                    urls = item.get("urls") or []
+                    env_id = item.get("environmentId")
+                    if isinstance(env_id, str) and env_id and any(
+                        isinstance(u, str) and u.rstrip("/") == target_url for u in urls
+                    ):
+                        sp.run([t3_bin, "environment", "unlink", env_id], env=env,
+                               stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
+                               timeout=15, check=False)
+    except (OSError, sp.SubprocessError, ValueError, TypeError):
+        pass
 
 
 def route_action(args):
@@ -110,6 +146,8 @@ def route_action(args):
                     if lifecycle:
                         # Keep the lock across the second active check and handoff.
                         sp.run([root / "devbox", *args], check=True)
+                        if verb == "done" and "--keep" not in flags:
+                            cleanup_done_manager(conn, manager, number)
                     return
                 time.sleep(0.25)
             sys.exit("Gateway drain timed out. Route remains suspended; inspect before resume.")
@@ -129,7 +167,7 @@ if sys.argv[1:]:
     if not (re.fullmatch(r"[a-zA-Z0-9._:-]{1,200}", manager)
             and re.fullmatch(r"sbx_[a-zA-Z0-9_-]+", box)
             and re.fullmatch(r"[1-9][0-9]{3,4}", local)
-            and 1024 <= int(local) <= 65535 and int(local) not in (port, edge_port)):
+            and 1024 <= int(local) <= 65535 and int(local) not in (port, edge_port, control_port)):
         sys.exit("Invalid route")
     with sqlite3.connect(db) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -211,8 +249,8 @@ def prepare_sshd(ssh_dir):
         "AllowAgentForwarding no",
         "X11Forwarding no",
         "PermitTTY no",
-        f"ForceCommand {root / 'gateway/desktop-offer'}",
-        f"SetEnv DEVBOX_GATEWAY_STATE={state} TS_DOMAIN={ts_domain}",
+        f"ForceCommand {root / 'gateway/gate'}",
+        f"SetEnv DEVBOX_GATEWAY_STATE={state} TS_DOMAIN={ts_domain} CONTROL_PORT={control_port}",
         "",
     ])
     tmp = cfg_path.with_suffix(".tmp")
@@ -228,7 +266,7 @@ def shutdown(*_):
 
 signal.signal(signal.SIGTERM, shutdown)
 signal.signal(signal.SIGINT, shutdown)
-server = proxy = ts_proc = sshd_proc = None
+server = proxy = control_proc = ts_proc = sshd_proc = None
 ts_has_ssh = False
 tunnels, checks, retry = {}, {}, {}
 samples, due, awake = {}, {}, set()
@@ -247,7 +285,15 @@ try:
             stop(proxy)
             proxy = launch("caddy", "run", "--adapter", "caddyfile", "--config",
                            root / "edge/Caddyfile", EDGE_HOST=edge_host,
-                           EDGE_PORT=str(edge_port), T3_PORT=str(port))
+                           EDGE_PORT=str(edge_port), T3_PORT=str(port),
+                           CONTROL_PORT=str(control_port))
+        want_control = (state / "control-internal.key").is_file()
+        if want_control and (control_proc is None or control_proc.poll() is not None):
+            stop(control_proc)
+            control_proc = launch(root / "gateway/control", CONTROL_PORT=str(control_port))
+        elif not want_control and control_proc is not None:
+            stop(control_proc)
+            control_proc = None
         if ts_hostname:
             want_ssh = (state / "ssh/authorized_keys").is_file()
             if want_ssh and (sshd_proc is None or sshd_proc.poll() is not None):
@@ -353,5 +399,5 @@ try:
                                            manager, box, str(number))
         time.sleep(2)
 finally:
-    for proc in [*samples.values(), *checks.values(), *tunnels.values(), sshd_proc, ts_proc, proxy, server]:
+    for proc in [*samples.values(), *checks.values(), *tunnels.values(), sshd_proc, ts_proc, control_proc, proxy, server]:
         stop(proc)
