@@ -350,6 +350,7 @@ act = runpy.run_path("activity")
 act_calls = []
 fail_checkpoint = False
 probe_reply = "0"
+down_reply = "down"
 def fake_act_cli(*args, timeout=30):
     act_calls.append((args, timeout))
     if args[0] == "get":
@@ -365,6 +366,8 @@ def fake_act_cli(*args, timeout=30):
         })
     if args[:3] == ("exec", "sbx_fixture", "--") and args[3] == "python3":
         return probe_reply
+    if args[:3] == ("exec", "sbx_fixture", "--") and args[3] == "sh" and "aomi-dev down vm" in args[5]:
+        return down_reply(args[5]) if callable(down_reply) else down_reply
     if args[:3] == ("exec", "sbx_fixture", "--") and args[3] == "sh" and "archive-agent checkpoint" in args[5] and fail_checkpoint:
         raise subprocess.CalledProcessError(1, ["daytona", "sandbox", *args])
     return ""
@@ -424,19 +427,51 @@ with patch.dict(act["sample"].__globals__, {"cli": fake_act_cli}):
     assert down_idx < ckpt_idx < pause_idx
     assert "stack-off" in cmds[down_idx][5] and "portal-port" in cmds[down_idx][5]
 
-    # 2b) Even if aomi-dev down vm exits non-zero, teardown still touches stack-off, removes portal-port, and succeeds!
-    down_snippet = cmds[down_idx][5]
+    # 2b) aomi-dev down vm exits non-zero AND stack is STILL listening ->
+    #     does NOT write stack-off, does NOT checkpoint, does NOT pause, returns 0!
+    import socket as _socket
     with tempfile.TemporaryDirectory() as tmp:
         droot = Path(tmp)
         (droot / ".config/devbox").mkdir(parents=True)
-        (droot / ".config/devbox/portal-port").write_text("4000\n")
         aomi_stub = droot / "aomi-dev"
         aomi_stub.write_text("#!/bin/sh\nexit 1\n")
         aomi_stub.chmod(0o700)
         denv = {"HOME": tmp, "PATH": tmp + ":/usr/bin:/bin"}
-        assert subprocess.run(["sh", "-ec", down_snippet], env=denv).returncode == 0
+        with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as srv:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            live_port = srv.getsockname()[1]
+            (droot / ".config/devbox/portal-port").write_text(f"{live_port}\n")
+
+            def run_down_live(snippet):
+                res = subprocess.run(["sh", "-ec", snippet], env=denv, capture_output=True, text=True, check=True)
+                return res.stdout.strip()
+
+            act_calls.clear()
+            down_reply = run_down_live
+            err_buf = io.StringIO()
+            from contextlib import redirect_stderr
+            with redirect_stderr(err_buf):
+                assert act["sample"]("eval", "sbx_fixture", now_ts) == 0
+            assert "stack teardown failed; stack still up, leaving box running" in err_buf.getvalue()
+            assert not (droot / ".config/devbox/stack-off").exists()
+            assert (droot / ".config/devbox/portal-port").is_file()
+            assert ("pause", "sbx_fixture") not in [c[0] for c in act_calls]
+            assert not any("archive-agent checkpoint" in str(c[0]) for c in act_calls)
+
+        # 2c) aomi-dev down vm exits non-zero BUT stack is confirmed down (port closed, no aomi-dev) ->
+        #     writes stack-off, removes portal-port, checkpoints, and pauses (exit 3)!
+        act_calls.clear()
+        down_reply = lambda snippet: subprocess.run(
+            ["sh", "-ec", snippet], env=denv, capture_output=True, text=True, check=True
+        ).stdout.strip()
+        assert act["sample"]("eval", "sbx_fixture", now_ts) == 3
         assert (droot / ".config/devbox/stack-off").is_file()
         assert not (droot / ".config/devbox/portal-port").exists()
+        cmds_2c = [c[0] for c in act_calls]
+        assert any("archive-agent checkpoint" in str(c) for c in cmds_2c)
+        assert ("pause", "sbx_fixture") in cmds_2c
+    down_reply = "down"
 
     # 3) stack_running with idle age >= 4h but checkpoint fails -> abort pause!
     act_calls.clear()

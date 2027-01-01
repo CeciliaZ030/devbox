@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Unit and integration tests for gateway/control, gateway/gate, and serve lifecycle done cleanup."""
+import ast
 from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
+import pwd
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess as sp
 import sys
 import tempfile
@@ -805,7 +808,69 @@ def test_orphan_job_recovery_on_startup() -> None:
     print("Orphan job recovery on startup test passed")
 
 
+def test_prepare_sshd_authorized_keys_permissions() -> None:
+    serve_path = DAYTONA_DIR / "gateway/serve"
+    src = serve_path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(serve_path))
+    fn_node = next(
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "prepare_sshd"
+    )
+    mod_ast = ast.Module(body=[fn_node], type_ignores=[])
+    with tempfile.TemporaryDirectory(prefix="devbox-sshd-perm-") as td:
+        tmp = Path(td)
+        ns = {
+            "os": os,
+            "pwd": pwd,
+            "sp": sp,
+            "stat": stat,
+            "ssh_port": 2222,
+            "root": tmp,
+            "state": tmp,
+            "control_port": 18083,
+        }
+        exec(compile(mod_ast, str(serve_path), "exec"), ns)
+        prepare_sshd = ns["prepare_sshd"]
+
+        ssh_dir = tmp / "ssh"
+        ssh_dir.mkdir(mode=0o700)
+        (ssh_dir / "ssh_host_ed25519_key").write_text("dummy-host-key\n", encoding="utf-8")
+
+        auth_keys = ssh_dir / "authorized_keys"
+        auth_keys.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@example\n", encoding="utf-8")
+
+        # 0644 must be rejected with PermissionError
+        os.chmod(auth_keys, 0o644)
+        try:
+            prepare_sshd(ssh_dir)
+            raise AssertionError("Expected PermissionError for 0644 authorized_keys")
+        except PermissionError:
+            pass
+        assert not (ssh_dir / "sshd_config").exists()
+
+        # Symlink must be rejected with PermissionError even if target is 0600
+        target_keys = tmp / "real_authorized_keys"
+        target_keys.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@example\n", encoding="utf-8")
+        os.chmod(target_keys, 0o600)
+        auth_keys.unlink()
+        auth_keys.symlink_to(target_keys)
+        try:
+            prepare_sshd(ssh_dir)
+            raise AssertionError("Expected PermissionError for symlink authorized_keys")
+        except PermissionError:
+            pass
+
+        # Regular file with 0600 owned by current uid must succeed
+        auth_keys.unlink()
+        auth_keys.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@example\n", encoding="utf-8")
+        os.chmod(auth_keys, 0o600)
+        cfg = prepare_sshd(ssh_dir)
+        assert cfg.is_file()
+        assert (cfg.stat().st_mode & 0o777) == 0o600
+    print("prepare_sshd authorized_keys permission tests passed")
+
+
 if __name__ == "__main__":
     test_control_and_gate()
     test_serve_lifecycle_done_cleanup()
     test_orphan_job_recovery_on_startup()
+    test_prepare_sshd_authorized_keys_permissions()

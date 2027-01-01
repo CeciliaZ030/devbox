@@ -4,11 +4,51 @@ import json
 from datetime import datetime, timezone
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 
 CLI = Path(__file__).resolve().parents[1] / "bin/daytona"
 DEFAULT_STACK_IDLE_SECONDS = 14400
+STACK_DOWN_CHECK = """
+import os, socket, sys
+from pathlib import Path
+me = {os.getpid(), os.getppid()}
+procs = False
+for e in os.listdir("/proc"):
+    if not e.isdigit() or int(e) in me:
+        continue
+    try:
+        raw = Path(f"/proc/{e}/cmdline").read_bytes()
+    except OSError:
+        continue
+    p = [x.decode("utf-8", "ignore") for x in raw.split(b"\\0") if x]
+    if p and (os.path.basename(p[0]) == "aomi-dev" or (len(p) > 1 and os.path.basename(p[1]) == "aomi-dev")):
+        procs = True
+        break
+port = 8078
+pf = Path.home() / ".config/devbox/portal-port"
+if pf.is_file():
+    try:
+        v = int(pf.read_text().strip())
+        if 1 <= v <= 65535:
+            port = v
+    except (OSError, ValueError):
+        pass
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(1)
+try:
+    listening = s.connect_ex(("127.0.0.1", port)) == 0
+finally:
+    s.close()
+sys.exit(1 if (procs or listening) else 0)
+"""
+STACK_DOWN = (
+    'if aomi-dev down vm >&2 || python3 -I -c ' + shlex.quote(STACK_DOWN_CHECK) + '; then '
+    'touch "$HOME/.config/devbox/stack-off" && rm -f "$HOME/.config/devbox/portal-port"; '
+    'printf "down\\n"; '
+    'else printf "still-up\\n"; fi'
+)
 # Read only activity metadata. Active runs, stack lock, or explicit hold protect interactive work.
 # A running stack without active runs stays awake up to DEVBOX_STACK_IDLE_SECONDS (4h), then auto-downs.
 PROBE = """
@@ -75,9 +115,10 @@ def sample(owner, sid, now):
         if stack_running and idle_age >= stack_idle:
             # Recheck at the boundary. Auto-down idle stack after 4h before checkpoint and pause.
             cli("exec", sid, "--", "devbox", "check-active")
-            cli("exec", sid, "--", "sh", "-ec",
-                'aomi-dev down vm || true; touch "$HOME/.config/devbox/stack-off" && rm -f "$HOME/.config/devbox/portal-port"',
-                timeout=180)
+            teardown = cli("exec", sid, "--", "sh", "-ec", STACK_DOWN, timeout=180)
+            if teardown.splitlines()[-1:] != ["down"]:
+                print("stack teardown failed; stack still up, leaving box running", file=sys.stderr, flush=True)
+                return 0
             cli("exec", sid, "--", "sh", "-ec",
                 'if [ -f "$HOME/.config/devbox/archive-scope" ]; then archive-agent checkpoint; fi',
                 timeout=260)
