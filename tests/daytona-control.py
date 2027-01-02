@@ -215,13 +215,21 @@ sys.exit(0)
 """,
     )
 
+    # Seed private runner.key (0600) so serve lifecycle loads DAYTONA_API_KEY
+    runner_key = state / "runner.key"
+    runner_key.write_text("fake-daytona-runner-key\n", encoding="utf-8")
+    os.chmod(runner_key, 0o600)
+
     # Fake devbox CLI (invoked by serve lifecycle)
     write_exec(
         root / "devbox",
         f"""#!/usr/bin/python3
-import json, sys
+import json, os, sys
 from pathlib import Path
 
+if not os.environ.get("DAYTONA_API_KEY"):
+    sys.stderr.write("Set DAYTONA_API_KEY on the cloud runner\\n")
+    sys.exit(1)
 log_file = Path({str(log_dir / "devbox.jsonl")!r})
 with log_file.open("a") as fh:
     fh.write(json.dumps(sys.argv[1:]) + "\\n")
@@ -798,6 +806,23 @@ def test_serve_lifecycle_done_cleanup() -> None:
         )
         assert r4.returncode != 0
         assert "Gateway devbox runtime unavailable" in r4.stderr, r4.stderr
+        with sqlite3.connect(db_path) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM suspended WHERE manager='nodrv-1'").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM drain WHERE manager='nodrv-1'").fetchone()[0] == 0
+
+        # Case 5: Missing runner.key (and no DAYTONA_API_KEY in env) fails BEFORE touching suspended or drain
+        write_exec(root / "devbox", "#!/usr/bin/python3\nimport sys\nsys.exit(0)\n")
+        (state / "runner.key").unlink()
+        env_no_key = {k: v for k, v in env.items() if k != "DAYTONA_API_KEY"}
+        r5 = sp.run(
+            [str(root / "gateway/serve"), "lifecycle", "stop", "sbx_nodrv_1"],
+            env=env_no_key,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r5.returncode != 0
+        assert "Gateway runner key unavailable" in r5.stderr, r5.stderr
         with sqlite3.connect(db_path) as conn:
             assert conn.execute("SELECT COUNT(*) FROM suspended WHERE manager='nodrv-1'").fetchone()[0] == 0
             assert conn.execute("SELECT COUNT(*) FROM drain WHERE manager='nodrv-1'").fetchone()[0] == 0

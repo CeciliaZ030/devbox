@@ -30,7 +30,7 @@ with sqlite3.connect(state / "assignments.sqlite") as db:
         manager TEXT PRIMARY KEY, sandbox TEXT UNIQUE NOT NULL, port INTEGER UNIQUE NOT NULL
     )""")
     try:
-        db.execute("""INSERT INTO assignments VALUES (?, ?, ?)
+        db.execute("""INSERT INTO assignments (manager, sandbox, port) VALUES (?, ?, ?)
             ON CONFLICT(manager) DO NOTHING""", (manager, sandbox, int(port)))
     except sqlite3.IntegrityError:
         sys.exit("Sandbox or port reserved for a different manager")
