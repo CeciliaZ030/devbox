@@ -2,10 +2,8 @@ import { realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { die } from "./errors";
 
-// devbox travels as one file: `new` uploads it to the box it creates,
-// `resume` refreshes the box's copy, and bootstrap installs it on PATH. From
-// a checkout that file is built on the spot from src/; an installed copy is
-// already that file and hands itself on unchanged.
+// The workspace image and cloud runner use the same Bun bundle.
+// Development checkouts can also invoke bin/devbox directly.
 
 // Line 2 is a shell command to sh and a string followed by a comment to
 // JavaScript, so the one file starts under either.

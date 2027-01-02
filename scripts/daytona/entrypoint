@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Run as the workspace user. Expose 3773 only through a private preview.
+
+Use 'serve' for a bare probe, 'sync-serve' after enrollment, and 'archive'
+for a manual checkpoint. Enrolled workspaces start their own scheduler. No controller key is required.
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+mode = sys.argv[1:] or ["serve"]
+if mode not in (["serve"], ["sync-serve"], ["archive"]):
+    sys.exit("usage: entrypoint [serve|sync-serve|archive]")
+
+home = Path.home()
+env = os.environ
+for key in ("DAYTONA_API_KEY", "DEVBOX_FLEET_KEY", "OPENAI_API_KEY",
+            "CODEX_API_KEY", "ANTHROPIC_API_KEY", "GITHUB_TOKEN"):
+    env.pop(key, None)
+env.setdefault("GH_CONFIG_DIR", str(home / ".config/gh-devbox"))
+env.setdefault("CODEX_HOME", str(home / ".codex"))
+base = Path(env.setdefault("T3CODE_HOME", str(home / ".t3")))
+
+if mode == ["archive"]:
+    os.execvp("archive-agent", ["archive-agent", "checkpoint"])
+# The cloud runner enrolls through Toolbox after the platform reaches running.
+# Keep the listener closed until all staged inputs are installed.
+if env.pop("DEVBOX_WAIT_ENROLLMENT", None) == "1":
+    while not (home / ".config/devbox/enrollment/complete").is_file():
+        time.sleep(0.5)
+
+# Consume staged ~/.devbox-new/* join inputs before sync, agents.env, Tailscale, and T3.
+stage = home / ".devbox-new"
+auth_inputs = ("op.env", "gh-token", "codex-auth.json", "claude-token")
+if any((stage / name).is_file() and not (stage / name).is_symlink() for name in auth_inputs):
+    subprocess.run(
+        ["devbox", "auth", "--install"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=True,
+    )
+staged_ts_host = stage / "ts-hostname"
+if staged_ts_host.is_file() and not staged_ts_host.is_symlink():
+    host_val = staged_ts_host.read_text().strip()
+    staged_ts_host.unlink()
+    if host_val:
+        ts_host_dest = home / ".config/devbox/ts-hostname"
+        ts_host_dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        ts_host_dest.write_text(host_val + "\n")
+        os.chmod(ts_host_dest, 0o600)
+staged_ts_key = stage / "ts-authkey"
+if staged_ts_key.is_file() and not staged_ts_key.is_symlink():
+    if staged_ts_key.read_text().strip():
+        enrollment_dir = home / ".config/devbox/enrollment"
+        enrollment_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(enrollment_dir, 0o700)
+        enrollment_ts_key = enrollment_dir / "ts-authkey"
+        os.replace(staged_ts_key, enrollment_ts_key)
+        os.chmod(enrollment_ts_key, 0o600)
+    else:
+        staged_ts_key.unlink()
+
+if mode == ["sync-serve"]:
+    subprocess.run(["devbox", "sync"], check=True)
+
+# Bare cold-start probes have neither credentials nor a workspace agent.
+config = home / ".config/devbox"
+if (config / "archive-scope").is_file():
+    subprocess.run(["archive-agent", "start"], check=True)
+
+# auth.ts writes this one literal assignment. Never source a workspace file.
+agents = home / ".config/devbox/agents.env"
+if agents.exists():
+    for line in agents.read_text().splitlines():
+        if line.startswith("CLAUDE_CODE_OAUTH_TOKEN="):
+            env["CLAUDE_CODE_OAUTH_TOKEN"] = line.partition("=")[2]
+
+# Match join.ts and core/t3settings.ts without t3 up or user systemd.
+path = base / "userdata/settings.json"
+settings = json.loads(path.read_text()) if path.exists() else {}
+if not isinstance(settings, dict):
+    sys.exit("T3 settings must be a JSON object")
+if settings.get("linkedEnvironmentsEnabled") is not True:
+    settings["linkedEnvironmentsEnabled"] = True
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as tmp:
+        json.dump(settings, tmp)
+        tmp.write("\n")
+    os.replace(tmp.name, path)
+
+# Start unprivileged userspace Tailscale in background when configured.
+ts_host_file = home / ".config/devbox/ts-hostname"
+ts_hostname = (
+    ts_host_file.read_text().strip()
+    if ts_host_file.is_file()
+    else env.get("DEVBOX_TS_HOSTNAME", "").strip()
+)
+if ts_hostname:
+    ts_env = dict(
+        env,
+        TS_STATE_DIR=str(home / ".local/state/devbox/tailscale"),
+        TS_HOSTNAME=ts_hostname,
+        TS_LOCAL_T3_PORT="3773",
+    )
+    ts_env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    ts_authkey = home / ".config/devbox/enrollment/ts-authkey"
+    if ts_authkey.is_file():
+        ts_env["TS_AUTHKEY_FILE"] = str(ts_authkey)
+    subprocess.Popen(
+        ["tailscale-up", "--supervise"],
+        env=ts_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+# T3 may print pairing details on either stream. Use ready for diagnostics.
+with open(os.devnull, "wb") as sink:
+    os.dup2(sink.fileno(), 1)
+    os.dup2(sink.fileno(), 2)
+
+# Foreground invocation verified with T3 0.1.18.
+os.execvp("t3", ["t3", "serve", "--host", "0.0.0.0", "--port", "3773",
+                  "--base-dir", str(base), "--no-browser"])

@@ -1,0 +1,1249 @@
+#!/usr/bin/python3 -I
+"""Local-only Gateway control plane HTTP daemon.
+
+Binds strictly to 127.0.0.1:${CONTROL_PORT:-18083} and authenticates every
+request via constant-time comparison of X-Devbox-Control-Auth against
+$DEVBOX_GATEWAY_STATE/control-internal.key.
+"""
+from datetime import datetime, timezone
+import fcntl
+import hmac
+import html
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import sqlite3
+import stat
+import subprocess as sp
+import sys
+import threading
+import time
+
+os.umask(0o077)
+
+ROOT = Path(__file__).resolve().parents[1]
+STATE = Path(os.environ.get("DEVBOX_GATEWAY_STATE", str(ROOT / "state")))
+CONTROL_PORT = int(os.environ.get("CONTROL_PORT", "18083"))
+MAX_BODY_BYTES = 8192
+
+MANAGER_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,38}[a-z0-9]$")
+SANDBOX_RE = re.compile(r"^sbx_[a-zA-Z0-9_-]+$")
+IMAGE_RE = re.compile(r"^img_[A-Za-z0-9_-]+$")
+BRANCH_RE = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_./-]{0,239}$")
+JOB_ID_RE = re.compile(r"^[a-f0-9]{32}$")
+IDEMPOTENCY_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,128}$")
+CALLER_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,64}$")
+PRIVATE_PREVIEW_URL_RE = re.compile(
+    r"^https://3773-[a-f0-9-]+\.[a-z0-9-]+\.daytonaproxy[0-9]*\.net/?$"
+)
+RESERVED_MANAGERS = frozenset({"swig-archive", "gateway", "swig"})
+
+DEFAULT_POLICY = {
+    "allowed_repos": ["aomi", "product-mono"],
+    "max_managers": 8,
+    "max_creates_per_hour": 3,
+}
+
+JOB_PATH_RE = re.compile(r"^/control/jobs/([a-f0-9]{32})$")
+LIFECYCLE_PATH_RE = re.compile(
+    r"^/control/managers/([a-z0-9][a-z0-9-]{0,38}[a-z0-9]|sbx_[a-zA-Z0-9_-]+)/(stop|resume|done)$"
+)
+
+DB_PATH = STATE / "assignments.sqlite"
+AUDIT_PATH = STATE / "gate-audit.jsonl"
+KEY_PATH = STATE / "control-internal.key"
+POLICY_PATH = STATE / "policy.json"
+IMAGE_PATH = STATE / "approved-image"
+QUOTA_LOCK_PATH = STATE / "control-quota.lock"
+
+LINK_TIMEOUT_SEC = float(os.environ.get("CONTROL_LINK_TIMEOUT_SEC", "90"))
+LINK_POLL_SEC = float(os.environ.get("CONTROL_LINK_POLL_SEC", "2"))
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def validate_state_dir() -> None:
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    st = STATE.lstat()
+    if (
+        not STATE.is_absolute()
+        or STATE.is_symlink()
+        or not STATE.is_dir()
+        or st.st_uid != os.getuid()
+        or (st.st_mode & 0o077)
+    ):
+        sys.exit("Unsafe Gateway state directory")
+
+
+def read_internal_key() -> str | None:
+    try:
+        st = KEY_PATH.lstat()
+    except OSError:
+        return None
+    if KEY_PATH.is_symlink() or not KEY_PATH.is_file():
+        return None
+    if st.st_uid != os.getuid() or (st.st_mode & 0o077):
+        return None
+    try:
+        raw = KEY_PATH.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return raw if raw else None
+
+
+def read_policy() -> dict:
+    policy = {
+        "allowed_repos": list(DEFAULT_POLICY["allowed_repos"]),
+        "max_managers": DEFAULT_POLICY["max_managers"],
+        "max_creates_per_hour": DEFAULT_POLICY["max_creates_per_hour"],
+    }
+    if not POLICY_PATH.is_file() or POLICY_PATH.is_symlink():
+        return policy
+    try:
+        data = json.loads(POLICY_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return policy
+    if not isinstance(data, dict):
+        return policy
+    repos = data.get("allowed_repos")
+    if isinstance(repos, list) and all(isinstance(r, str) and r for r in repos):
+        policy["allowed_repos"] = repos
+    for key in ("max_managers", "max_creates_per_hour"):
+        val = data.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            policy[key] = val
+    return policy
+
+
+def read_approved_image() -> str | None:
+    if not IMAGE_PATH.is_file() or IMAGE_PATH.is_symlink():
+        return None
+    try:
+        val = IMAGE_PATH.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return val if IMAGE_RE.fullmatch(val) else None
+
+
+def audit_log(record: dict) -> None:
+    payload = dict(record)
+    payload.setdefault("ts", now_iso())
+    line = (json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+    fd = os.open(AUDIT_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.chmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        os.write(fd, line)
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def ensure_tables(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS assignments (
+            manager TEXT PRIMARY KEY,
+            sandbox TEXT UNIQUE NOT NULL,
+            port INTEGER UNIQUE NOT NULL,
+            browser_url TEXT
+        )"""
+    )
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(assignments)").fetchall()}
+    if "browser_url" not in cols:
+        conn.execute("ALTER TABLE assignments ADD COLUMN browser_url TEXT")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS control_jobs (
+            job_id TEXT PRIMARY KEY,
+            action TEXT NOT NULL,
+            manager TEXT NOT NULL,
+            sandbox_id TEXT,
+            idempotency_key TEXT UNIQUE,
+            status TEXT NOT NULL,
+            phase TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            caller TEXT NOT NULL,
+            receipt_json TEXT,
+            error TEXT
+        )"""
+    )
+
+
+def table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+        ).fetchone()
+        is not None
+    )
+
+
+def resolve_t3_bin() -> str:
+    found = shutil.which("t3", path=str(ROOT / "bin") + ":" + os.environ.get("PATH", ""))
+    if found:
+        return found
+    local = Path.home() / ".local/bin/t3"
+    if local.is_file():
+        return str(local)
+    return "t3"
+
+
+def gateway_t3_env() -> dict[str, str]:
+    return {
+        "HOME": str(Path.home()),
+        "PATH": str(ROOT / "bin") + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
+        "DEVBOX_GATEWAY_STATE": str(STATE),
+        "T3CODE_HOME": str(STATE / "t3"),
+    }
+
+
+def list_gateway_t3_environments() -> list[dict]:
+    try:
+        res = sp.run(
+            [resolve_t3_bin(), "environment", "list", "--json"],
+            env=gateway_t3_env(),
+            stdin=sp.DEVNULL,
+            stdout=sp.PIPE,
+            stderr=sp.DEVNULL,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, sp.SubprocessError):
+        return []
+    if res.returncode != 0 or not res.stdout:
+        return []
+    try:
+        data = json.loads(res.stdout)
+    except ValueError:
+        return []
+    return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
+
+def match_t3_environment(envs: list[dict], manager: str, port: int | None) -> dict | None:
+    target_url = f"http://127.0.0.1:{port}" if port is not None else None
+    expected_label = f"devbox-{manager}"
+    if target_url:
+        for item in envs:
+            urls = item.get("urls")
+            if isinstance(urls, list) and any(
+                isinstance(u, str) and u.rstrip("/") == target_url for u in urls
+            ):
+                return item
+    for item in envs:
+        label = item.get("label") or item.get("name")
+        if isinstance(label, str) and label == expected_label:
+            return item
+    return None
+
+
+def validate_branch(branch: str) -> bool:
+    if not isinstance(branch, str) or not branch or branch == "HEAD":
+        return False
+    if not BRANCH_RE.fullmatch(branch):
+        return False
+    git_bin = shutil.which("git") or "/usr/bin/git"
+    try:
+        res = sp.run(
+            [git_bin, "check-ref-format", "refs/heads/" + branch],
+            stdin=sp.DEVNULL,
+            stdout=sp.DEVNULL,
+            stderr=sp.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+        return res.returncode == 0
+    except (OSError, sp.SubprocessError):
+        return False
+
+
+def sanitize_error(text: str, fallback: str) -> str:
+    cleaned = " ".join(text.strip().split())
+    if not cleaned:
+        return fallback
+    return cleaned[:240]
+
+
+def update_job(
+    job_id: str,
+    *,
+    status: str | None = None,
+    phase: str | None = None,
+    sandbox_id: str | None = None,
+    receipt: dict | None = None,
+    error: str | None = None,
+) -> None:
+    now = int(time.time())
+    with sqlite3.connect(DB_PATH) as conn:
+        ensure_tables(conn)
+        fields = ["updated_at=?"]
+        values: list[object] = [now]
+        if status is not None:
+            fields.append("status=?")
+            values.append(status)
+        if phase is not None:
+            fields.append("phase=?")
+            values.append(phase)
+        if sandbox_id is not None:
+            fields.append("sandbox_id=?")
+            values.append(sandbox_id)
+        if receipt is not None:
+            fields.append("receipt_json=?")
+            values.append(json.dumps(receipt, separators=(",", ":")))
+        if error is not None:
+            fields.append("error=?")
+            values.append(error)
+        values.append(job_id)
+        conn.execute(f"UPDATE control_jobs SET {', '.join(fields)} WHERE job_id=?", values)
+
+
+def validate_join_inputs_dir(path: Path) -> bool:
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    if (
+        stat.S_ISLNK(st.st_mode)
+        or not stat.S_ISDIR(st.st_mode)
+        or st.st_uid != os.getuid()
+        or (st.st_mode & 0o077) != 0
+    ):
+        return False
+    try:
+        entries = list(path.iterdir())
+    except OSError:
+        return False
+    for entry in entries:
+        try:
+            est = entry.lstat()
+        except OSError:
+            return False
+        if (
+            stat.S_ISLNK(est.st_mode)
+            or not stat.S_ISREG(est.st_mode)
+            or est.st_uid != os.getuid()
+            or (est.st_mode & 0o077) != 0
+        ):
+            return False
+    return True
+
+
+def build_provision_env(manager: str, image: str) -> dict[str, str]:
+    base_env = {
+        "HOME": str(Path.home()),
+        "PATH": str(ROOT / "bin") + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
+        "DEVBOX_GATEWAY_STATE": str(STATE),
+        "T3CODE_HOME": str(STATE / "t3"),
+        "DEVBOX_DAYTONA_IMAGE": image,
+        "DEVBOX_TS_HOSTNAME": f"devbox-{manager}",
+        "DEVBOX_PROVISION_JSON": "1",
+    }
+    join_dir = STATE / "join-inputs"
+    if join_dir.exists() or join_dir.is_symlink():
+        if not validate_join_inputs_dir(join_dir):
+            raise ValueError("Unsafe join-inputs directory")
+        base_env["DEVBOX_JOIN_INPUTS_DIR"] = str(join_dir)
+    return base_env
+
+
+def parse_provision_output(stdout: str, manager: str) -> tuple[str | None, int | None, str | None, dict]:
+    sid: str | None = None
+    port: int | None = None
+    project_id: str | None = None
+    extra: dict = {}
+    lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        if ln.startswith("{") and ln.endswith("}"):
+            try:
+                parsed = json.loads(ln)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                extra = parsed
+                cand_sid = parsed.get("sandboxId") or parsed.get("sandbox")
+                if isinstance(cand_sid, str) and SANDBOX_RE.fullmatch(cand_sid):
+                    sid = cand_sid
+                cand_port = parsed.get("port")
+                if isinstance(cand_port, int) and not isinstance(cand_port, bool):
+                    port = cand_port
+                cand_proj = parsed.get("projectId") or parsed.get("project")
+                if isinstance(cand_proj, str) and cand_proj:
+                    project_id = cand_proj
+                break
+    if sid is None or port is None:
+        for ln in reversed(lines):
+            parts = ln.split()
+            if len(parts) >= 4 and parts[0] == manager and SANDBOX_RE.fullmatch(parts[1]) and parts[2].isdigit():
+                sid = sid or parts[1]
+                port = port or int(parts[2])
+                project_id = project_id or parts[3]
+                break
+    if sid is None or port is None:
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                if table_exists(conn, "assignments"):
+                    row = conn.execute(
+                        "SELECT sandbox, port FROM assignments WHERE manager=?", (manager,)
+                    ).fetchone()
+                    if row:
+                        sid = sid or row[0]
+                        port = port if port is not None else int(row[1])
+        except sqlite3.Error:
+            pass
+    return sid, port, project_id, extra
+
+
+def query_worker_archive_status(sid: str) -> dict:
+    daytona_bin = str(ROOT / "bin/daytona")
+    try:
+        res = sp.run(
+            [daytona_bin, "sandbox", "exec", sid, "--", "archive-agent", "status"],
+            env=gateway_t3_env(),
+            stdin=sp.DEVNULL,
+            stdout=sp.PIPE,
+            stderr=sp.DEVNULL,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    except (OSError, sp.SubprocessError):
+        return {"healthy": False, "state": "unreachable"}
+    try:
+        data = json.loads(res.stdout.strip())
+    except ValueError:
+        return {"healthy": res.returncode == 0, "state": "unknown"}
+    if not isinstance(data, dict):
+        return {"healthy": res.returncode == 0, "state": "unknown"}
+    out = {
+        "healthy": bool(data.get("healthy", res.returncode == 0)),
+        "state": str(data.get("state", "unknown")),
+    }
+    if isinstance(data.get("error"), str):
+        out["error"] = sanitize_error(data["error"], "archive error")
+    return out
+
+
+def query_worker_providers(sid: str) -> dict:
+    daytona_bin = str(ROOT / "bin/daytona")
+    probe = (
+        "ready >/dev/null 2>&1 && echo t3Ready=1 || echo t3Ready=0; "
+        "for p in claude codex gh op; do "
+        "command -v \"$p\" >/dev/null 2>&1 && echo \"$p=1\" || echo \"$p=0\"; "
+        "done"
+    )
+    try:
+        res = sp.run(
+            [daytona_bin, "sandbox", "exec", sid, "--", "sh", "-c", probe],
+            env=gateway_t3_env(),
+            stdin=sp.DEVNULL,
+            stdout=sp.PIPE,
+            stderr=sp.DEVNULL,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    except (OSError, sp.SubprocessError):
+        return {"t3Ready": False}
+    result: dict[str, bool] = {}
+    for line in res.stdout.splitlines():
+        if "=" in line:
+            k, v = line.strip().split("=", 1)
+            if k in ("t3Ready", "claude", "codex", "gh", "op"):
+                result[k] = v == "1"
+    return result
+
+
+def wait_for_t3_link(manager: str, port: int | None) -> dict | None:
+    deadline = time.monotonic() + max(0.0, LINK_TIMEOUT_SEC)
+    while True:
+        envs = list_gateway_t3_environments()
+        matched = match_t3_environment(envs, manager, port)
+        if matched and isinstance(matched.get("environmentId"), str) and matched["environmentId"]:
+            return matched
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(min(LINK_POLL_SEC, max(0.05, deadline - time.monotonic())))
+
+
+def normalize_browser_url(value: object) -> str | None:
+    if isinstance(value, str) and PRIVATE_PREVIEW_URL_RE.fullmatch(value):
+        return value.rstrip("/")
+    return None
+
+
+def render_managers_html(managers: list[dict]) -> str:
+    rows = []
+    for rec in managers:
+        mgr = html.escape(str(rec.get("manager") or ""), quote=True)
+        sid = html.escape(str(rec.get("sandboxId") or ""), quote=True)
+        status = "suspended" if rec.get("suspended") else str(rec.get("phase") or "unknown")
+        status_esc = html.escape(status, quote=True)
+        url = normalize_browser_url(rec.get("browserUrl"))
+        if url:
+            url_esc = html.escape(url, quote=True)
+            link = f'<a href="{url_esc}" target="_blank" rel="noopener noreferrer">{url_esc}</a>'
+        else:
+            link = "&mdash;"
+        rows.append(
+            f"<tr><td>{mgr}</td><td>{status_esc}</td><td><code>{sid}</code></td><td>{link}</td></tr>"
+        )
+    body_rows = "\n".join(rows) if rows else '<tr><td colspan="4">No active managers</td></tr>'
+    return (
+        "<!doctype html>\n"
+        '<html lang="en"><head><meta charset="utf-8">'
+        "<title>Devbox Fleet</title>"
+        "<style>body{font-family:system-ui,sans-serif;margin:2rem;color:#111}"
+        "table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.5rem .75rem;border-bottom:1px solid #ddd}"
+        "code{font-size:.9em}</style></head>"
+        "<body><h1>Devbox Fleet</h1>"
+        "<table><thead><tr><th>Manager</th><th>Status</th><th>Sandbox</th><th>Browser</th></tr></thead>"
+        f"<tbody>\n{body_rows}\n</tbody></table></body></html>\n"
+    )
+
+
+def run_provision_job(
+    job_id: str,
+    caller: str,
+    manager: str,
+    image: str,
+    repo: str | None = None,
+    branch: str | None = None,
+) -> None:
+    resume = repo is None
+    action = "provision-resume" if resume else "provision"
+    cmd = (
+        [str(ROOT / "manager/provision"), "--resume", manager]
+        if resume
+        else [str(ROOT / "manager/provision"), manager, repo, branch]
+    )
+    try:
+        res = sp.run(
+            cmd,
+            env=build_provision_env(manager, image),
+            stdin=sp.DEVNULL,
+            stdout=sp.PIPE,
+            stderr=sp.PIPE,
+            text=True,
+            timeout=1500,
+            check=False,
+        )
+    except (OSError, sp.SubprocessError, ValueError) as exc:
+        err = str(exc) if isinstance(exc, ValueError) else f"Provision execution failed: {type(exc).__name__}"
+        update_job(job_id, status="failed", phase="failed", error=err)
+        audit_log({"caller": caller, "action": action, "manager": manager, "jobId": job_id, "outcome": "failed"})
+        return
+
+    if res.returncode != 0:
+        err = sanitize_error(res.stderr or res.stdout, f"Provision exited with status {res.returncode}")
+        update_job(job_id, status="failed", phase="failed", error=err)
+        audit_log({"caller": caller, "action": action, "manager": manager, "jobId": job_id, "outcome": "failed"})
+        return
+
+    sid, port, project_id, extra = parse_provision_output(res.stdout, manager)
+    browser_url = normalize_browser_url(extra.get("browserUrl"))
+    if browser_url is None:
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                ensure_tables(conn)
+                row = conn.execute(
+                    "SELECT browser_url FROM assignments WHERE manager=?", (manager,)
+                ).fetchone()
+                if row:
+                    browser_url = normalize_browser_url(row[0])
+        except sqlite3.Error:
+            pass
+    update_job(job_id, phase="linking", sandbox_id=sid)
+
+    linked = wait_for_t3_link(manager, port)
+    if not linked:
+        receipt = {
+            "manager": manager,
+            "sandboxId": sid,
+            "port": port,
+            "projectId": project_id,
+            "tsHostname": f"devbox-{manager}",
+            "t3EnvironmentId": None,
+            "browserUrl": browser_url,
+        }
+        update_job(
+            job_id,
+            status="failed",
+            phase="link-timeout",
+            sandbox_id=sid,
+            receipt=receipt,
+            error="Timed out waiting for Gateway T3 environment link",
+        )
+        audit_log({"caller": caller, "action": action, "manager": manager, "jobId": job_id, "outcome": "link_timeout"})
+        return
+
+    update_job(job_id, phase="verifying", sandbox_id=sid)
+    archive_status = query_worker_archive_status(sid) if sid else {"healthy": False, "state": "unknown"}
+    provider_status = query_worker_providers(sid) if sid else {}
+    receipt = {
+        "manager": manager,
+        "sandboxId": sid,
+        "port": port,
+        "projectId": project_id,
+        "tsHostname": f"devbox-{manager}",
+        "t3EnvironmentId": linked.get("environmentId"),
+        "t3Label": linked.get("label") or linked.get("name"),
+        "t3ExpiresAt": linked.get("expiresAt"),
+        "browserUrl": browser_url,
+        "archive": archive_status,
+        "providers": provider_status,
+    }
+    update_job(job_id, status="succeeded", phase="ready", sandbox_id=sid, receipt=receipt)
+    audit_log({"caller": caller, "action": action, "manager": manager, "jobId": job_id, "outcome": "succeeded"})
+
+
+def run_lifecycle_job(
+    job_id: str,
+    caller: str,
+    manager: str,
+    sid: str,
+    verb: str,
+    keep: bool = False,
+) -> None:
+    cmd = [str(ROOT / "gateway/serve"), "lifecycle", verb, sid]
+    if verb == "done":
+        cmd.append("--yes")
+        if keep:
+            cmd.append("--keep")
+    try:
+        res = sp.run(
+            cmd,
+            env=gateway_t3_env(),
+            stdin=sp.DEVNULL,
+            stdout=sp.PIPE,
+            stderr=sp.PIPE,
+            text=True,
+            timeout=600,
+            check=False,
+        )
+    except (OSError, sp.SubprocessError) as exc:
+        err = f"Lifecycle execution failed: {type(exc).__name__}"
+        update_job(job_id, status="failed", phase="failed", error=err)
+        audit_log({"caller": caller, "action": verb, "manager": manager, "jobId": job_id, "outcome": "failed"})
+        return
+
+    if res.returncode != 0:
+        err = sanitize_error(res.stderr or res.stdout, f"Lifecycle {verb} exited with status {res.returncode}")
+        update_job(job_id, status="failed", phase="failed", error=err)
+        audit_log({"caller": caller, "action": verb, "manager": manager, "jobId": job_id, "outcome": "failed"})
+        return
+
+    receipt = {
+        "manager": manager,
+        "sandboxId": sid,
+        "action": verb,
+        "keep": bool(keep) if verb == "done" else None,
+    }
+    update_job(job_id, status="succeeded", phase="completed", receipt=receipt)
+    audit_log({"caller": caller, "action": verb, "manager": manager, "jobId": job_id, "outcome": "succeeded"})
+
+
+class ControlHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args) -> None:
+        # Never log request lines, headers, or bodies to stdout/stderr.
+        return
+
+    def send_json(self, status: int, body: dict) -> None:
+        raw = (json.dumps(body, separators=(",", ":")) + "\n").encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def send_html(self, status: int, doc: str) -> None:
+        raw = doc.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def authenticate(self) -> str | None:
+        expected = read_internal_key()
+        if not expected:
+            audit_log({"caller": "unknown", "method": self.command, "path": self.path.split("?", 1)[0], "status": 503, "outcome": "missing_key"})
+            self.send_json(503, {"error": "Control plane key unavailable"})
+            return None
+        provided = self.headers.get("X-Devbox-Control-Auth", "")
+        if not provided or not hmac.compare_digest(provided, expected):
+            audit_log({"caller": "unknown", "method": self.command, "path": self.path.split("?", 1)[0], "status": 401, "outcome": "auth_failed"})
+            self.send_json(401, {"error": "Unauthorized"})
+            return None
+        raw_caller = (self.headers.get("X-Devbox-Verified-Caller") or "local").strip()
+        if not CALLER_RE.fullmatch(raw_caller):
+            audit_log({"caller": "invalid", "method": self.command, "path": self.path.split("?", 1)[0], "status": 400, "outcome": "invalid_caller"})
+            self.send_json(400, {"error": "Invalid caller identity"})
+            return None
+        return raw_caller
+
+    def read_json_body(self, allow_empty: bool = False) -> tuple[dict | None, int | None, str | None]:
+        cl = self.headers.get("Content-Length")
+        if cl is None:
+            return ({}, None, None) if allow_empty else (None, 400, "Missing Content-Length")
+        try:
+            length = int(cl)
+        except ValueError:
+            return None, 400, "Invalid Content-Length"
+        if length < 0 or length > MAX_BODY_BYTES:
+            return None, 413, "Request body too large"
+        if length == 0:
+            return ({}, None, None) if allow_empty else (None, 400, "Empty request body")
+        raw = self.rfile.read(length)
+        if len(raw) > MAX_BODY_BYTES:
+            return None, 413, "Request body too large"
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None, 400, "Invalid JSON body"
+        if not isinstance(data, dict):
+            return None, 400, "JSON body must be an object"
+        return data, None, None
+
+    def do_GET(self) -> None:
+        caller = self.authenticate()
+        if caller is None:
+            return
+        if self.path == "/control/managers":
+            self.handle_list_managers(caller, html_mode=False)
+            return
+        if self.path == "/control/managers?format=html":
+            self.handle_list_managers(caller, html_mode=True)
+            return
+        if "?" in self.path:
+            self.send_json(404, {"error": "Not found"})
+            return
+        m = JOB_PATH_RE.fullmatch(self.path)
+        if m:
+            self.handle_get_job(caller, m.group(1))
+            return
+        self.send_json(404, {"error": "Not found"})
+
+    def do_POST(self) -> None:
+        caller = self.authenticate()
+        if caller is None:
+            return
+        if "?" in self.path:
+            self.send_json(404, {"error": "Not found"})
+            return
+        if self.path == "/control/provision":
+            self.handle_provision(caller)
+            return
+        if self.path == "/control/provision/resume":
+            self.handle_provision_resume(caller)
+            return
+        m = LIFECYCLE_PATH_RE.fullmatch(self.path)
+        if m:
+            self.handle_lifecycle(caller, m.group(1), m.group(2))
+            return
+        self.send_json(404, {"error": "Not found"})
+
+    def handle_get_job(self, caller: str, job_id: str) -> None:
+        with sqlite3.connect(DB_PATH) as conn:
+            ensure_tables(conn)
+            row = conn.execute(
+                """SELECT job_id, action, manager, status, phase, created_at, updated_at, receipt_json, error
+                   FROM control_jobs WHERE job_id=?""",
+                (job_id,),
+            ).fetchone()
+        if not row:
+            audit_log({"caller": caller, "method": "GET", "path": self.path, "status": 404, "jobId": job_id, "outcome": "not_found"})
+            self.send_json(404, {"error": "Job not found"})
+            return
+        receipt = None
+        if row[7]:
+            try:
+                receipt = json.loads(row[7])
+            except ValueError:
+                receipt = None
+        body = {
+            "jobId": row[0],
+            "action": row[1],
+            "manager": row[2],
+            "status": row[3],
+            "phase": row[4],
+            "createdAt": row[5],
+            "updatedAt": row[6],
+            "receipt": receipt,
+            "error": row[8],
+        }
+        audit_log({"caller": caller, "method": "GET", "path": self.path, "status": 200, "jobId": job_id, "outcome": "ok"})
+        self.send_json(200, body)
+
+    def handle_list_managers(self, caller: str, html_mode: bool = False) -> None:
+        records: dict[str, dict] = {}
+        with sqlite3.connect(DB_PATH) as conn:
+            ensure_tables(conn)
+            suspended = set()
+            if table_exists(conn, "suspended"):
+                suspended = {r[0] for r in conn.execute("SELECT manager FROM suspended").fetchall()}
+            for manager, sandbox, port, browser_url in conn.execute(
+                "SELECT manager, sandbox, port, browser_url FROM assignments ORDER BY manager"
+            ).fetchall():
+                records[manager] = {
+                    "manager": manager,
+                    "sandboxId": sandbox,
+                    "port": int(port),
+                    "phase": "assigned",
+                    "suspended": manager in suspended,
+                    "browserUrl": normalize_browser_url(browser_url),
+                }
+            if table_exists(conn, "reservations"):
+                for manager, sandbox, port, phase in conn.execute(
+                    "SELECT manager, sandbox, port, phase FROM reservations ORDER BY manager"
+                ).fetchall():
+                    rec = records.setdefault(
+                        manager,
+                        {
+                            "manager": manager,
+                            "sandboxId": sandbox,
+                            "port": int(port),
+                            "phase": phase,
+                            "suspended": manager in suspended,
+                            "browserUrl": None,
+                        },
+                    )
+                    rec["phase"] = phase
+                    if sandbox and not rec.get("sandboxId"):
+                        rec["sandboxId"] = sandbox
+
+        t3_envs = list_gateway_t3_environments()
+        managers = []
+        for manager in sorted(records):
+            rec = records[manager]
+            matched = match_t3_environment(t3_envs, manager, rec.get("port"))
+            rec["t3EnvironmentId"] = matched.get("environmentId") if matched else None
+            rec["t3Label"] = (matched.get("label") or matched.get("name")) if matched else None
+            rec["t3ExpiresAt"] = matched.get("expiresAt") if matched else None
+            managers.append(rec)
+
+        audit_log({"caller": caller, "method": "GET", "path": self.path.split("?", 1)[0], "status": 200, "outcome": "ok"})
+        if html_mode:
+            self.send_html(200, render_managers_html(managers))
+        else:
+            self.send_json(200, {"managers": managers})
+
+    def handle_provision(self, caller: str) -> None:
+        body, err_status, err_msg = self.read_json_body(allow_empty=False)
+        if err_status is not None or body is None:
+            self.send_json(err_status or 400, {"error": err_msg or "Invalid request"})
+            return
+
+        manager = body.get("manager")
+        repo = body.get("repo")
+        branch = body.get("branch")
+        idem_key = body.get("idempotencyKey")
+
+        if (
+            not isinstance(manager, str)
+            or not MANAGER_RE.fullmatch(manager)
+            or manager in RESERVED_MANAGERS
+        ):
+            self.send_json(400, {"error": "Invalid or reserved manager"})
+            return
+
+        policy = read_policy()
+        if not isinstance(repo, str) or repo not in policy["allowed_repos"]:
+            self.send_json(400, {"error": "Repository not allowed by policy"})
+            return
+        if not isinstance(branch, str) or not validate_branch(branch):
+            self.send_json(400, {"error": "Invalid branch"})
+            return
+        if idem_key is not None:
+            if not isinstance(idem_key, str) or not IDEMPOTENCY_RE.fullmatch(idem_key):
+                self.send_json(400, {"error": "Invalid idempotencyKey"})
+                return
+
+        image = read_approved_image()
+        if not image:
+            audit_log({"caller": caller, "method": "POST", "path": self.path, "status": 503, "action": "provision", "manager": manager, "outcome": "missing_image"})
+            self.send_json(503, {"error": "Approved image not configured"})
+            return
+
+        join_dir = STATE / "join-inputs"
+        if (join_dir.exists() or join_dir.is_symlink()) and not validate_join_inputs_dir(join_dir):
+            audit_log({"caller": caller, "method": "POST", "path": self.path, "status": 503, "action": "provision", "manager": manager, "outcome": "unsafe_join_inputs"})
+            self.send_json(503, {"error": "Unsafe join-inputs directory"})
+            return
+
+        now = int(time.time())
+        with QUOTA_LOCK_PATH.open("a") as qlock:
+            fcntl.flock(qlock, fcntl.LOCK_EX)
+            conn = sqlite3.connect(DB_PATH, isolation_level=None)
+            try:
+                ensure_tables(conn)
+                conn.execute("BEGIN IMMEDIATE")
+
+                if idem_key is not None:
+                    existing = conn.execute(
+                        "SELECT job_id, action, manager, status FROM control_jobs WHERE idempotency_key=?",
+                        (idem_key,),
+                    ).fetchone()
+                    if existing:
+                        conn.execute("COMMIT")
+                        if existing[1] != "provision" or existing[2] != manager:
+                            audit_log({"caller": caller, "method": "POST", "path": self.path, "status": 409, "action": "provision", "manager": manager, "outcome": "idempotency_conflict"})
+                            self.send_json(409, {"error": "Idempotency key conflict"})
+                            return
+                        audit_log({"caller": caller, "method": "POST", "path": self.path, "status": 202, "action": "provision", "manager": manager, "jobId": existing[0], "outcome": "idempotent_hit"})
+                        self.send_json(
+                            202,
+                            {
+                                "jobId": existing[0],
+                                "manager": existing[2],
+                                "status": existing[3],
+                                "pollAfterMs": 3000,
+                            },
+                        )
+                        return
+
+                running = conn.execute(
+                    "SELECT job_id, status FROM control_jobs WHERE manager=? AND action IN ('provision', 'provision-resume') AND status='running'",
+                    (manager,),
+                ).fetchone()
+                if running:
+                    conn.execute("COMMIT")
+                    audit_log({"caller": caller, "method": "POST", "path": self.path, "status": 202, "action": "provision", "manager": manager, "jobId": running[0], "outcome": "dedup_running"})
+                    self.send_json(
+                        202,
+                        {
+                            "jobId": running[0],
+                            "manager": manager,
+                            "status": running[1],
+                            "pollAfterMs": 3000,
+                        },
+                    )
+                    return
+
+                already_assigned = conn.execute(
+                    "SELECT 1 FROM assignments WHERE manager=?", (manager,)
+                ).fetchone()
+                already_reserved = (
+                    table_exists(conn, "reservations")
+                    and conn.execute("SELECT 1 FROM reservations WHERE manager=?", (manager,)).fetchone()
+                )
+                if already_assigned or already_reserved:
+                    conn.execute("ROLLBACK")
+                    audit_log({"caller": caller, "method": "POST", "path": self.path, "status": 409, "action": "provision", "manager": manager, "outcome": "already_exists"})
+                    self.send_json(409, {"error": "Manager already exists"})
+                    return
+
+                active_managers = {
+                    r[0] for r in conn.execute("SELECT manager FROM assignments").fetchall()
+                }
+                if table_exists(conn, "reservations"):
+                    active_managers.update(
+                        r[0] for r in conn.execute("SELECT manager FROM reservations").fetchall()
+                    )
+                active_managers.update(
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT manager FROM control_jobs WHERE action='provision' AND status='running'"
+                    ).fetchall()
+                )
+                if len(active_managers) >= policy["max_managers"]:
+                    conn.execute("ROLLBACK")
+                    audit_log({"caller": caller, "method": "POST", "path": self.path, "status": 429, "action": "provision", "manager": manager, "outcome": "quota_max_managers"})
+                    self.send_json(429, {"error": "Maximum manager quota reached"})
+                    return
+
+                recent_creates = conn.execute(
+                    "SELECT COUNT(*) FROM control_jobs WHERE action='provision' AND created_at >= ?",
+                    (now - 3600,),
+                ).fetchone()[0]
+                if recent_creates >= policy["max_creates_per_hour"]:
+                    conn.execute("ROLLBACK")
+                    audit_log({"caller": caller, "method": "POST", "path": self.path, "status": 429, "action": "provision", "manager": manager, "outcome": "quota_hourly_limit"})
+                    self.send_json(429, {"error": "Hourly provision limit reached"})
+                    return
+
+                job_id = os.urandom(16).hex()
+                conn.execute(
+                    """INSERT INTO control_jobs
+                       (job_id, action, manager, sandbox_id, idempotency_key, status, phase, created_at, updated_at, caller, receipt_json, error)
+                       VALUES (?, 'provision', ?, NULL, ?, 'running', 'provisioning', ?, ?, ?, NULL, NULL)""",
+                    (job_id, manager, idem_key, now, now, caller),
+                )
+                conn.execute("COMMIT")
+            except sqlite3.Error:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                self.send_json(500, {"error": "Database error"})
+                return
+            finally:
+                conn.close()
+
+        audit_log({"caller": caller, "method": "POST", "path": self.path, "status": 202, "action": "provision", "manager": manager, "jobId": job_id, "outcome": "accepted"})
+        thread = threading.Thread(
+            target=run_provision_job,
+            args=(job_id, caller, manager, image, repo, branch),
+            daemon=True,
+        )
+        thread.start()
+        self.send_json(
+            202,
+            {
+                "jobId": job_id,
+                "manager": manager,
+                "status": "running",
+                "pollAfterMs": 3000,
+            },
+        )
+
+    def handle_provision_resume(self, caller: str) -> None:
+        body, err_status, err_msg = self.read_json_body(allow_empty=False)
+        if err_status is not None or body is None:
+            self.send_json(err_status or 400, {"error": err_msg or "Invalid request"})
+            return
+
+        manager = body.get("manager")
+        if (
+            not isinstance(manager, str)
+            or not MANAGER_RE.fullmatch(manager)
+            or manager in RESERVED_MANAGERS
+        ):
+            self.send_json(400, {"error": "Invalid or reserved manager"})
+            return
+
+        image = read_approved_image()
+        if not image:
+            audit_log({"caller": caller, "method": "POST", "path": self.path, "status": 503, "action": "provision-resume", "manager": manager, "outcome": "missing_image"})
+            self.send_json(503, {"error": "Approved image not configured"})
+            return
+
+        join_dir = STATE / "join-inputs"
+        if (join_dir.exists() or join_dir.is_symlink()) and not validate_join_inputs_dir(join_dir):
+            audit_log({"caller": caller, "method": "POST", "path": self.path, "status": 503, "action": "provision-resume", "manager": manager, "outcome": "unsafe_join_inputs"})
+            self.send_json(503, {"error": "Unsafe join-inputs directory"})
+            return
+
+        now = int(time.time())
+        with QUOTA_LOCK_PATH.open("a") as qlock:
+            fcntl.flock(qlock, fcntl.LOCK_EX)
+            conn = sqlite3.connect(DB_PATH, isolation_level=None)
+            try:
+                ensure_tables(conn)
+                conn.execute("BEGIN IMMEDIATE")
+                running = conn.execute(
+                    "SELECT job_id, status FROM control_jobs WHERE manager=? AND action IN ('provision', 'provision-resume') AND status='running'",
+                    (manager,),
+                ).fetchone()
+                if running:
+                    conn.execute("COMMIT")
+                    audit_log({"caller": caller, "method": "POST", "path": self.path, "status": 202, "action": "provision-resume", "manager": manager, "jobId": running[0], "outcome": "dedup_running"})
+                    self.send_json(
+                        202,
+                        {
+                            "jobId": running[0],
+                            "manager": manager,
+                            "status": running[1],
+                            "pollAfterMs": 3000,
+                        },
+                    )
+                    return
+
+                job_id = os.urandom(16).hex()
+                conn.execute(
+                    """INSERT INTO control_jobs
+                       (job_id, action, manager, sandbox_id, idempotency_key, status, phase, created_at, updated_at, caller, receipt_json, error)
+                       VALUES (?, 'provision-resume', ?, NULL, NULL, 'running', 'provisioning', ?, ?, ?, NULL, NULL)""",
+                    (job_id, manager, now, now, caller),
+                )
+                conn.execute("COMMIT")
+            except sqlite3.Error:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                self.send_json(500, {"error": "Database error"})
+                return
+            finally:
+                conn.close()
+
+        audit_log({"caller": caller, "method": "POST", "path": self.path, "status": 202, "action": "provision-resume", "manager": manager, "jobId": job_id, "outcome": "accepted"})
+        thread = threading.Thread(
+            target=run_provision_job,
+            args=(job_id, caller, manager, image, None, None),
+            daemon=True,
+        )
+        thread.start()
+        self.send_json(
+            202,
+            {
+                "jobId": job_id,
+                "manager": manager,
+                "status": "running",
+                "pollAfterMs": 3000,
+            },
+        )
+
+    def handle_lifecycle(self, caller: str, target_id: str, verb: str) -> None:
+        body, err_status, err_msg = self.read_json_body(allow_empty=True)
+        if err_status is not None or body is None:
+            self.send_json(err_status or 400, {"error": err_msg or "Invalid request"})
+            return
+
+        keep = False
+        if verb == "done" and "keep" in body:
+            if not isinstance(body["keep"], bool):
+                self.send_json(400, {"error": "keep must be a boolean"})
+                return
+            keep = body["keep"]
+
+        now = int(time.time())
+        with QUOTA_LOCK_PATH.open("a") as qlock:
+            fcntl.flock(qlock, fcntl.LOCK_EX)
+            conn = sqlite3.connect(DB_PATH, isolation_level=None)
+            try:
+                ensure_tables(conn)
+                conn.execute("BEGIN IMMEDIATE")
+                if SANDBOX_RE.fullmatch(target_id):
+                    row = conn.execute(
+                        "SELECT manager, sandbox FROM assignments WHERE sandbox=?",
+                        (target_id,),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        "SELECT manager, sandbox FROM assignments WHERE manager=?",
+                        (target_id,),
+                    ).fetchone()
+                if not row:
+                    conn.execute("ROLLBACK")
+                    audit_log({"caller": caller, "method": "POST", "path": self.path, "status": 404, "action": verb, "manager": target_id, "outcome": "not_found"})
+                    self.send_json(404, {"error": "Unknown manager assignment"})
+                    return
+                manager, sid = row
+
+                running = conn.execute(
+                    "SELECT job_id, status FROM control_jobs WHERE manager=? AND action=? AND status='running'",
+                    (manager, verb),
+                ).fetchone()
+                if running:
+                    conn.execute("COMMIT")
+                    audit_log({"caller": caller, "method": "POST", "path": self.path, "status": 202, "action": verb, "manager": manager, "jobId": running[0], "outcome": "dedup_running"})
+                    self.send_json(
+                        202,
+                        {
+                            "jobId": running[0],
+                            "manager": manager,
+                            "sandboxId": sid,
+                            "action": verb,
+                            "status": running[1],
+                            "pollAfterMs": 2000,
+                        },
+                    )
+                    return
+
+                job_id = os.urandom(16).hex()
+                conn.execute(
+                    """INSERT INTO control_jobs
+                       (job_id, action, manager, sandbox_id, idempotency_key, status, phase, created_at, updated_at, caller, receipt_json, error)
+                       VALUES (?, ?, ?, ?, NULL, 'running', ?, ?, ?, ?, NULL, NULL)""",
+                    (job_id, verb, manager, sid, verb, now, now, caller),
+                )
+                conn.execute("COMMIT")
+            except sqlite3.Error:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                self.send_json(500, {"error": "Database error"})
+                return
+            finally:
+                conn.close()
+
+        audit_log({"caller": caller, "method": "POST", "path": self.path, "status": 202, "action": verb, "manager": manager, "jobId": job_id, "outcome": "accepted"})
+        thread = threading.Thread(
+            target=run_lifecycle_job,
+            args=(job_id, caller, manager, sid, verb, keep),
+            daemon=True,
+        )
+        thread.start()
+        self.send_json(
+            202,
+            {
+                "jobId": job_id,
+                "manager": manager,
+                "sandboxId": sid,
+                "action": verb,
+                "status": "running",
+                "pollAfterMs": 2000,
+            },
+        )
+
+
+class ControlServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def recover_orphaned_jobs(conn: sqlite3.Connection) -> int:
+    now = int(time.time())
+    conn.execute("BEGIN IMMEDIATE")
+    cur = conn.execute(
+        """UPDATE control_jobs
+           SET status='failed', phase='interrupted', error='interrupted by gateway restart', updated_at=?
+           WHERE status='running'""",
+        (now,),
+    )
+    count = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+    conn.execute("COMMIT")
+    if count > 0:
+        audit_log(
+            {
+                "caller": "system",
+                "action": "recover_orphaned_jobs",
+                "count": count,
+                "outcome": "recovered",
+            }
+        )
+    return count
+
+
+def main() -> int:
+    validate_state_dir()
+    if not (1024 <= CONTROL_PORT <= 65535):
+        sys.exit("Invalid CONTROL_PORT")
+    conn = sqlite3.connect(DB_PATH, isolation_level=None)
+    try:
+        ensure_tables(conn)
+        recover_orphaned_jobs(conn)
+    finally:
+        conn.close()
+    server = ControlServer(("127.0.0.1", CONTROL_PORT), ControlHandler)
+
+    def handle_signal(*_):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

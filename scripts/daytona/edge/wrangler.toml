@@ -1,0 +1,29 @@
+name = "t3-gateway"
+main = "worker.mjs"
+account_id = "3acf0eafbe0c64428f1c0edabfcbfa29"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["fetch_redirect_error"]
+workers_dev = true
+preview_urls = false
+
+[vars]
+EDGE_HOST = "t3-gateway.zhangyixin319.workers.dev"
+EDGE_PORT = "18081"
+SANDBOX_ID = "sbx_HzBkvNzf5jCy2upt4h1qxz-us-east-ric-1"
+PREVIEW_ORIGIN = "https://18081-898e3e2a-b061-448d-9284-f97affea010f.ric-1.daytonaproxy03.net"
+# DAYTONA_API_KEY is a Wrangler secret, never a plaintext var.
+
+[[ratelimits]]
+name = "DISCOVERY_LIMIT"
+namespace_id = "31808101"
+simple = { limit = 120, period = 60 }
+
+[[ratelimits]]
+name = "REGISTRATION_LIMIT"
+namespace_id = "31808102"
+simple = { limit = 10, period = 60 }
+
+[[ratelimits]]
+name = "CONTROL_LIMIT"
+namespace_id = "31808103"
+simple = { limit = 30, period = 60 }

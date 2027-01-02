@@ -1,0 +1,60 @@
+{
+    admin off
+    auto_https off
+    persist_config off
+}
+:{$EDGE_PORT:18081} {
+    @badSession {
+        path /api/auth/session
+        not method GET
+    }
+    @mcpBearer {
+        path /mcp
+        header X-T3-Edge-Authorization *
+    }
+    @upload {
+        path /api/attachments/upload/*
+        method POST
+    }
+    @badUpload {
+        path /api/attachments/upload/*
+        not path_regexp uploadtoken ^/api/attachments/upload/[A-Za-z0-9._~-]+$
+    }
+    @control {
+        header X-Devbox-Control-Auth *
+        path_regexp control ^/control/(?:provision(?:/resume)?|managers(?:/(?:[a-z0-9][a-z0-9-]{0,38}[a-z0-9]|sbx_[a-zA-Z0-9_-]+)/(?:stop|resume|done))?|jobs/[a-f0-9]{32})$
+    }
+    @exposed path /api/auth/session /.well-known/oauth-authorization-server /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/mcp /mcp /oauth/mcp/authorize /oauth/mcp/token /oauth/mcp/register /oauth/mcp/approval /oauth/mcp/decision /oauth/mcp/revoke /connect-agent /favicon.ico /manifest.webmanifest /apple-touch-icon.png /assets/*
+    route {
+        respond @badSession 404
+        respond @badUpload 404
+        reverse_proxy @control 127.0.0.1:{$CONTROL_PORT:18083} {
+            header_up -X-Daytona-Preview-Token
+            header_up -X-T3-Edge-Authorization
+            header_up -Authorization
+            header_up -Forwarded
+            header_down -X-Devbox-Control-Auth
+        }
+        reverse_proxy @upload 127.0.0.1:{$T3_PORT:13783} {
+            header_up -X-T3-Edge-Authorization
+            header_down -X-T3-Edge-Authorization
+            header_up Host {$EDGE_HOST}
+            header_up X-Forwarded-Host {$EDGE_HOST}
+            header_up X-Forwarded-Proto https
+            header_up -Forwarded
+            header_up -X-Daytona-Preview-Token
+        }
+        request_header @mcpBearer Authorization "{http.request.header.X-T3-Edge-Authorization}"
+        request_header -X-T3-Edge-Authorization
+        reverse_proxy @exposed 127.0.0.1:{$T3_PORT:13783} {
+            header_up -X-T3-Edge-Authorization
+            header_down -X-T3-Edge-Authorization
+            header_up Host {$EDGE_HOST}
+            header_up X-Forwarded-Host {$EDGE_HOST}
+            header_up X-Forwarded-Proto https
+            header_up -Forwarded
+            header_up -X-Daytona-Preview-Token
+        }
+        respond 404
+    }
+}

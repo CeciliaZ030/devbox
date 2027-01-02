@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Start and optionally supervise unprivileged userspace tailscaled + tailscale serve.
+
+Shared helper for both Daytona workspace entrypoints and the Daytona Gateway.
+Configuration via environment variables or CLI flags:
+  TS_STATE_DIR      / --state-dir     State directory (created mode 0700)
+  TS_HOSTNAME       / --hostname      Tailnet hostname (validated DNS label)
+  TS_AUTHKEY_FILE   / --authkey-file  Optional one-shot authkey file (deleted after tailscale up)
+  TS_LOCAL_T3_PORT  / --t3-port       Local T3 port to expose on tailnet TCP 3773 (default 3773)
+  TS_LOCAL_SSH_PORT / --ssh-port      Optional local SSH port to expose on tailnet TCP 22
+"""
+import argparse
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+
+HOSTNAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$")
+
+
+def validate_hostname(hostname: str) -> str:
+    hostname = hostname.strip()
+    if not HOSTNAME_RE.fullmatch(hostname):
+        sys.exit(f"Invalid TS_HOSTNAME: {hostname!r}")
+    return hostname
+
+
+def validate_port(raw: str, name: str) -> int:
+    try:
+        port = int(raw)
+    except ValueError:
+        sys.exit(f"Invalid {name}: {raw!r}")
+    if not (1 <= port <= 65535):
+        sys.exit(f"Port out of range for {name}: {port}")
+    return port
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run unprivileged userspace Tailscale")
+    parser.add_argument("--state-dir", default=os.environ.get("TS_STATE_DIR", ""))
+    parser.add_argument("--hostname", default=os.environ.get("TS_HOSTNAME", ""))
+    parser.add_argument("--authkey-file", default=os.environ.get("TS_AUTHKEY_FILE", ""))
+    parser.add_argument("--t3-port", default=os.environ.get("TS_LOCAL_T3_PORT", "3773"))
+    parser.add_argument("--ssh-port", default=os.environ.get("TS_LOCAL_SSH_PORT", ""))
+    parser.add_argument(
+        "--supervise",
+        action="store_true",
+        help="Restart tailscaled automatically if it exits unexpectedly",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Start tailscaled, configure up/serve, and exit without waiting",
+    )
+    return parser.parse_args(argv)
+
+
+def wait_for_socket(sock: Path, proc: subprocess.Popen, timeout: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if sock.exists():
+            return
+        if proc.poll() is not None:
+            raise RuntimeError(f"tailscaled exited early with status {proc.returncode}")
+        time.sleep(0.1)
+    raise RuntimeError(f"Timed out waiting for tailscaled socket: {sock}")
+
+
+def stop_process(proc: subprocess.Popen | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    except OSError:
+        pass
+
+
+def run_once(
+    state_dir: Path,
+    hostname: str,
+    authkey_file: Path | None,
+    t3_port: int,
+    ssh_port: int | None,
+) -> subprocess.Popen:
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(state_dir, 0o700)
+    state_file = state_dir / "tailscaled.state"
+    sock = state_dir / "tailscaled.sock"
+    if sock.exists():
+        try:
+            sock.unlink()
+        except OSError:
+            pass
+
+    proc = subprocess.Popen(
+        [
+            "tailscaled",
+            "--tun=userspace-networking",
+            f"--state={state_file}",
+            f"--socket={sock}",
+        ],
+        stdin=subprocess.DEVNULL,
+    )
+    try:
+        wait_for_socket(sock, proc)
+        up_cmd = [
+            "tailscale",
+            f"--socket={sock}",
+            "up",
+            f"--hostname={hostname}",
+            "--accept-dns=false",
+        ]
+        used_key: Path | None = None
+        if authkey_file is not None and authkey_file.is_file() and not authkey_file.is_symlink():
+            up_cmd.append(f"--auth-key=file:{authkey_file}")
+            used_key = authkey_file
+        try:
+            subprocess.run(up_cmd, check=True, stdin=subprocess.DEVNULL)
+        finally:
+            if used_key is not None:
+                try:
+                    used_key.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        subprocess.run(
+            [
+                "tailscale",
+                f"--socket={sock}",
+                "serve",
+                "--bg",
+                "--tcp=3773",
+                f"tcp://127.0.0.1:{t3_port}",
+            ],
+            check=True,
+            stdin=subprocess.DEVNULL,
+        )
+        if ssh_port is not None:
+            subprocess.run(
+                [
+                    "tailscale",
+                    f"--socket={sock}",
+                    "serve",
+                    "--bg",
+                    "--tcp=22",
+                    f"tcp://127.0.0.1:{ssh_port}",
+                ],
+                check=True,
+                stdin=subprocess.DEVNULL,
+            )
+    except Exception:
+        stop_process(proc)
+        raise
+    return proc
+
+
+def main(argv: list[str] | None = None) -> int:
+    os.umask(0o077)
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    if not args.state_dir:
+        sys.exit("TS_STATE_DIR (or --state-dir) is required")
+    state_dir = Path(args.state_dir)
+    hostname = validate_hostname(args.hostname)
+    t3_port = validate_port(args.t3_port, "TS_LOCAL_T3_PORT")
+    ssh_port = validate_port(args.ssh_port, "TS_LOCAL_SSH_PORT") if args.ssh_port else None
+    authkey_file = Path(args.authkey_file) if args.authkey_file else None
+
+    running = True
+    current: subprocess.Popen | None = None
+
+    def handle_signal(*_):
+        nonlocal running
+        running = False
+        if current is not None:
+            try:
+                current.terminate()
+            except OSError:
+                pass
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    if args.once:
+        run_once(state_dir, hostname, authkey_file, t3_port, ssh_port)
+        return 0
+
+    while running:
+        try:
+            current = run_once(state_dir, hostname, authkey_file, t3_port, ssh_port)
+            # Auth key is one-shot; never re-read after first run_once attempt.
+            authkey_file = None
+            if not running:
+                stop_process(current)
+                return 0
+            rc = current.wait()
+            current = None
+            if not args.supervise or not running:
+                return 0 if not running else rc
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            stop_process(current)
+            current = None
+            if not args.supervise or not running:
+                print(f"tailscale-up: {exc}", file=sys.stderr, flush=True)
+                return 1
+            print(f"tailscale-up: {exc}; retrying in 5s", file=sys.stderr, flush=True)
+        for _ in range(50):
+            if not running:
+                return 0
+            time.sleep(0.1)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

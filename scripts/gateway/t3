@@ -1,2 +1,0 @@
-#!/bin/sh
-exec sudo -n -Hu t3-gateway-svc /opt/devbox-controller/bin/t3-environments "$@"

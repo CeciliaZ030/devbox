@@ -1,0 +1,26 @@
+#!/bin/bash
+# Single terminal command for an isolated product worker without a live Gateway.
+# Install alongside the reviewed project registration helper. Never register a route.
+set -euo pipefail
+umask 077
+cd "$HOME"
+[[ $# == 1 && $1 =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || exit 2
+state=$HOME/.config/devbox
+mkdir -p "$state/enrollment"
+exec 9>"$state/initialize.lock"
+flock -n 9 || exit 75
+if [[ ! -e $state/initialized ]]; then
+  touch "$state/stack-off" "$state/initialized"
+fi
+devbox-login
+for repo in product-mono aomi; do
+  /usr/local/bin/checkout "$repo" main
+done
+touch "$state/enrollment/complete"
+for n in {1..20}; do
+  if ready >/dev/null 2>&1; then break; fi
+  sleep 1
+done
+ready
+python3 -I "$state/register-project.py" product-mono "$1"
+devbox doctor

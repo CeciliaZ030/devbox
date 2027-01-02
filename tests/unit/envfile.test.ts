@@ -47,21 +47,21 @@ test("a line that is not a setting is reported by number, never by content", () 
 test("the config file wins over the environment, and exports reach child commands", () => {
   const dir = mkdtempSync(join(tmpdir(), "devbox-unit."));
   const file = join(dir, "env");
-  writeFileSync(file, "DEVBOX_TYPE=small\nDEVBOX_IDLE_SECONDS=600\nexport OP_SERVICE_ACCOUNT_TOKEN=ops_y\nPRIVATE=1\n");
-  const environment: Record<string, string | undefined> = { HOME: "/home/u", DEVBOX_CONFIG: file, DEVBOX_TYPE: "large" };
+  writeFileSync(file, "DEVBOX_LOCAL_PORT=9000\nDEVBOX_CODE_DIR=/work\nexport OP_SERVICE_ACCOUNT_TOKEN=ops_y\nPRIVATE=1\n");
+  const environment: Record<string, string | undefined> = { HOME: "/home/u", DEVBOX_CONFIG: file, DEVBOX_LOCAL_PORT: "9001" };
   const cfg = loadConfig(environment);
-  expect(cfg.boxType).toBe("small");
-  expect(cfg.idleSeconds).toBe("600");
-  expect(cfg.boxTtl).toBe("600");
+  expect(cfg.localPort).toBe("9000");
+  expect(cfg.codeDir).toBe("/work");
+  expect(cfg.productMonoDir).toBe("/work/product-mono");
   expect(cfg.get("PRIVATE")).toBe("1");
   expect(environment.OP_SERVICE_ACCOUNT_TOKEN).toBe("ops_y");
-  expect(environment.DEVBOX_TYPE).toBe("small");
+  expect(environment.DEVBOX_LOCAL_PORT).toBe("9000");
   expect(environment.PRIVATE).toBeUndefined();
 });
 
 test("defaults follow the home directory and empty counts as unset", () => {
-  const cfg = loadConfig({ HOME: "/home/u", DEVBOX_CONFIG: "/nonexistent", DEVBOX_EXPOSE: "" });
+  const cfg = loadConfig({ HOME: "/home/u", DEVBOX_CONFIG: "/nonexistent", DEVBOX_LOCAL_PORT: "", DEVBOX_CODE_DIR: "" });
   expect(cfg.productMonoDir).toBe("/home/u/code/product-mono");
-  expect(cfg.expose).toBe("local");
-  expect(cfg.idleSignals).toEqual(["t3", "agent", "ssh"]);
+  expect(cfg.localPort).toBe("8078");
+  expect(cfg.codeDir).toBe("/home/u/code");
 });

@@ -1,0 +1,59 @@
+#!/bin/bash
+# Isolated fixture. No cloud requests or T3 sessions. Run inside a candidate.
+set -euo pipefail
+tmp=$(mktemp -d)
+pid=
+cleanup() {
+  if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" || true; fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+source_dir=$(cd "$(dirname "$0")/.." && pwd)
+mkdir "$tmp"/{gateway,bin,edge}
+cp "$source_dir/edge/Caddyfile" "$tmp/edge/"
+cp "$source_dir/bin/caddy" "$tmp/bin/"
+cp "$(dirname "$0")/serve" "$tmp/gateway/"
+cd "$tmp"
+export HOME=$tmp
+touch .daytona-known-hosts
+export DEVBOX_GATEWAY_STATE=$tmp/state GATEWAY_PORT=16381 EDGE_HOST=gateway.example.invalid EDGE_PORT=16383
+cat >bin/t3 <<'PY'
+#!/usr/bin/python3
+import http.server,os
+with open(os.environ["DEVBOX_GATEWAY_STATE"]+"/starts","a") as out:
+    print(os.getpid(),file=out)
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"environmentId":"fixture"}')
+http.server.HTTPServer(("127.0.0.1",16381),Handler).serve_forever()
+PY
+cat >register-manager <<'SH'
+#!/bin/bash
+echo "$@" >>"$DEVBOX_GATEWAY_STATE/checks"
+SH
+chmod +x bin/t3 register-manager
+./gateway/serve add alpha sbx_fixture 16382
+./gateway/serve add alpha sbx_fixture 16382
+for args in 'beta sbx_fixture 16383' 'alpha sbx_other 16383' 'beta sbx_other 16382'; do
+    if ./gateway/serve add $args 2>/dev/null; then exit 1; fi
+done
+# Fixture responds on both ports. Replace only the tunnel process.
+sed 's/16381/16382/;s|/starts|/tunnels|' bin/t3 >tunnel
+chmod +x tunnel
+./gateway/serve &
+pid=$!
+for i in {1..15}; do [[ ! -s state/checks ]] || break; sleep 1; done
+grep -qx 'alpha sbx_fixture 16382' state/checks
+curl -fsS http://127.0.0.1:16383/.well-known/oauth-authorization-server | grep -q fixture
+kill "$(head -1 state/tunnels)" "$(head -1 state/starts)"
+for i in {1..40}; do [[ $(wc -l <state/checks) -lt 2 ]] || break; sleep 1; done
+[[ $(wc -l <state/checks) -ge 2 && $(wc -l <state/starts) -ge 2 && $(wc -l <state/tunnels) -ge 2 ]]
+./gateway/serve suspend alpha
+sleep 4
+if kill -0 "$(tail -1 state/tunnels)" 2>/dev/null; then exit 1; fi
+./gateway/serve resume alpha
+sleep 5
+[[ $(wc -l <state/tunnels) -ge 3 ]]
+echo "Unique assignments, T3 restart and route reconnection passed"

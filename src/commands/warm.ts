@@ -3,12 +3,7 @@ import { die } from "../core/errors";
 import { log, say } from "../core/out";
 import { have, now, pause, probe } from "../core/proc";
 
-// Vite bundles the Portal on the first browser request. On boat's lazily
-// hydrated disk that takes minutes after every create or resume, and
-// aomi-dev's health check only waits for the dev server to answer. warm
-// loads the page in headless Chrome, which pulls the whole module graph,
-// and repeats until one load finishes quickly.
-
+// Wait for Vite to finish loading the module graph in a real browser.
 const BROWSERS = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"];
 
 function seconds(name: string, value: string): number {
@@ -23,7 +18,7 @@ export async function warm(cfg: Config, args: string[]): Promise<void> {
   for (const arg of args) {
     if (arg === "-h" || arg === "--help") {
       say("usage: devbox warm [url]");
-      say("default url: https://<tailscale name>:${DEVBOX_PORTAL_PORT:-3443}");
+      say(`default url: http://localhost:${cfg.localPort}`);
       say(`settings: DEVBOX_WARM_BUDGET (${budgetText}s total), DEVBOX_WARM_FAST (done under ${fastText}s), DEVBOX_WARM_BROWSER`);
       return;
     }
@@ -32,11 +27,7 @@ export async function warm(cfg: Config, args: string[]): Promise<void> {
   }
   const budget = seconds("DEVBOX_WARM_BUDGET", budgetText);
   const fast = seconds("DEVBOX_WARM_FAST", fastText);
-  if (url === "") {
-    const name = await tailscaleName();
-    if (name === "") die("pass the Portal URL; tailscale reports no name for this host");
-    url = `https://${name}:${cfg.portalPort}`;
-  }
+  if (url === "") url = `http://localhost:${cfg.localPort}`;
   const browser = cfg.get("DEVBOX_WARM_BROWSER") ?? BROWSERS.find(have);
   if (browser === undefined) die("no Chrome or Chromium on PATH; set DEVBOX_WARM_BROWSER");
 
@@ -71,16 +62,5 @@ export async function warm(cfg: Config, args: string[]): Promise<void> {
       say(`  pass ${pass}: status ${status} after ${took}s`);
     }
     if (took < 5) await pause(5);
-  }
-}
-
-/** This host's tailnet DNS name, or empty. */
-export async function tailscaleName(): Promise<string> {
-  const status = await probe(["tailscale", "status", "--json"]);
-  try {
-    const name = (JSON.parse(status.stdout) as { Self?: { DNSName?: unknown } }).Self?.DNSName;
-    return typeof name === "string" ? name.replace(/\.$/, "") : "";
-  } catch {
-    return "";
   }
 }

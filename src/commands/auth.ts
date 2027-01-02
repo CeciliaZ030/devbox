@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Config } from "../core/config";
 import { die } from "../core/errors";
@@ -7,7 +7,6 @@ import { readText, writePrivate } from "../core/files";
 import { readEnvFile, withSetting } from "../core/envfile";
 import { have, must, probe, succeeds } from "../core/proc";
 import { log, say, warn } from "../core/out";
-import { checkActive } from "./active";
 import { opWithToken } from "./op";
 import { editT3Settings } from "../core/t3settings";
 
@@ -32,11 +31,14 @@ function agentEnv(cfg: Config): Record<string, string | undefined> {
 
 export async function checkAgents(cfg: Config): Promise<void> {
   const cache = `${cfg.codexHome}/auth.json`;
-  if (!existsSync(cache) || !subscriptionCache(readFileSync(cache, "utf8"))) {
-    die("Codex needs a ChatGPT subscription login: codex login --device-auth; then devbox auth");
-  }
   const env = agentEnv(cfg);
-  if (!(await succeeds(["codex", "login", "status"], { env }))) die("Codex is not signed in; run devbox auth on this box");
+  if (existsSync(cache)) {
+    if (!subscriptionCache(readFileSync(cache, "utf8"))) {
+      die("Codex needs a ChatGPT subscription login: codex login --device-auth; then devbox auth");
+    }
+    if (!(await succeeds(["codex", "login", "status"], { env }))) die("Codex is not signed in; run devbox auth on this box");
+  }
+  if (!env.CLAUDE_CODE_OAUTH_TOKEN && !existsSync(`${cfg.home}/.claude/.credentials.json`)) return;
   const result = await probe(["claude", "auth", "status", "--json"], { env });
   let loggedIn = false;
   try {
@@ -67,37 +69,6 @@ async function installGemini(cfg: Config): Promise<void> {
   writePrivate(geminiLogin(cfg), login.stdout);
 }
 
-/** Install supplied subscription credentials once; resume preserves refreshed credentials. */
-export async function authenticate(cfg: Config): Promise<void> {
-  for (const cli of ["claude", "codex"]) if (!have(cli)) die(`${cli} is not installed on this box`);
-  const inputs = `${cfg.home}/.devbox-new`;
-  if (existsSync(`${inputs}/codex-auth.json`)) {
-    const cache = readFileSync(`${inputs}/codex-auth.json`, "utf8");
-    if (!subscriptionCache(cache)) die("provided Codex credentials are not a ChatGPT subscription login");
-    mkdirSync(cfg.codexHome, { recursive: true, mode: 0o700 });
-    chmodSync(cfg.codexHome, 0o700);
-    writePrivate(`${cfg.codexHome}/auth.json`, cache);
-  }
-  if (existsSync(`${inputs}/claude-token`)) {
-    const token = readFileSync(`${inputs}/claude-token`, "utf8").trim();
-    if (!token.startsWith("sk-ant-oat") || /[\s"\\]/.test(token)) die("invalid Claude subscription token");
-    writePrivate(agentEnvFile(cfg), withSetting(readText(agentEnvFile(cfg)) ?? "", "CLAUDE_CODE_OAUTH_TOKEN", token));
-  }
-  if (existsSync(`${cfg.codexHome}/auth.json`)) chmodSync(`${cfg.codexHome}/auth.json`, 0o600);
-  const dropIn = `${cfg.home}/.config/systemd/user/t3code.service.d`;
-  mkdirSync(dropIn, { recursive: true });
-  writePrivate(`${dropIn}/agents.conf`, `[Service]\nUnsetEnvironment=OPENAI_API_KEY CODEX_API_KEY ANTHROPIC_API_KEY\nEnvironment=CODEX_HOME=${cfg.codexHome}\nEnvironmentFile=-${agentEnvFile(cfg)}\n`);
-  await must(["systemctl", "--user", "daemon-reload"]);
-  await checkAgents(cfg);
-  const bashrc = `${cfg.home}/.bashrc`;
-  if (!(readText(bashrc) ?? "").includes("# devbox subscription login")) {
-    appendFileSync(bashrc, '\n# devbox subscription login\n' +
-      '[ ! -r "$HOME/.config/devbox/agents.env" ] || { . "$HOME/.config/devbox/agents.env"; export CLAUDE_CODE_OAUTH_TOKEN; }\n');
-  }
-  await installGemini(cfg);
-  log("Claude and Codex subscription credentials available");
-}
-
 /** A Claude setup-token, trimmed, or a reason it is not one. */
 export function claudeToken(token: string): string {
   const value = token.trim();
@@ -117,21 +88,45 @@ async function installClaudeToken(cfg: Config, source: string): Promise<void> {
   log(`Claude setup-token installed in ${agentEnvFile(cfg)}`);
 }
 
+/** Consume only files staged by the enrollment job, before the first T3 launch. */
+async function install(cfg: Config): Promise<void> {
+  const dir = `${cfg.home}/.devbox-new`;
+  const inputs = ["op.env", "gh-token", "codex-auth.json", "claude-token"]
+    .filter((name) => existsSync(`${dir}/${name}`));
+  if (!inputs.length) die("no credentials staged in ~/.devbox-new");
+  try {
+    if (inputs.includes("op.env")) {
+      const token = readFileSync(`${dir}/op.env`, "utf8").trim();
+      if (!/^OP_SERVICE_ACCOUNT_TOKEN=[^\s"'\\$`]+$/.test(token)) die("invalid op.env");
+      writePrivate(cfg.opTokenFile, `${token}\n`);
+    }
+    if (inputs.includes("gh-token")) {
+      const env = { GH_TOKEN: undefined, GITHUB_TOKEN: undefined, GH_CONFIG_DIR: cfg.ghConfigDir };
+      await must(["gh", "auth", "login", "--hostname", "github.com", "--git-protocol", "https", "--with-token"], {
+        stdin: { file: `${dir}/gh-token` }, env, stdout: "ignore", stderr: "ignore",
+      });
+      await must(["gh", "auth", "setup-git", "--hostname", "github.com"], { env });
+    }
+    if (inputs.includes("codex-auth.json")) {
+      const cache = readFileSync(`${dir}/codex-auth.json`, "utf8");
+      if (!subscriptionCache(cache)) die("provided Codex credentials are not a ChatGPT subscription login");
+      mkdirSync(cfg.codexHome, { recursive: true, mode: 0o700 });
+      chmodSync(cfg.codexHome, 0o700);
+      writePrivate(`${cfg.codexHome}/auth.json`, cache);
+    }
+    if (inputs.includes("claude-token")) await installClaudeToken(cfg, `${dir}/claude-token`);
+  } finally {
+    for (const name of inputs) rmSync(`${dir}/${name}`, { force: true });
+  }
+}
+
 export async function auth(cfg: Config, args: string[] = []): Promise<void> {
-  if (args[0] === "-h" || args[0] === "--help") {
-    say("usage: devbox auth [--claude-token <file|->]");
-    say("Repairs agent logins and restarts T3 when no work is active. --claude-token installs a new");
-    say("token from claude setup-token (read from a file, or - for stdin) first.");
-    return;
-  }
-  let tokenSource: string | undefined;
-  if (args[0] === "--claude-token") tokenSource = args[1] ?? die("--claude-token needs a file, or - for stdin");
-  else if (args.length > 0) die(`unknown auth option: ${args[0]}`);
-  const running = await succeeds(["systemctl", "--user", "is-active", "--quiet", "t3code.service"]);
-  if (running) await checkActive(cfg);
-  if (tokenSource !== undefined) await installClaudeToken(cfg, tokenSource);
-  await authenticate(cfg);
-  if (running) {
-    await must(["systemctl", "--user", "restart", "t3code.service"]);
-  }
+  const usage = "usage: devbox auth [--install|--claude-token <file|->]";
+  if (args[0] === "-h" || args[0] === "--help") return say(usage);
+  if (args.length === 1 && args[0] === "--install") await install(cfg);
+  else if (args.length === 2 && args[0] === "--claude-token") await installClaudeToken(cfg, args[1]!);
+  else if (args.length) die(usage);
+  if (existsSync(cfg.opTokenFile)) await installGemini(cfg);
+  if (args[0] !== "--install") await checkAgents(cfg);
+  if (args.length) log("Restart T3 when idle to load updated credentials.");
 }

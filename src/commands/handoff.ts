@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import type { Config } from "../core/config";
 import { die, Exit } from "../core/errors";
 import { isDir } from "../core/files";
-import { osName, shortHostName } from "../core/host";
+import { shortHostName } from "../core/host";
 import { log, say } from "../core/out";
 import { capture, must, probe, run } from "../core/proc";
 
@@ -63,7 +63,7 @@ export async function handoff(cfg: Config, args: string[]): Promise<void> {
     } else die(`unknown handoff option: ${arg}`);
   }
 
-  const code = (await osName()) === "Darwin" ? `${cfg.home}/Code` : `${cfg.home}/code`;
+  const code = cfg.codeDir;
   const roots = cfg.get("DEVBOX_ROOTS") ?? `${code}:${code}/.worktrees`;
   const host = await shortHostName();
   if (dry) log("dry run: nothing is committed or pushed");

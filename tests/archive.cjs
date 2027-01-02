@@ -152,18 +152,25 @@ async function drill() {
   add(59, "dynamic_tool", { toolName: "apply_patch", input: { path: "src/main.ts", key: "v" }, output: { status: "applied" } });
   add(241, "command_execution", { input: "touch " + temp + "/NEVER_REPLAY", output: "historical action only" });
   add(98, "assistant_message", { text: "A_b-1".repeat(4096) });
-  add(242, "dynamic_tool", { toolName: "inspect", output: { headers: { "X-Auth-Key": canary }, privateKey: canary, session: canary, auth: canary, extra: [{ name: "API_KEY", value: canary }], logs: ["ssh://user:" + canary + "@example.invalid", "DATABASE_URL=" + canary, "0x" + "ab".repeat(32), "https://example.invalid/path?sig=" + canary + "#L9", "<analysis>" + canary + "</analysis>"] } });
+  add(242, "dynamic_tool", { toolName: "inspect", output: { headers: { "X-Auth-Key": canary }, privateKey: canary, session: canary, auth: canary, extra: [{ name: "API_KEY", value: canary }], logs: ["https://api.telegram.org/bot123456789:" + "a".repeat(32) + canary + "/sendMessage", "123456789%3A" + "a".repeat(32) + canary, "ssh://user:" + canary + "@example.invalid", "DATABASE_URL=" + canary, "0x" + "ab".repeat(32), "https://example.invalid/path?sig=" + canary + "#L9", "<analysis>" + canary + "</analysis>"] } });
   t.exec(`UPDATE orchestration_v2_projection_turn_items SET updated_at='2026-12-03' WHERE ordinal>1;
     INSERT INTO orchestration_v2_projection_messages VALUES ('z','fed','assistant','2026-12-02T03:00:00Z','2026-12-06','run','{"text":"first gap"}'),('a','fed','user','2026-12-02T04:00:00Z','2026-12-02','run','{"text":"second gap"}'),('late','fed','assistant','2026-12-04','2026-12-04','run','{"text":"last gap"}');`);
   const longId = "provider:" + "x".repeat(512);
   t.prepare("UPDATE orchestration_v2_projection_turn_items SET turn_item_id=? WHERE ordinal=241").run(longId);
 
   const hash = () => createHash("sha256").update(fs.readFileSync(file)).digest("hex"), before = hash();
-  // Absent opt-in marker: --if-enabled exits 0 silently with zero Routine/op reads.
-  const skipped = await exec("./dist/devbox", ["archive", "sync", "--if-enabled"], { env });
-  assert.equal(skipped.stdout, "");
+  // Missing markers fail visibly before any Routine lookup.
+  await assert.rejects(exec("./dist/devbox", ["archive", "sync", "--if-enabled"], { env }), /marker missing/);
   assert.equal(fs.existsSync(temp + "/op.calls"), false);
   fs.writeFileSync(temp + "/.config/devbox/archive-enabled", "");
+  await assert.rejects(cli("sync", "--only-thread", "missing"), /Unknown local thread/);
+  const scoped = await cli("sync", "--only-thread", "fed", "--text-only");
+  const scopedRows = (await db.prepare("SELECT body FROM items WHERE env=?").bind(scoped.env).all()).results;
+  assert.ok(scopedRows.length > 0 && scopedRows.every(r => ["assistant_message", "user_message"].includes(JSON.parse(r.body).kind)));
+  assert.equal(scoped.env, "fixture-env:thread:" + createHash("sha256").update("fed").digest("hex"));
+  assert.equal(scoped.threads, 1);
+  assert.equal(await db.prepare("SELECT seq FROM sources WHERE env='fixture-env'").first(), null);
+  assert.equal((await cli("show", scoped.env, "fed")).pending, 0);
   const t0 = Date.now(), first = await cli("sync", "--if-enabled");
   assert.ok(Date.now() - t0 < 15000, "sync too slow on 20KB token");
   const checkRedaction = async () => {
@@ -249,6 +256,22 @@ async function drill() {
   t.exec("UPDATE orchestration_v2_projection_turn_items SET updated_at='2026-12-05' WHERE ordinal=245");
   const reconciled = await cli("sync");
   assert.equal(reconciled.pruned, true);
+  // Prefer valid single-line ~/.config/devbox/ts-hostname over socket.gethostname().
+  const tsHostFile = temp + "/.config/devbox/ts-hostname";
+  const osHost = require("node:os").hostname();
+  fs.writeFileSync(tsHostFile, "daytona-worker-42\n");
+  await cli("sync", "--reconcile");
+  assert.equal((await cli("show", ...key)).box, "daytona-worker-42");
+  assert.equal((await cli("find", "daytona-worker-42", "benchmark retry")).resolution, "unique");
+  fs.writeFileSync(tsHostFile, "line1\nline2\n");
+  await cli("sync", "--reconcile");
+  assert.equal((await cli("show", ...key)).box, osHost);
+  fs.unlinkSync(tsHostFile);
+  fs.writeFileSync(temp + "/symlink-target", "symlink-host\n");
+  fs.symlinkSync(temp + "/symlink-target", tsHostFile);
+  await cli("sync", "--reconcile");
+  assert.equal((await cli("show", ...key)).box, osHost);
+  fs.unlinkSync(tsHostFile);
   t.exec("UPDATE orchestration_v2_projection_metadata SET schema_version=99");
   await assert.rejects(cli("sync"), /Unsupported T3 projection version/);
   t.close();

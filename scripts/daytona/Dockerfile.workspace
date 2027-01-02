@@ -1,0 +1,47 @@
+# Use a fresh staging directory containing ONLY this file as Dockerfile,
+# entrypoint, ready, checkout, devbox-login, activate-routine, check-routine.py, tailscale-up, archive-agent, and the bundled dist/devbox as devbox.
+FROM oven/bun:1.3.14 AS bun
+FROM node:22-trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl git python3 tar gzip libstdc++6 gh gpg jq chromium chromium-sandbox \
+    build-essential pkg-config libssl-dev libpq-dev protobuf-compiler clang cmake postgresql-common \
+    && echo 'create_main_cluster = false' >> /etc/postgresql-common/createcluster.conf \
+    && curl -fsSL --retry 3 https://downloads.1password.com/linux/keys/1password.asc -o /tmp/op.asc \
+    && gpg --batch --dearmor --output /usr/share/keyrings/1password.gpg /tmp/op.asc \
+    && arch=$(dpkg --print-architecture) \
+    && echo "deb [arch=$arch signed-by=/usr/share/keyrings/1password.gpg] https://downloads.1password.com/linux/debian/$arch stable main" >/etc/apt/sources.list.d/1password.list \
+    && curl -fsSL --retry 3 https://pkgs.tailscale.com/stable/debian/trixie.noarmor.gpg -o /usr/share/keyrings/tailscale-archive-keyring.gpg \
+    && curl -fsSL --retry 3 https://pkgs.tailscale.com/stable/debian/trixie.tailscale-keyring.list -o /etc/apt/sources.list.d/tailscale.list \
+    && apt-get update && apt-get install -y --no-install-recommends 1password-cli postgresql-17 tailscale \
+    && rm -rf /var/lib/apt/lists/* /tmp/op.asc \
+    && useradd --create-home --shell /bin/bash user
+RUN npm install -g @openai/codex @anthropic-ai/claude-code pnpm@10 && npm cache clean --force
+RUN arch=$(dpkg --print-architecture) \
+    && case "$arch" in \
+        amd64) agy_path="linux-x64/cli_linux_x64.tar.gz" agy_sha512="2de21550d8eebf98b21e7c5bbb430dadece3dc66a1ae021cab3feeab2fe42b76fc5729f446f4d7158f645225034b78465dcbdbcda4b7cab20500744de58fba6b" ;; \
+        arm64) agy_path="linux-arm/cli_linux_arm64.tar.gz" agy_sha512="07912ba513449f8804faf28dccf258482a104121f1c661f517f61dba1518533abcccef3451ef7b0463648a7260745ef2f088964a1c2de82d9727aacbab57eddd" ;; \
+        *) echo "unsupported arch: $arch" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSL --retry 3 "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.7-6098544143237120/${agy_path}" -o /tmp/agy.tar.gz \
+    && echo "${agy_sha512}  /tmp/agy.tar.gz" | sha512sum -c - \
+    && tar -xzf /tmp/agy.tar.gz -C /tmp antigravity \
+    && install -m 0755 /tmp/antigravity /usr/local/bin/agy \
+    && rm -f /tmp/agy.tar.gz /tmp/antigravity
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+COPY --chmod=0755 entrypoint ready checkout devbox-login activate-routine check-routine.py tailscale-up archive-agent devbox /usr/local/bin/
+USER user
+ENV HOME=/home/user PATH="/home/user/.local/bin:/home/user/.cargo/bin:/usr/lib/postgresql/17/bin:${PATH}" GH_CONFIG_DIR=/home/user/.config/gh-devbox
+WORKDIR /home/user
+RUN install -d -m 0700 /home/user/.config/devbox /home/user/.devbox-new
+RUN curl -fsSL --retry 3 https://sh.rustup.rs -o /tmp/install-rust.sh \
+    && sh /tmp/install-rust.sh -y --profile minimal --no-modify-path \
+    && rm /tmp/install-rust.sh \
+    && devbox --help >/dev/null && gh --version && op --version \
+    && rustc --version && postgres --version && codex --version && claude --version && agy --version
+# The official installer verifies the release archive against SHA256SUMS.
+RUN curl -fsSL --retry 3 https://t3.codes/install.sh -o /tmp/install-t3.sh \
+    && echo 'c2f9ff5bd69fef7e7b8f426e1d2f3b2b33c1ffc3d2e23b45961797132391e8c7  /tmp/install-t3.sh' | sha256sum -c - \
+    && T3CODE_VERSION=0.1.18 sh /tmp/install-t3.sh \
+    && rm /tmp/install-t3.sh \
+    && test -x /home/user/.local/bin/t3
+ENTRYPOINT ["/usr/local/bin/entrypoint", "serve"]

@@ -1,0 +1,37 @@
+#!/usr/bin/python3 -I
+"""Run inside the sandbox. Report only a verified T3 environment ID."""
+from http.client import HTTPConnection, HTTPException
+import json
+import re
+import sys
+
+
+def probe(conn):
+    def get(path):
+        conn.request("GET", path)
+        response = conn.getresponse()
+        data = response.read(16385)
+        if response.status != 200 or len(data) > 16384:
+            raise ValueError
+        return json.loads(data)
+
+    # Same anonymous session contract as the original browser gateway at cd76b2e.
+    identity = get("/.well-known/t3/environment")["environmentId"]
+    if not re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", identity):
+        raise ValueError
+    session = get("/api/auth/session")
+    auth = session["auth"]
+    if (session["authenticated"] is not False or auth["policy"] != "remote-reachable"
+            or auth["bootstrapMethods"] != ["one-time-token"]):
+        raise ValueError
+    return identity
+
+
+if __name__ == "__main__":
+    conn = HTTPConnection("127.0.0.1", 3773, timeout=5)
+    try:
+        print(probe(conn))
+    except (HTTPException, OSError, ValueError, TypeError, KeyError, RecursionError):
+        sys.exit("T3 is not ready or requires a different authentication policy")
+    finally:
+        conn.close()

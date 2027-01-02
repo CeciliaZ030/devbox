@@ -1,0 +1,9 @@
+#!/bin/bash
+# Inject the project credential solely into calls made by the runner.
+set -euo pipefail
+key=${DEVBOX_GATEWAY_STATE:?}/runner.key
+[[ -f $key && ! -L $key && $(stat -c '%u:%a' "$key") == "$UID:600" ]] || exit 78
+DAYTONA_API_KEY=$(<"$key")
+[[ -n $DAYTONA_API_KEY ]] || exit 78
+export DAYTONA_API_KEY
+exec /opt/daytona-gateway/bin/daytona-cli "$@"

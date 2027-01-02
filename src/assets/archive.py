@@ -50,6 +50,7 @@ FLAG_RE = re.compile(r"(?:^|\s)--?" + SECRET_IDENT + r"(?:\s+\S|\s*=)", re.I)
 XML_SECRET_RE = re.compile(r"(?is)<(" + SECRET_IDENT + r")(?:\s[^>]*)?>.*?(?:</\1\s*>|$)")
 UNSAFE_VAL_RE = re.compile(r"""(?ix)\b(?:bearer|basic)\s+\S+|\b[a-z][a-z0-9+.-]{0,20}://[^/\s@]*:[^/\s@]+@|
     (?:gh[pousr]_|github_pat_|sk-(?:live-|proj-|ant-)?|ops_|tskey-|AKIA|ASIA|xox[baprs]-|AIza|glpat-|npm_)[\w-]{8,}|
+    (?<![0-9])[0-9]{5,16}(?::|%3a)[a-z0-9_-]{30,}|
     \beyJ[\w-]+\.[\w-]+\.|data:[^,\s]*;base64,|\b(?:0x)?[0-9a-f]{64}\b""")
 SENSITIVE_RE = re.compile(r"""(?ix)(?:\bop://|\bop\s+(?:read|item\s+get|run|inject)|\bprintenv\b|\benv\b\s*(?:[|;]|$)|
     \b(?:set|export)\s*\||gh\s+auth\s+(?:token|status)|/(?:\.ssh|\.aws|\.gnupg)/|(?:auth|credentials)\.json|
@@ -277,11 +278,30 @@ def history(db, thread, since, through, full):
     """, dict(thread=thread, since=since, through=through, full=full))
 
 
+def box_name():
+    path = Path.home() / ".config/devbox/ts-hostname"
+    try:
+        if path.is_file() and not path.is_symlink():
+            lines = path.read_text().splitlines()
+            if len(lines) == 1:
+                host = lines[0].strip()
+                if re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", host):
+                    return host
+    except OSError:
+        pass
+    return socket.gethostname()
+
+
 def sync(args):
     lock_path = Path(tempfile.gettempdir()) / f"devbox-archive-{hashlib.sha256(str(userdata.resolve()).encode()).hexdigest()[:12]}.lock"
     with open(lock_path, "a+") as lk:
         fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
-        env, box = (userdata / "environment-id").read_text().strip(), socket.gethostname()
+        env, box = (userdata / "environment-id").read_text().strip(), box_name()
+        if args.only_thread is not None:
+            if not args.only_thread or (args.pin and args.pin[0] != args.only_thread):
+                raise SystemExit("Expected a single matching thread")
+            env += ":thread:" + hashlib.sha256(args.only_thread.encode()).hexdigest()
+            box += "-scoped"
         state = request("state", env=env)
         since = state["seq"] if state else 0
         db = sqlite3.connect((userdata / "statev2.sqlite").as_uri() + "?mode=ro", uri=True)
@@ -296,7 +316,7 @@ def sync(args):
         if since > through:
             raise SystemExit("Local history behind archive. Check source identity.")
         pruned = since < marks.get("event-log-pruned-through", 0)
-        full = not state or pruned or args.reconcile
+        full = bool(args.only_thread) or not state or pruned or args.reconcile
         if through == since and not args.pin and not full:
             db.close()
             return dict(env=env, previous=since, seq=through, threads=0, chunks=0, mode="incremental")
@@ -305,7 +325,10 @@ def sync(args):
         if args.pin:
             changed.add(args.pin[0])
         threads = db.execute("""SELECT t.thread_id,t.title,t.updated_at,t.project_id,t.payload_json,p.title project,p.workspace_root
-            FROM orchestration_v2_projection_threads t LEFT JOIN projection_projects p USING(project_id) WHERE t.deleted_at IS NULL""").fetchall()
+            FROM orchestration_v2_projection_threads t LEFT JOIN projection_projects p USING(project_id) WHERE t.deleted_at IS NULL
+            AND (? IS NULL OR t.thread_id=?)""", (args.only_thread, args.only_thread)).fetchall()
+        if args.only_thread and len(threads) != 1:
+            raise SystemExit("Unknown local thread")
         if args.pin and not any(t["thread_id"] == args.pin[0] for t in threads):
             raise SystemExit("Unknown local thread")
         spool, pr_candidates, count, sent = tempfile.TemporaryFile(mode="w+"), {}, 0, 0
@@ -323,6 +346,8 @@ def sync(args):
                         prs=[l["url"] for l in links][:20], branch=raw_branch if valid_branch(raw_branch) else "")
             batches, batch, size = [], [], 0
             for row in history(db, tid, since, through, full):
+                if args.text_only and row["type"] not in ("assistant_message", "user_message"):
+                    continue
                 for chunk in chunks(row):
                     csz = len(json.dumps(chunk, ensure_ascii=False))
                     if batch and (size + csz > 400000 or len(batch) == 40):
@@ -419,6 +444,8 @@ userdata, code = Path(home) / "userdata", Path(root).resolve()
 cli = argparse.ArgumentParser(prog="devbox archive")
 commands = cli.add_subparsers(dest="action", required=True)
 capture = commands.add_parser("sync", help="copy sanitized changes from this box")
+capture.add_argument("--text-only", action="store_true", help="omit tool records")
+capture.add_argument("--only-thread", metavar="THREAD", help="use a separate source cursor for this thread only")
 capture.add_argument("--reconcile", action="store_true")
 capture.add_argument("--if-enabled", action="store_true")
 capture.add_argument("--pin", nargs=2, metavar=("THREAD", "REPO"))
@@ -436,7 +463,7 @@ for action in ("show", "verify", "page"):
         sub.add_argument("--limit", type=int, choices=range(1, 9), default=3)
 args = cli.parse_args(sys.argv[4:])
 if args.action == "sync" and args.if_enabled and not (Path.home() / ".config/devbox/archive-enabled").exists():
-    sys.exit(0)
+    raise SystemExit("Archive sync skipped: archive-enabled marker missing")
 os.environ["GIT_TERMINAL_PROMPT"] = "0"
 try:
     ref = "op://Routine/devbox thread archive/"
